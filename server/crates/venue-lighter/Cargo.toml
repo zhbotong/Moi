@@ -1,0 +1,25 @@
+[package]
+name = "moi-venue-lighter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+moi-core.workspace = true
+moi-venue-api.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+anyhow.workspace = true
+libloading.workspace = true
+thiserror.workspace = true
+hex.workspace = true
+moi-accounts.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true }

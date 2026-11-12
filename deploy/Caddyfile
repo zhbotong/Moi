@@ -1,0 +1,18 @@
+{
+	# 不开 Caddy 管理接口
+	admin off
+}
+
+bun.zhangbotong.xyz {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:8787 {
+		flush_interval -1
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		Referrer-Policy no-referrer
+		X-Frame-Options DENY
+		# 前端用 Google Fonts；首屏有一段内联的主题脚本，用哈希放行（前端重新构建后哈希若变要同步更新）
+		Content-Security-Policy "default-src 'self'; script-src 'self' 'sha256-SLjMEZ/SX200EY3e22QcBzpJ/YL8B3S1zw+6DBKS6sk='; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self'; frame-ancestors 'none'"
+	}
+}

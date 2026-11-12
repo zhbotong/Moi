@@ -1,0 +1,18 @@
+[package]
+name = "moi-trader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+moi-core.workspace = true
+moi-strategy.workspace = true
+moi-accounts.workspace = true
+moi-portfolio.workspace = true
+moi-risk.workspace = true
+moi-execution.workspace = true
+moi-book.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true

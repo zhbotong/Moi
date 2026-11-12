@@ -1,0 +1,1067 @@
+//! 引擎：消费有序事件流，维护两所本地簿、上下文与估计器，输出视图 / 聚合 bar / 命令。
+//!
+//! 纯逻辑、无 I/O：`on_event` 与 `on_tick(now_ms)` 是仅有的入口，时间只来自参数。
+
+use crate::cost::{self, CostBreakdown, CostInputs, Fees, Mode};
+use crate::estimator::{Estimator, Sample};
+use crate::ewma::Ewma;
+use crate::params::Params;
+use crate::session::{Calendar, SessionInfo, SessionKind, SessionState};
+use crate::view::*;
+use moi_book::{Book, DeltaError, LighterBook, Side};
+use moi_core::trade::Dir;
+use moi_core::{bp_ln, CtxUpdate, Event, FeedCmd, LinkState, PairCfg, Payload, Qty, Venue, SCALE};
+
+/// 启动引导阶段从两所元数据得到的静态信息
+#[derive(Clone, Debug, Default)]
+pub struct PairMeta {
+    pub hl_asset_id: Option<u32>,
+    pub hl_growth: bool,
+    /// 主 dex（原生永续，BTC/ETH…）而不是 HIP-3 builder dex：决定 Hyperliquid 这一腿的费率档
+    pub hl_main_dex: bool,
+    pub hl_sz_decimals: u32,
+    /// Hyperliquid 该市场的最大杠杆 Λ：LULD 带宽 = ±1/Λ；0 表示未知（不做带边检测）
+    pub hl_max_leverage: u32,
+    pub lighter_size_decimals: u32,
+    pub lighter_price_decimals: u32,
+    pub lighter_min_base: f64,
+    pub qty_step: f64,
+    pub mapping_ok: bool,
+    pub mapping_note: String,
+    /// 这一对按哪种交易时段规则运行（默认美股）。同一个引擎里可以混着放 NYSE 和 24x7 的对。
+    pub session_kind: SessionKind,
+}
+
+#[derive(Default, Clone)]
+struct CtxState {
+    oracle: Option<f64>,
+    index: Option<f64>,
+    mark: Option<f64>,
+    funding: Option<f64>,
+    premium: Option<f64>,
+}
+
+struct PairRt {
+    cfg: PairCfg,
+    meta: PairMeta,
+    qty_step: Qty,
+    a: Book,
+    b: LighterBook,
+    ctx_a: CtxState,
+    ctx_b: CtxState,
+    alive_a: Option<i64>,
+    alive_b: Option<i64>,
+    lag_a: Ewma,
+    lag_b: Ewma,
+    est: Estimator,
+    last_sample_ms: i64,
+    last_bar_bucket: i64,
+    last_state_ms: i64,
+    last_session: Option<SessionState>,
+}
+
+#[derive(Debug)]
+pub enum EngineOut {
+    Feed(FeedCmd),
+    Bar(Bar),
+    /// 估计器状态（JSON），用于每分钟持久化
+    State { pair: u16, ts_ms: i64, json: String },
+    Session { ts_ms: i64, pair: u16, from: Option<SessionState>, to: SessionState },
+}
+
+pub struct Engine {
+    pairs: Vec<PairRt>,
+    p: Params,
+    cal: Calendar,
+    link_a: bool,
+    link_b: bool,
+    health: EngineHealth,
+}
+
+struct Quote {
+    mid_a: f64,
+    mid_b: f64,
+    x: f64,
+    qty: Qty,
+    notional: f64,
+    e_plus: Option<f64>,
+    e_minus: Option<f64>,
+    spread_a: f64,
+    spread_b: f64,
+}
+
+impl Engine {
+    pub fn new(pairs: Vec<(PairCfg, PairMeta)>, p: Params, cal: Calendar) -> Self {
+        let pairs = pairs
+            .into_iter()
+            .map(|(cfg, meta)| {
+                let step = moi_core::Qty::parse(&cfg.qty_step).unwrap_or(Qty(SCALE / 1000));
+                PairRt {
+                    est: Estimator::new(&p),
+                    cfg,
+                    meta,
+                    qty_step: step,
+                    a: Book::new(),
+                    b: LighterBook::default(),
+                    ctx_a: CtxState::default(),
+                    ctx_b: CtxState::default(),
+                    alive_a: None,
+                    alive_b: None,
+                    lag_a: Ewma::new(30.0),
+                    lag_b: Ewma::new(30.0),
+                    last_sample_ms: 0,
+                    last_bar_bucket: 0,
+                    last_state_ms: 0,
+                    last_session: None,
+                }
+            })
+            .collect();
+        Self { pairs, p, cal, link_a: false, link_b: false, health: EngineHealth::default() }
+    }
+
+    pub fn params(&self) -> &Params {
+        &self.p
+    }
+    pub fn health(&self) -> EngineHealth {
+        let mut h = self.health.clone();
+        h.lighter_gaps = self.pairs.iter().map(|p| p.b.gaps).sum();
+        h
+    }
+    pub fn pair_count(&self) -> usize {
+        self.pairs.len()
+    }
+    /// 热更新策略参数（调用方已校验过只改了白名单内的字段；估计器半衰期等不在其中）
+    pub fn set_params(&mut self, p: Params) {
+        self.p = p;
+    }
+
+    /// 第 `i` 对在 `now_ms` 的时段信息：美股对走 NYSE 日历，全天候对恒为 `Continuous`。
+    /// 注意：没有“全局时段”——不同的对可以处在不同的时段里。
+    pub fn session_info_of(&self, i: usize, now_ms: i64) -> SessionInfo {
+        match self.pairs[i].meta.session_kind {
+            SessionKind::Nyse => self.cal.classify(now_ms, self.p.open_close_window_min),
+            SessionKind::Continuous => SessionInfo::continuous(),
+        }
+    }
+
+    pub fn session_kind(&self, i: usize) -> SessionKind {
+        self.pairs[i].meta.session_kind
+    }
+
+    /// Hyperliquid 在非交易时段的 LULD 带：基准是收盘时最后一个预言机值，带宽 ±1/Λ；会穿过边界的订单被拒绝。
+    fn luld_state(&self, pr: &PairRt, mid_a: f64, info: SessionInfo) -> LuldState {
+        let lev = pr.meta.hl_max_leverage;
+        if info.state.is_rth() || lev == 0 || mid_a <= 0.0 {
+            return LuldState::Off;
+        }
+        let Some(r) = pr.est.close_ref else { return LuldState::Unknown };
+        let w = 1.0 / lev as f64;
+        let (lo, hi) = (r * (1.0 - w), r * (1.0 + w));
+        LuldState::Band { lo, hi, dist_lo: (mid_a - lo) / mid_a, dist_hi: (hi - mid_a) / mid_a }
+    }
+
+    /// 某方向开仓时 Hyperliquid 一腿离 LULD 带边的距离是否足够：Plus 卖 A（顶着下沿），Minus 买 A（顶着上沿）
+    fn luld_dir_ok(&self, st: LuldState, dir: Dir) -> bool {
+        match st {
+            LuldState::Off => true,
+            LuldState::Unknown => false,
+            LuldState::Band { dist_lo, dist_hi, .. } => (if dir == Dir::Plus { dist_lo } else { dist_hi }) >= self.p.luld_edge_frac,
+        }
+    }
+
+    /// 从持久化的 JSON 恢复估计器（失败则保持冷启动）
+    pub fn restore_estimator(&mut self, pair: usize, json: &str) -> bool {
+        match (serde_json::from_str::<Estimator>(json), self.pairs.get_mut(pair)) {
+            (Ok(e), Some(pr)) => {
+                pr.est = e;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn on_event(&mut self, ev: &Event, out: &mut Vec<EngineOut>) {
+        self.health.events += 1;
+        match (&ev.payload, ev.venue) {
+            (Payload::Link(st), Venue::Hyperliquid) => self.link_a = *st == LinkState::Up,
+            (Payload::Link(st), Venue::Lighter) => {
+                self.link_b = *st == LinkState::Up;
+                if *st == LinkState::Down {
+                    for pr in &mut self.pairs {
+                        pr.b.invalidate();
+                    }
+                }
+            }
+            (payload, venue) => {
+                let Some(pr) = self.pairs.get_mut(ev.pair as usize) else { return };
+                let lag = ev.ts_exch_ms.map(|t| (ev.ts_wall_ms - t) as f64);
+                match venue {
+                    Venue::Hyperliquid => {
+                        pr.alive_a = Some(ev.ts_wall_ms);
+                        if let Some(l) = lag {
+                            pr.lag_a.update(l, 1.0);
+                        }
+                    }
+                    Venue::Lighter => {
+                        pr.alive_b = Some(ev.ts_wall_ms);
+                        if let Some(l) = lag {
+                            pr.lag_b.update(l, 1.0);
+                        }
+                    }
+                }
+                match (payload, venue) {
+                    (Payload::BookSnapshot { bids, asks, .. }, Venue::Hyperliquid) => pr.a.replace(bids, asks),
+                    (Payload::BookSnapshot { bids, asks, nonce }, Venue::Lighter) => pr.b.snapshot(bids, asks, *nonce),
+                    (Payload::BookDelta { bids, asks, begin_nonce, nonce }, Venue::Lighter) => {
+                        match pr.b.delta(*begin_nonce, *nonce, bids, asks) {
+                            Ok(_) | Err(DeltaError::NotSynced) => {}
+                            Err(DeltaError::Gap { .. }) => {
+                                self.health.resync_requests += 1;
+                                out.push(EngineOut::Feed(FeedCmd::Resync { pair: ev.pair }));
+                            }
+                        }
+                    }
+                    (Payload::Ctx(c), Venue::Hyperliquid) => merge(&mut pr.ctx_a, c, true),
+                    (Payload::Ctx(c), Venue::Lighter) => merge(&mut pr.ctx_b, c, false),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// 定时驱动：时段切换、1Hz 估计器采样、5 秒 bar、每分钟状态持久化。
+    pub fn on_tick(&mut self, now_ms: i64, out: &mut Vec<EngineOut>) {
+        for i in 0..self.pairs.len() {
+            if !self.pairs[i].cfg.enabled {
+                continue;
+            }
+            let info = self.session_info_of(i, now_ms);
+            if info.state.is_rth() {
+                if let Some(o) = self.pairs[i].ctx_a.oracle {
+                    self.pairs[i].est.close_ref = Some(o);
+                }
+            }
+            if self.pairs[i].last_session != Some(info.state) {
+                out.push(EngineOut::Session { ts_ms: now_ms, pair: i as u16, from: self.pairs[i].last_session, to: info.state });
+                self.pairs[i].last_session = Some(info.state);
+            }
+            if now_ms - self.pairs[i].last_sample_ms >= 1000 {
+                self.pairs[i].last_sample_ms = now_ms;
+                if let Some(s) = self.sample_inputs(i, now_ms, info) {
+                    let p = self.p.clone();
+                    self.pairs[i].est.sample(s, &p);
+                }
+            }
+            let bucket = now_ms / 5000;
+            if bucket != self.pairs[i].last_bar_bucket {
+                self.pairs[i].last_bar_bucket = bucket;
+                let v = self.build_view(i, now_ms, info);
+                if v.x_mid_bp.is_some() {
+                    out.push(EngineOut::Bar(Bar {
+                        ts_bucket: bucket * 5,
+                        pair: i as u16,
+                        x_mid_bp: v.x_mid_bp,
+                        mu_bp: v.mu_bp,
+                        sigma_bp: v.sigma_x_bp,
+                        e_plus_bp: v.plus.e_bp,
+                        e_minus_bp: v.minus.e_bp,
+                        m_plus_bp: v.plus.margin_bp,
+                        m_minus_bp: v.minus.margin_bp,
+                        thr_plus_bp: v.plus.thresholds_bp.first().copied(),
+                        thr_minus_bp: v.minus.thresholds_bp.first().copied(),
+                        a_spread_bp: v.a.spread_bp,
+                        b_spread_bp: v.b.spread_bp,
+                        fund_a_bp_h: v.a.funding_bp_h,
+                        fund_b_bp_h: v.b.funding_bp_h,
+                        session: v.session.to_owned(),
+                    }));
+                }
+            }
+            if now_ms - self.pairs[i].last_state_ms >= 60_000 {
+                self.pairs[i].last_state_ms = now_ms;
+                if let Ok(json) = serde_json::to_string(&self.pairs[i].est) {
+                    out.push(EngineOut::State { pair: i as u16, ts_ms: now_ms, json });
+                }
+            }
+        }
+    }
+
+    pub fn views(&self, now_ms: i64) -> Vec<PairView> {
+        (0..self.pairs.len()).map(|i| self.build_view(i, now_ms, self.session_info_of(i, now_ms))).collect()
+    }
+
+    // ------------------------------------------------------------ 内部
+
+    fn fresh(&self, last: Option<i64>, now_ms: i64, limit: i64) -> bool {
+        last.map_or(false, |t| now_ms - t <= limit)
+    }
+
+    fn books_ok(pr: &PairRt, min_levels: usize) -> bool {
+        let deep = |b: &Book| {
+            let (nb, na) = b.len();
+            nb >= min_levels && na >= min_levels
+        };
+        !pr.a.is_one_sided() && !pr.a.is_crossed() && pr.b.is_synced() && !pr.b.book.is_one_sided() && !pr.b.book.is_crossed() && deep(&pr.a) && deep(&pr.b.book)
+    }
+
+    /// 以 U（单层名义额）折算的数量
+    fn u_qty(&self, pr: &PairRt) -> Option<Qty> {
+        let (mid_a, mid_b) = (pr.a.mid()?, pr.b.book.mid()?);
+        let mid_ref = (mid_a + mid_b) / 2.0;
+        let step = pr.qty_step.0.max(1);
+        let raw = ((self.p.u_usd / mid_ref) * SCALE as f64).floor() as i64;
+        Some(Qty((raw / step).max(1) * step))
+    }
+
+    fn quote(&self, pr: &PairRt) -> Option<Quote> {
+        self.quote_q(pr, self.u_qty(pr)?)
+    }
+
+    /// 在指定数量上沿双边订单簿报价
+    fn quote_q(&self, pr: &PairRt, q: Qty) -> Option<Quote> {
+        let (mid_a, mid_b) = (pr.a.mid()?, pr.b.book.mid()?);
+        let mid_ref = (mid_a + mid_b) / 2.0;
+        let (a_bid, a_ask) = (pr.a.sell_vwap(q), pr.a.buy_vwap(q));
+        let (b_bid, b_ask) = (pr.b.book.sell_vwap(q), pr.b.book.buy_vwap(q));
+        let e_plus = a_bid.zip(b_ask).map(|(a, b)| bp_ln(a, b));
+        let e_minus = b_bid.zip(a_ask).map(|(b, a)| bp_ln(b, a));
+        Some(Quote {
+            mid_a,
+            mid_b,
+            x: bp_ln(mid_a, mid_b),
+            qty: q,
+            notional: q.to_f64() * mid_ref,
+            e_plus,
+            e_minus,
+            spread_a: pr.a.spread_bp()?,
+            spread_b: pr.b.book.spread_bp()?,
+        })
+    }
+
+    fn sample_inputs(&self, i: usize, now_ms: i64, info: SessionInfo) -> Option<Sample> {
+        let pr = &self.pairs[i];
+        if !(self.link_a && self.link_b)
+            || !self.fresh(pr.alive_a, now_ms, self.p.stale_a_ms)
+            || !self.fresh(pr.alive_b, now_ms, self.p.stale_b_ms)
+            || !Self::books_ok(pr, self.p.min_book_levels)
+        {
+            return None;
+        }
+        let (oracle_a, index_b) = (pr.ctx_a.oracle?, pr.ctx_b.index?);
+        let q = self.quote(pr)?;
+        // 贴着 LULD 带边时 Hyperliquid 的价格是被夹住的，不代表真实价差：丢弃这个采样
+        if let LuldState::Band { dist_lo, dist_hi, .. } = self.luld_state(pr, q.mid_a, info) {
+            if dist_lo < self.p.luld_edge_frac || dist_hi < self.p.luld_edge_frac {
+                return None;
+            }
+        }
+        Some(Sample {
+            now_ms,
+            mid_a: q.mid_a,
+            mid_b: q.mid_b,
+            oracle_a,
+            index_b,
+            rth: info.state.is_rth(),
+            phi_close_plus: q.e_minus.map(|e| -e - q.x),
+            phi_close_minus: q.e_plus.map(|e| -e + q.x),
+        })
+    }
+
+    fn venue_view(pr: &PairRt, a_side: bool, now_ms: i64, connected: bool, slip_bp: f64) -> VenueView {
+        let (book, ctx, alive, lag) = if a_side { (&pr.a, &pr.ctx_a, pr.alive_a, &pr.lag_a) } else { (&pr.b.book, &pr.ctx_b, pr.alive_b, &pr.lag_b) };
+        VenueView {
+            connected,
+            bid: book.best_bid().map(|l| l.px.to_f64()),
+            ask: book.best_ask().map(|l| l.px.to_f64()),
+            spread_bp: book.spread_bp(),
+            depth_bid_usd: book.depth_usd_within_bp(Side::Bid, slip_bp),
+            depth_ask_usd: book.depth_usd_within_bp(Side::Ask, slip_bp),
+            age_ms: alive.map(|t| now_ms - t),
+            ref_px: if a_side { ctx.oracle } else { ctx.index },
+            mark: ctx.mark,
+            funding_bp_h: ctx.funding,
+            premium_raw: ctx.premium,
+            lag_ms: lag.init.then_some(lag.v),
+            top_bids: book.top(Side::Bid, 5).into_iter().map(|(p, q)| [p, q]).collect(),
+            top_asks: book.top(Side::Ask, 5).into_iter().map(|(p, q)| [p, q]).collect(),
+        }
+    }
+
+    // ------------------------------------------------------------ 给决策层用的只读接口
+
+    pub fn mu(&self, i: usize) -> f64 {
+        self.pairs[i].est.mu
+    }
+    pub fn sigma_x(&self, i: usize) -> f64 {
+        self.pairs[i].est.sigma_x(&self.p)
+    }
+    pub fn sigma_1s(&self, i: usize) -> f64 {
+        self.pairs[i].est.sigma_1s()
+    }
+    pub fn symbol(&self, i: usize) -> &str {
+        &self.pairs[i].cfg.symbol
+    }
+    pub fn pair_enabled(&self, i: usize) -> bool {
+        self.pairs[i].cfg.enabled
+    }
+    pub fn qty_step(&self, i: usize) -> Qty {
+        self.pairs[i].qty_step
+    }
+    pub fn pair_meta(&self, i: usize) -> &PairMeta {
+        &self.pairs[i].meta
+    }
+    /// 两边（Hyperliquid, Lighter）当前小时资金费 bp/h（缺失按 0）
+    pub fn funding_bp_h(&self, i: usize) -> (f64, f64) {
+        let pr = &self.pairs[i];
+        (pr.ctx_a.funding.unwrap_or(0.0), pr.ctx_b.funding.unwrap_or(0.0))
+    }
+    pub fn mid(&self, i: usize, venue: Venue) -> Option<f64> {
+        let pr = &self.pairs[i];
+        match venue {
+            Venue::Hyperliquid => pr.a.mid(),
+            Venue::Lighter => pr.b.book.mid(),
+        }
+    }
+    pub fn best_bid_ask(&self, i: usize, venue: Venue) -> Option<(f64, f64)> {
+        let pr = &self.pairs[i];
+        let b = match venue {
+            Venue::Hyperliquid => &pr.a,
+            Venue::Lighter => &pr.b.book,
+        };
+        Some((b.best_bid()?.px.to_f64(), b.best_ask()?.px.to_f64()))
+    }
+    /// 在某所按买/卖方向吃掉数量 `q` 的均价（深度不足返回 None）
+    pub fn vwap(&self, i: usize, venue: Venue, buy: bool, q: Qty) -> Option<f64> {
+        let pr = &self.pairs[i];
+        let b = match venue {
+            Venue::Hyperliquid => &pr.a,
+            Venue::Lighter => &pr.b.book,
+        };
+        if buy { b.buy_vwap(q) } else { b.sell_vwap(q) }
+    }
+    /// 订单簿前 n 档（价格, 数量）：买入方向取卖盘（升序），卖出方向取买盘（降序）。模拟交易所按它撮合。
+    pub fn levels(&self, i: usize, venue: Venue, buy: bool, n: usize) -> Vec<(f64, f64)> {
+        let pr = &self.pairs[i];
+        let b = match venue {
+            Venue::Hyperliquid => &pr.a,
+            Venue::Lighter => &pr.b.book,
+        };
+        b.top(if buy { Side::Ask } else { Side::Bid }, n)
+    }
+    /// Taker 手续费（bp）
+    pub fn taker_fee_bp(&self, i: usize, venue: Venue) -> f64 {
+        let (a, b) = self.pair_fees(i);
+        if venue == Venue::Hyperliquid { a.taker_bp } else { b.taker_bp }
+    }
+    /// Maker 手续费（bp）
+    pub fn maker_fee_bp(&self, i: usize, venue: Venue) -> f64 {
+        let (a, b) = self.pair_fees(i);
+        if venue == Venue::Hyperliquid { a.maker_bp } else { b.maker_bp }
+    }
+    /// 距最优价 `bp` 以内的累计名义额
+    pub fn depth_usd(&self, i: usize, venue: Venue, bid_side: bool, bp: f64) -> f64 {
+        let pr = &self.pairs[i];
+        let b = match venue {
+            Venue::Hyperliquid => &pr.a,
+            Venue::Lighter => &pr.b.book,
+        };
+        b.depth_usd_within_bp(if bid_side { Side::Bid } else { Side::Ask }, bp)
+    }
+    /// U 对应的基础币数量
+    pub fn u_quantity(&self, i: usize) -> Option<Qty> {
+        self.u_qty(&self.pairs[i])
+    }
+    /// 平仓毛成本 ε（bp）：`Plus` 平仓 = 买回 A 卖出 B；`Minus` 平仓 = 卖出 A 买回 B
+    pub fn close_cost_bp(&self, i: usize, dir: Dir, q: Qty) -> Option<f64> {
+        let pr = &self.pairs[i];
+        match dir {
+            Dir::Plus => Some(bp_ln(pr.a.buy_vwap(q)?, pr.b.book.sell_vwap(q)?)),
+            Dir::Minus => Some(bp_ln(pr.b.book.buy_vwap(q)?, pr.a.sell_vwap(q)?)),
+        }
+    }
+    /// 该所当前能否交易：连接在线、行情新鲜、盘口双边非空且未交叉
+    pub fn venue_ok(&self, i: usize, venue: Venue, now_ms: i64) -> bool {
+        let pr = &self.pairs[i];
+        match venue {
+            Venue::Hyperliquid => self.link_a && self.fresh(pr.alive_a, now_ms, self.p.stale_a_ms) && !pr.a.is_one_sided() && !pr.a.is_crossed(),
+            Venue::Lighter => self.link_b && self.fresh(pr.alive_b, now_ms, self.p.stale_b_ms) && pr.b.is_synced() && !pr.b.book.is_one_sided() && !pr.b.book.is_crossed(),
+        }
+    }
+    /// 这一对两家交易所的手续费（Hyperliquid, Lighter），取自模板里的费率表 `Params::fees`
+    pub fn pair_fees(&self, i: usize) -> (Fees, Fees) {
+        let m = &self.pairs[i].meta;
+        (self.p.fees.hl(m.hl_growth, m.hl_main_dex), self.p.fees.lighter(self.p.lighter_tier))
+    }
+
+    /// 与方向无关的硬性检查（连接、新鲜度、盘口、预言机、预热、合理性、时段、最小数量、映射）
+    pub fn pair_gates(&self, i: usize, now_ms: i64) -> Vec<Check> {
+        let info = self.session_info_of(i, now_ms);
+        self.gates(&self.pairs[i], self.quote(&self.pairs[i]).as_ref(), now_ms, info)
+    }
+
+    /// 在数量 `q` 上评估一个方向：可执行毛价差、边际、成本、分层阈值、容量。
+    pub fn eval_dir(&self, i: usize, dir: Dir, q: Qty, now_ms: i64) -> Option<DirEval> {
+        let pr = &self.pairs[i];
+        let quote = self.quote_q(pr, q)?;
+        let info = self.session_info_of(i, now_ms);
+        self.eval_quote(pr, &quote, dir, info)
+    }
+
+    fn eval_quote(&self, pr: &PairRt, q: &Quote, dir: Dir, info: SessionInfo) -> Option<DirEval> {
+        let p = &self.p;
+        let (e, phi_close, carry_rate) = {
+            let (fa, fb) = (pr.ctx_a.funding.unwrap_or(0.0), pr.ctx_b.funding.unwrap_or(0.0));
+            match dir {
+                Dir::Plus => (q.e_plus?, -q.e_minus? - q.x, fa - fb),
+                Dir::Minus => (q.e_minus?, -q.e_plus? + q.x, fb - fa),
+            }
+        };
+        let (fees_a, fees_b) = (p.fees.hl(pr.meta.hl_growth, pr.meta.hl_main_dex), p.fees.lighter(p.lighter_tier));
+        let half_spreads = (q.spread_a + q.spread_b) / 2.0;
+        let s_exit = phi_close + half_spreads;
+        let sigma_x = pr.est.sigma_x(p);
+        let sigma_1s = pr.est.sigma_1s();
+        let mk = |mode| cost::cost(p, &CostInputs { mode, fees_a, fees_b, s_exit, sigma_1s, carry_rate_bp_h: carry_rate });
+        let c = mk(Mode::E1);
+        let c3 = mk(Mode::E3);
+        let mult = info.state.threshold_mult();
+        let th = cost::thresholds(p, c.total, sigma_x, mult);
+        let th3 = cost::thresholds(p, c3.total, sigma_x, mult);
+        let mu = pr.est.mu;
+        // 开仓边际：M⁺ = e⁺ − μ，M⁻ = e⁻ + μ
+        let margin = if dir == Dir::Plus { e - mu } else { e + mu };
+        let (depth_a, depth_b) = match dir {
+            Dir::Plus => (pr.a.depth_usd_within_bp(Side::Bid, p.depth_slip_bp), pr.b.book.depth_usd_within_bp(Side::Ask, p.depth_slip_bp)),
+            Dir::Minus => (pr.a.depth_usd_within_bp(Side::Ask, p.depth_slip_bp), pr.b.book.depth_usd_within_bp(Side::Bid, p.depth_slip_bp)),
+        };
+        let capacity = p.depth_frac * depth_a.min(depth_b);
+        let luld = self.luld_state(pr, q.mid_a, info);
+        Some(DirEval {
+            luld_ok: self.luld_dir_ok(luld, dir),
+            qty: q.qty,
+            notional_usd: q.notional,
+            e_bp: e,
+            margin_bp: margin,
+            s_exit_bp: s_exit,
+            layers_open: th.iter().filter(|t| margin >= **t).count(),
+            cost: c,
+            cost_e3_total_bp: c3.total,
+            thresholds_e3_bp: th3,
+            session_mult: mult,
+            thresholds_bp: th,
+            capacity_usd: capacity,
+            depth_ok: q.notional <= capacity,
+        })
+    }
+
+    fn gates(&self, pr: &PairRt, q: Option<&Quote>, now_ms: i64, info: SessionInfo) -> Vec<Check> {
+        let p = &self.p;
+        let est = &pr.est;
+        let (age_a, age_b) = (pr.alive_a.map(|t| now_ms - t), pr.alive_b.map(|t| now_ms - t));
+        let mut checks = Vec::with_capacity(12);
+        macro_rules! push {
+            ($code:expr, $ok:expr, $detail:expr $(,)?) => {
+                checks.push(Check { code: $code, ok: $ok, detail: $detail })
+            };
+        }
+        push!("LINK", self.link_a && self.link_b, format!("Hyperliquid={} Lighter={}", self.link_a, self.link_b));
+        push!("FRESH_A", self.fresh(pr.alive_a, now_ms, p.stale_a_ms), format!("{:?}ms / 上限 {}ms", age_a, p.stale_a_ms));
+        push!("FRESH_B", self.fresh(pr.alive_b, now_ms, p.stale_b_ms), format!("{:?}ms / 上限 {}ms", age_b, p.stale_b_ms));
+        let (ba, bb) = (pr.a.len(), pr.b.book.len());
+        push!(
+            "BOOK",
+            Self::books_ok(pr, p.min_book_levels),
+            format!("A 买{}卖{} B 买{}卖{}（每边至少 {} 档） B同步={} 交叉A={} B={}", ba.0, ba.1, bb.0, bb.1, p.min_book_levels, pr.b.is_synced(), pr.a.is_crossed(), pr.b.book.is_crossed()),
+        );
+        push!("ORACLE", pr.ctx_a.oracle.is_some() && pr.ctx_b.index.is_some(), format!("OA={:?} IB={:?}", pr.ctx_a.oracle, pr.ctx_b.index));
+        push!(
+            "WARMUP",
+            est.warmed(p),
+            format!("样本 {}/{}，RTH {:.0}/{:.0} 分钟", est.samples, p.warmup_samples, est.rth_secs / 60.0, p.warmup_rth_secs / 60.0),
+        );
+        let x_mid = q.map(|q| q.x);
+        let dev = x_mid.map(|x| (x - est.mu).abs());
+        push!("SANITY", dev.map_or(false, |d| d <= p.sanity_bp), format!("abs(x−μ)={} / 上限 {}bp", fmt1(dev), p.sanity_bp));
+        push!(
+            "SESSION",
+            info.opens_allowed(),
+            format!("{}{}", info.state.as_str(), if info.close_only_window { "（开收盘窗口，只平不开）" } else { "" }),
+        );
+        let min_ok = q.map_or(false, |q| q.qty.to_f64() >= pr.meta.lighter_min_base && q.notional >= p.min_notional_usd);
+        push!(
+            "MIN_SIZE",
+            min_ok,
+            format!("数量 {:.6}，名义额 ${:.2}，Lighter 最小 {}", q.map_or(0.0, |q| q.qty.to_f64()), q.map_or(0.0, |q| q.notional), pr.meta.lighter_min_base),
+        );
+        let luld = q.map_or(LuldState::Off, |q| self.luld_state(pr, q.mid_a, info));
+        match luld {
+            LuldState::Off => push!("LULD", true, "不适用（正常交易时段或杠杆未知）".to_string()),
+            LuldState::Unknown => push!("LULD", false, "非交易时段但没有收盘预言机价（等下一个 RTH 观测）".to_string()),
+            LuldState::Band { lo, hi, dist_lo, dist_hi } => push!(
+                "LULD",
+                dist_lo > 0.0 && dist_hi > 0.0,
+                format!("带 [{lo:.2}, {hi:.2}]，距下沿 {:.2}% 距上沿 {:.2}%（方向性禁开阈值 {:.1}%）", dist_lo * 100.0, dist_hi * 100.0, self.p.luld_edge_frac * 100.0),
+            ),
+        }
+        push!("MAPPING", pr.meta.mapping_ok, pr.meta.mapping_note.clone());
+        checks
+    }
+
+    fn dir_view(&self, pr: &PairRt, q: Option<&Quote>, dir: Dir, info: SessionInfo) -> DirView {
+        let Some(qq) = q else { return DirView::default() };
+        match self.eval_quote(pr, qq, dir, info) {
+            None => {
+                let (da, db) = match dir {
+                    Dir::Plus => (pr.a.depth_usd_within_bp(Side::Bid, self.p.depth_slip_bp), pr.b.book.depth_usd_within_bp(Side::Ask, self.p.depth_slip_bp)),
+                    Dir::Minus => (pr.a.depth_usd_within_bp(Side::Ask, self.p.depth_slip_bp), pr.b.book.depth_usd_within_bp(Side::Bid, self.p.depth_slip_bp)),
+                };
+                DirView { capacity_usd: self.p.depth_frac * da.min(db), depth_ok: false, ..Default::default() }
+            }
+            Some(d) => DirView {
+                e_bp: Some(d.e_bp),
+                margin_bp: Some(d.margin_bp),
+                s_exit_bp: Some(d.s_exit_bp),
+                cost: Some(d.cost),
+                cost_e3_total_bp: Some(d.cost_e3_total_bp),
+                edge_ok: d.thresholds_bp.first().map_or(false, |t0| d.margin_bp >= *t0),
+                layers_open: d.layers_open,
+                thresholds_bp: d.thresholds_bp,
+                capacity_usd: d.capacity_usd,
+                depth_ok: d.depth_ok,
+            },
+        }
+    }
+
+    fn build_view(&self, i: usize, now_ms: i64, info: SessionInfo) -> PairView {
+        let pr = &self.pairs[i];
+        let p = &self.p;
+        let est = &pr.est;
+        let q = self.quote(pr);
+        let a = Self::venue_view(pr, true, now_ms, self.link_a, p.depth_slip_bp);
+        let b = Self::venue_view(pr, false, now_ms, self.link_b, p.depth_slip_bp);
+        let plus = self.dir_view(pr, q.as_ref(), Dir::Plus, info);
+        let minus = self.dir_view(pr, q.as_ref(), Dir::Minus, info);
+
+        let mut checks = self.gates(pr, q.as_ref(), now_ms, info);
+        let base_ok = checks.iter().all(|c| c.ok);
+        for (tag, d) in [("+", &plus), ("−", &minus)] {
+            let ok_depth = d.e_bp.is_some() && d.depth_ok;
+            checks.push(Check {
+                code: if tag == "+" { "DEPTH+" } else { "DEPTH−" },
+                ok: ok_depth,
+                detail: format!("名义额 ${:.0} / 容量 ${:.0}（距最优价 {}bp 内深度的 {:.0}%）", q.as_ref().map_or(0.0, |q| q.notional), d.capacity_usd, p.depth_slip_bp, p.depth_frac * 100.0),
+            });
+            let detail = match (d.margin_bp, d.thresholds_bp.first()) {
+                (Some(m), Some(t)) => format!("边际 M={m:.2}bp / 首层阈值 E0={t:.2}bp"),
+                _ => "无法计算（盘口深度不足或缺数据）".into(),
+            };
+            checks.push(Check { code: if tag == "+" { "EDGE+" } else { "EDGE−" }, ok: d.edge_ok, detail });
+        }
+        let n = checks.len();
+        let (dp, ep, dm, em) = (checks[n - 4].ok, checks[n - 3].ok, checks[n - 2].ok, checks[n - 1].ok);
+        let x_mid = q.as_ref().map(|q| q.x);
+
+        PairView {
+            idx: i as u16,
+            symbol: pr.cfg.symbol.clone(),
+            enabled: pr.cfg.enabled,
+            meta: PairMetaView {
+                hl_coin: pr.cfg.hl_coin.clone(),
+                hl_asset_id: pr.meta.hl_asset_id,
+                hl_growth: pr.meta.hl_growth,
+                hl_main_dex: pr.meta.hl_main_dex,
+                session_kind: pr.meta.session_kind.as_str(),
+                lighter_market_id: pr.cfg.lighter_market_id,
+                lighter_size_decimals: pr.meta.lighter_size_decimals,
+                lighter_price_decimals: pr.meta.lighter_price_decimals,
+                qty_step: pr.qty_step.to_f64(),
+                mapping_ok: pr.meta.mapping_ok,
+                mapping_note: pr.meta.mapping_note.clone(),
+            },
+            session: info.state.as_str(),
+            opens_allowed: info.opens_allowed(),
+            close_only_window: info.close_only_window,
+            x_mid_bp: x_mid,
+            mu_bp: est.mu,
+            sigma_x_bp: est.sigma_x(p),
+            sigma_1s_bp: est.sigma_1s(),
+            a_hat_bp: est.a_hat_v(),
+            pi_fast_bp: est.pi_fast.get_or(0.0),
+            pi_slow_bp: est.pi_slow.get_or(0.0),
+            oracle_basis_bp: pr.ctx_a.oracle.zip(pr.ctx_b.index).map(|(o, i)| bp_ln(o, i)),
+            premium_diff_bp: match (&q, pr.ctx_a.oracle, pr.ctx_b.index) {
+                (Some(q), Some(o), Some(ix)) => Some(bp_ln(q.mid_a, o) - bp_ln(q.mid_b, ix)),
+                _ => None,
+            },
+            warmed: est.warmed(p),
+            samples: est.samples,
+            rth_minutes: est.rth_secs / 60.0,
+            qty: q.as_ref().map_or(0.0, |q| q.qty.to_f64()),
+            notional_usd: q.as_ref().map_or(0.0, |q| q.notional),
+            a,
+            b,
+            plus,
+            minus,
+            phi_close_plus_ewma_bp: est.phi_close_plus.init.then_some(est.phi_close_plus.v),
+            phi_close_minus_ewma_bp: est.phi_close_minus.init.then_some(est.phi_close_minus.v),
+            tradable_plus: base_ok && dp && ep,
+            tradable_minus: base_ok && dm && em,
+            checks,
+        }
+    }
+}
+
+/// 一个方向在某个数量上的评估结果（决策层用）
+#[derive(Clone, Debug)]
+pub struct DirEval {
+    pub qty: Qty,
+    pub notional_usd: f64,
+    pub e_bp: f64,
+    pub margin_bp: f64,
+    pub s_exit_bp: f64,
+    pub cost: CostBreakdown,
+    pub cost_e3_total_bp: f64,
+    /// E3（Hyperliquid 挂单 + Lighter 吃单对冲）的分层阈值（含 `A_sel` 与时段倍数）
+    pub thresholds_e3_bp: Vec<f64>,
+    pub session_mult: f64,
+    /// 分层阈值 E_k（已含时段倍数）
+    pub thresholds_bp: Vec<f64>,
+    pub layers_open: usize,
+    pub capacity_usd: f64,
+    pub depth_ok: bool,
+    /// 非交易时段：Hyperliquid 一腿离 LULD 带边足够远（RTH 恒为 true；没有收盘参考价时为 false）
+    pub luld_ok: bool,
+}
+
+/// Hyperliquid 的 LULD 带状态
+#[derive(Copy, Clone, Debug)]
+enum LuldState {
+    /// 正常交易时段，或最大杠杆未知：不适用
+    Off,
+    /// 非交易时段但还没观测到收盘预言机价
+    Unknown,
+    Band { lo: f64, hi: f64, dist_lo: f64, dist_hi: f64 },
+}
+
+fn merge(dst: &mut CtxState, c: &CtxUpdate, is_hl: bool) {
+    if is_hl {
+        if c.oracle.is_some() {
+            dst.oracle = c.oracle;
+        }
+    } else if c.index.is_some() {
+        dst.index = c.index;
+    }
+    if c.mark.is_some() {
+        dst.mark = c.mark;
+    }
+    if c.funding_bp_h.is_some() {
+        dst.funding = c.funding_bp_h;
+    }
+    if c.premium.is_some() {
+        dst.premium = c.premium;
+    }
+}
+
+fn fmt1(v: Option<f64>) -> String {
+    v.map_or("—".into(), |v| format!("{v:.1}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use moi_core::{Level, Px};
+
+    fn lv(p: &str, q: &str) -> Level {
+        Level { px: Px::parse(p).unwrap(), qty: Qty::parse(q).unwrap() }
+    }
+    fn ev(venue: Venue, ts: i64, payload: Payload) -> Event {
+        Event { ts_mono_ns: 0, ts_wall_ms: ts, ts_exch_ms: Some(ts - 5), venue, pair: 0, payload }
+    }
+    fn engine() -> Engine {
+        let cfg = PairCfg { symbol: "NVDA".into(), hl_coin: "io:NVDA".into(), lighter_market_id: 15, enabled: true, qty_step: "0.001".into() };
+        let meta = PairMeta { hl_growth: true, lighter_min_base: 0.04, qty_step: 0.001, mapping_ok: true, ..Default::default() };
+        Engine::new(vec![(cfg, meta)], Params::default(), Calendar::nyse_default())
+    }
+    /// 2026-11-06 16:00 UTC = 11:00 美东，RTH
+    const T0: i64 = 1793980800000;
+
+    fn feed_books(e: &mut Engine, ts: i64, out: &mut Vec<EngineOut>) {
+        e.on_event(&ev(Venue::Hyperliquid, ts, Payload::Link(LinkState::Up)), out);
+        e.on_event(&ev(Venue::Lighter, ts, Payload::Link(LinkState::Up)), out);
+        // A：买 100.10 / 卖 100.12；B：买 100.00 / 卖 100.02
+        e.on_event(&ev(Venue::Hyperliquid, ts, Payload::BookSnapshot { bids: vec![lv("100.10", "50")], asks: vec![lv("100.12", "50")], nonce: None }), out);
+        e.on_event(&ev(Venue::Lighter, ts, Payload::BookSnapshot { bids: vec![lv("100.00", "50")], asks: vec![lv("100.02", "50")], nonce: Some(1) }), out);
+        e.on_event(&ev(Venue::Hyperliquid, ts, Payload::Ctx(CtxUpdate { oracle: Some(100.0), funding_bp_h: Some(0.5), ..Default::default() })), out);
+        e.on_event(&ev(Venue::Lighter, ts, Payload::Ctx(CtxUpdate { index: Some(100.0), funding_bp_h: Some(0.1), ..Default::default() })), out);
+    }
+
+    fn engine_lev(lev: u32) -> Engine {
+        let cfg = PairCfg { symbol: "NVDA".into(), hl_coin: "io:NVDA".into(), lighter_market_id: 15, enabled: true, qty_step: "0.001".into() };
+        let meta = PairMeta { hl_growth: true, hl_max_leverage: lev, lighter_min_base: 0.04, qty_step: 0.001, mapping_ok: true, ..Default::default() };
+        Engine::new(vec![(cfg, meta)], Params::default(), Calendar::nyse_default())
+    }
+
+    /// 同一交易日 17:00 美东（盘后）
+    const T_POST: i64 = T0 + 6 * 3_600_000;
+
+    fn set_hl(e: &mut Engine, ts: i64, bid: &str, ask: &str, out: &mut Vec<EngineOut>) {
+        e.on_event(&ev(Venue::Hyperliquid, ts, Payload::BookSnapshot { bids: vec![lv(bid, "50")], asks: vec![lv(ask, "50")], nonce: None }), out);
+    }
+
+    #[test]
+    fn luld_band_blocks_the_direction_that_runs_into_the_edge() {
+        let mut e = engine_lev(25); // 带宽 ±4%
+        let mut out = vec![];
+        feed_books(&mut e, T0, &mut out);
+        e.on_tick(T0 + 1000, &mut out); // RTH：记下收盘预言机价 100.0
+        assert_eq!(e.pairs[0].est.close_ref, Some(100.0));
+        // RTH 内不适用
+        let q = Qty::parse("5").unwrap();
+        assert!(e.eval_dir(0, Dir::Plus, q, T0 + 1000).unwrap().luld_ok);
+
+        // 盘后：带 [96, 104]，Hyperliquid 中间价 100.11 → 两个方向都离带边很远
+        feed_books(&mut e, T_POST, &mut out);
+        assert!(e.eval_dir(0, Dir::Plus, q, T_POST).unwrap().luld_ok);
+        assert!(e.eval_dir(0, Dir::Minus, q, T_POST).unwrap().luld_ok);
+        let g = e.pair_gates(0, T_POST);
+        let luld = g.iter().find(|c| c.code == "LULD").unwrap();
+        assert!(luld.ok && luld.detail.contains("96.00") && luld.detail.contains("104.00"), "{}", luld.detail);
+
+        // Hyperliquid 被夹到下沿附近（96.5，距下沿约 0.5%）：卖 A 的方向（Plus）禁开，买 A 的方向（Minus）不受影响
+        set_hl(&mut e, T_POST + 10, "96.50", "96.52", &mut out);
+        assert!(!e.eval_dir(0, Dir::Plus, q, T_POST + 10).unwrap().luld_ok);
+        assert!(e.eval_dir(0, Dir::Minus, q, T_POST + 10).unwrap().luld_ok);
+        // 对称：贴着上沿
+        set_hl(&mut e, T_POST + 20, "103.60", "103.62", &mut out);
+        assert!(e.eval_dir(0, Dir::Plus, q, T_POST + 20).unwrap().luld_ok);
+        assert!(!e.eval_dir(0, Dir::Minus, q, T_POST + 20).unwrap().luld_ok);
+
+        // 贴边时估计器不采样（价格被夹住，不代表真实价差）
+        let before = e.pairs[0].est.samples;
+        e.on_event(&ev(Venue::Hyperliquid, T_POST + 30, Payload::Ctx(CtxUpdate { oracle: Some(100.0), ..Default::default() })), &mut out);
+        e.on_event(&ev(Venue::Lighter, T_POST + 30, Payload::Ctx(CtxUpdate { index: Some(100.0), ..Default::default() })), &mut out);
+        e.on_tick(T_POST + 1000, &mut out);
+        assert_eq!(e.pairs[0].est.samples, before, "贴着带边的采样应当丢弃");
+    }
+
+    #[test]
+    fn luld_without_a_close_reference_blocks_off_hours_opens_and_unknown_leverage_disables_the_check() {
+        // 启动时已在盘后，没有观测过 RTH：不知道带在哪，保守地不开
+        let mut e = engine_lev(25);
+        let mut out = vec![];
+        feed_books(&mut e, T_POST, &mut out);
+        let q = Qty::parse("5").unwrap();
+        assert!(!e.eval_dir(0, Dir::Plus, q, T_POST).unwrap().luld_ok);
+        let g = e.pair_gates(0, T_POST);
+        assert!(!g.iter().find(|c| c.code == "LULD").unwrap().ok);
+        // 收盘价可以随估计器状态恢复
+        let json = serde_json::to_string(&e.pairs[0].est).unwrap();
+        let mut e2 = engine_lev(25);
+        let mut est: Estimator = serde_json::from_str(&json).unwrap();
+        est.close_ref = Some(100.0);
+        assert!(e2.restore_estimator(0, &serde_json::to_string(&est).unwrap()));
+        feed_books(&mut e2, T_POST, &mut out);
+        assert!(e2.eval_dir(0, Dir::Plus, q, T_POST).unwrap().luld_ok);
+        // 杠杆未知（0）：不做检查
+        let mut e3 = engine_lev(0);
+        feed_books(&mut e3, T_POST, &mut out);
+        assert!(e3.eval_dir(0, Dir::Plus, q, T_POST).unwrap().luld_ok);
+    }
+
+    #[test]
+    fn configured_fees_drive_the_cost_model_and_the_fill_fees() {
+        let engine_with = |growth: bool, main_dex: bool, p: Params| {
+            let cfg = PairCfg { symbol: "NVDA".into(), hl_coin: "io:NVDA".into(), lighter_market_id: 15, enabled: true, qty_step: "0.001".into() };
+            let meta = PairMeta { hl_growth: growth, hl_main_dex: main_dex, lighter_min_base: 0.04, qty_step: 0.001, mapping_ok: true, ..Default::default() };
+            Engine::new(vec![(cfg, meta)], p, Calendar::nyse_default())
+        };
+        let mut p = Params::default();
+        p.fees.hl_main_taker_bp = 7.0;
+        p.fees.hl_main_maker_bp = 2.0;
+        p.fees.hl_growth_taker_bp = 1.1;
+        p.fees.lt_standard_taker_bp = 0.4;
+        let q = Qty::parse("5").unwrap();
+        let mut out = vec![];
+
+        // 主 dex 的对：取主 dex 一档，不取 growth 一档
+        let mut main = engine_with(false, true, p.clone());
+        feed_books(&mut main, T0, &mut out);
+        assert_eq!((main.taker_fee_bp(0, Venue::Hyperliquid), main.maker_fee_bp(0, Venue::Hyperliquid)), (7.0, 2.0));
+        assert_eq!(main.taker_fee_bp(0, Venue::Lighter), 0.4, "Lighter 取当前档位（Standard）的配置值");
+        // 成本模型里的往返手续费 = 2 × (HL taker + Lighter taker)
+        let fee = main.eval_dir(0, Dir::Plus, q, T0).unwrap().cost.fee;
+        assert!((fee - 2.0 * (7.0 + 0.4)).abs() < 1e-9, "fee={fee}");
+
+        // HIP-3 growth 的对用 growth 一档
+        let mut growth = engine_with(true, false, p.clone());
+        feed_books(&mut growth, T0, &mut out);
+        assert_eq!(growth.taker_fee_bp(0, Venue::Hyperliquid), 1.1);
+        let fee = growth.eval_dir(0, Dir::Minus, q, T0).unwrap().cost.fee;
+        assert!((fee - 2.0 * (1.1 + 0.4)).abs() < 1e-9, "fee={fee}");
+
+        // 费率越高，开仓阈值越高（同一个盘口、同一个方向）
+        let thr = |e: &Engine| e.eval_dir(0, Dir::Plus, q, T0).unwrap().thresholds_bp[0];
+        let mut dear = p.clone();
+        dear.fees.hl_main_taker_bp = 12.0;
+        let mut dear_e = engine_with(false, true, dear.clone());
+        feed_books(&mut dear_e, T0, &mut out);
+        assert!((thr(&dear_e) - thr(&main) - 2.0 * 5.0).abs() < 1e-9, "taker 多 5bp，往返多 10bp");
+
+        // 热换参数：引擎立刻按新费率算（不需要重建）
+        main.set_params(dear);
+        assert_eq!(main.taker_fee_bp(0, Venue::Hyperliquid), 12.0);
+        assert!((thr(&main) - thr(&dear_e)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn executable_edges_and_close_friction() {
+        let mut e = engine();
+        let mut out = vec![];
+        feed_books(&mut e, T0, &mut out);
+        let v = &e.views(T0)[0];
+        let (a_bid, a_ask, b_bid, b_ask) = (100.10f64, 100.12f64, 100.00f64, 100.02f64);
+        let e_plus = 1e4 * (a_bid / b_ask).ln();
+        let e_minus = 1e4 * (b_bid / a_ask).ln();
+        assert!((v.plus.e_bp.unwrap() - e_plus).abs() < 1e-6);
+        assert!((v.minus.e_bp.unwrap() - e_minus).abs() < 1e-6);
+        // 恒等式：ε⁺ = −e⁻，所以 φ_close⁺ = −e⁻ − x ≥ 0
+        let x = 1e4 * (100.11f64 / 100.01f64).ln();
+        assert!((v.x_mid_bp.unwrap() - x).abs() < 1e-6);
+        let phi_plus = -e_minus - x;
+        assert!(phi_plus > 0.0);
+        // s_exit = φ + 半价差之和
+        let half = (1e4 * (100.12f64 / 100.10f64).ln() + 1e4 * (100.02f64 / 100.00f64).ln()) / 2.0;
+        assert!((v.plus.s_exit_bp.unwrap() - (phi_plus + half)).abs() < 1e-6);
+        // 资金费：方向 +（空 A 多 B）净收入 fa − fb = 0.4bp/h，η=0.5，H=2 → carry=0.4
+        assert!((v.plus.cost.unwrap().carry - 0.4).abs() < 1e-9);
+        assert!(v.minus.cost.unwrap().carry < 0.0);
+        // 方向 + 的边际 = e⁺ − μ（μ 此刻为 0）
+        assert!((v.plus.margin_bp.unwrap() - e_plus).abs() < 1e-6);
+        assert!((v.minus.margin_bp.unwrap() - e_minus).abs() < 1e-6);
+    }
+
+    #[test]
+    fn gap_requests_resync_and_invalidates() {
+        let mut e = engine();
+        let mut out = vec![];
+        feed_books(&mut e, T0, &mut out);
+        e.on_event(&ev(Venue::Lighter, T0 + 10, Payload::BookDelta { bids: vec![lv("100.00", "0")], asks: vec![], begin_nonce: 1, nonce: 2 }), &mut out);
+        assert!(out.is_empty());
+        e.on_event(&ev(Venue::Lighter, T0 + 20, Payload::BookDelta { bids: vec![], asks: vec![], begin_nonce: 99, nonce: 100 }), &mut out);
+        assert!(matches!(out.as_slice(), [EngineOut::Feed(FeedCmd::Resync { pair: 0 })]));
+        assert_eq!(e.health().lighter_gaps, 1);
+        assert_eq!(e.health().resync_requests, 1);
+        // 失同步期间的增量被忽略，视图里 BOOK 检查失败
+        let v = &e.views(T0 + 30)[0];
+        assert!(!v.checks.iter().find(|c| c.code == "BOOK").unwrap().ok);
+        assert!(!v.tradable_plus && !v.tradable_minus);
+    }
+
+    #[test]
+    fn warmup_gate_and_bars() {
+        let mut e = engine();
+        let mut out = vec![];
+        feed_books(&mut e, T0, &mut out);
+        // 跑 40 分钟（RTH 内），每秒刷新一次存活证据并 tick
+        for s in 0..2400 {
+            let ts = T0 + s * 1000;
+            e.on_event(&ev(Venue::Hyperliquid, ts, Payload::Ctx(CtxUpdate { oracle: Some(100.0), ..Default::default() })), &mut out);
+            e.on_event(&ev(Venue::Lighter, ts, Payload::Ctx(CtxUpdate { index: Some(100.0), ..Default::default() })), &mut out);
+            e.on_tick(ts, &mut out);
+        }
+        let bars = out.iter().filter(|o| matches!(o, EngineOut::Bar(_))).count();
+        assert!(bars > 400, "bars={bars}");
+        assert!(out.iter().any(|o| matches!(o, EngineOut::State { .. })));
+        let v = &e.views(T0 + 2399 * 1000)[0];
+        assert!(v.warmed, "samples={} rth={}", v.samples, v.rth_minutes);
+        assert_eq!(v.session, "RTH");
+        // 簿口价差很小，但 e⁺ ≈ 8bp 是否过阈值取决于成本；这里只验证检查项齐全
+        for code in ["LINK", "FRESH_A", "FRESH_B", "BOOK", "ORACLE", "WARMUP", "SANITY", "SESSION", "MIN_SIZE", "MAPPING", "DEPTH+", "EDGE+", "DEPTH−", "EDGE−"] {
+            assert!(v.checks.iter().any(|c| c.code == code), "缺少检查项 {code}");
+        }
+        // 估计器状态可恢复
+        let json = out.iter().rev().find_map(|o| if let EngineOut::State { json, .. } = o { Some(json.clone()) } else { None }).unwrap();
+        let mut e2 = engine();
+        assert!(e2.restore_estimator(0, &json));
+    }
+
+    #[test]
+    fn stale_data_blocks_trading() {
+        let mut e = engine();
+        let mut out = vec![];
+        feed_books(&mut e, T0, &mut out);
+        let v = &e.views(T0 + 10_000)[0];
+        assert!(!v.checks.iter().find(|c| c.code == "FRESH_A").unwrap().ok);
+        assert!(!v.tradable_plus);
+    }
+
+    fn engine_kind(kind: SessionKind, lev: u32) -> Engine {
+        let cfg = PairCfg { symbol: "BTC".into(), hl_coin: "BTC".into(), lighter_market_id: 1, enabled: true, qty_step: "0.001".into() };
+        let meta = PairMeta { hl_growth: true, hl_max_leverage: lev, lighter_min_base: 0.04, qty_step: 0.001, mapping_ok: true, session_kind: kind, ..Default::default() };
+        Engine::new(vec![(cfg, meta)], Params::default(), Calendar::nyse_default())
+    }
+
+    /// 周六同一时刻 11:00 美东
+    const T_SAT: i64 = T0 + 24 * 3_600_000;
+
+    #[test]
+    fn session_is_per_pair_a_24x7_pair_has_no_session_markup_and_no_luld_band() {
+        let q = Qty::parse("5").unwrap();
+        let mut out = vec![];
+
+        // 全天候的对：周六也是“正常时段”，阈值倍数 1.0，LULD 带关闭（哪怕杠杆已知）
+        let mut c = engine_kind(SessionKind::Continuous, 25);
+        feed_books(&mut c, T_SAT, &mut out);
+        assert_eq!(c.session_info_of(0, T_SAT), SessionInfo::continuous());
+        let d = c.eval_dir(0, Dir::Plus, q, T_SAT).unwrap();
+        assert_eq!(d.session_mult, 1.0);
+        assert!(d.luld_ok);
+        assert!(c.pair_gates(0, T_SAT).iter().find(|g| g.code == "SESSION").unwrap().ok);
+
+        // 美股的对：周六休市，阈值 ×1.5，而且没有收盘参考价就不让开（LULD 未知）
+        let mut n = engine_kind(SessionKind::Nyse, 25);
+        feed_books(&mut n, T_SAT, &mut out);
+        assert_eq!(n.session_info_of(0, T_SAT).state, SessionState::Weekend);
+        let d = n.eval_dir(0, Dir::Plus, q, T_SAT).unwrap();
+        assert_eq!(d.session_mult, 1.5);
+        assert!(!d.luld_ok);
+        assert!(!n.pair_gates(0, T_SAT).iter().find(|g| g.code == "SESSION").unwrap().ok);
+
+        // 同样的盘口、同样的成本：全天候对在周六的阈值 = 美股对在 RTH 的阈值
+        let mut r = engine_kind(SessionKind::Nyse, 25);
+        feed_books(&mut r, T0, &mut out);
+        let rth = r.eval_dir(0, Dir::Plus, q, T0).unwrap();
+        let cont = c.eval_dir(0, Dir::Plus, q, T_SAT).unwrap();
+        assert_eq!(rth.thresholds_bp, cont.thresholds_bp);
+    }
+
+    #[test]
+    fn min_book_levels_gate_requires_depth_on_both_books() {
+        let mk = |levels: usize| {
+            let cfg = PairCfg { symbol: "NVDA".into(), hl_coin: "io:NVDA".into(), lighter_market_id: 15, enabled: true, qty_step: "0.001".into() };
+            let meta = PairMeta { hl_growth: true, lighter_min_base: 0.04, qty_step: 0.001, mapping_ok: true, ..Default::default() };
+            Engine::new(vec![(cfg, meta)], Params { min_book_levels: levels, ..Params::default() }, Calendar::nyse_default())
+        };
+        let deep = |e: &mut Engine, n: usize, out: &mut Vec<EngineOut>| {
+            let side = |base: f64, dir: f64| (0..n).map(|i| lv(&format!("{:.2}", base + dir * 0.02 * i as f64), "50")).collect::<Vec<_>>();
+            e.on_event(&ev(Venue::Hyperliquid, T0, Payload::Link(LinkState::Up)), out);
+            e.on_event(&ev(Venue::Lighter, T0, Payload::Link(LinkState::Up)), out);
+            e.on_event(&ev(Venue::Hyperliquid, T0, Payload::BookSnapshot { bids: side(100.10, -1.0), asks: side(100.12, 1.0), nonce: None }), out);
+            e.on_event(&ev(Venue::Lighter, T0, Payload::BookSnapshot { bids: side(100.00, -1.0), asks: side(100.02, 1.0), nonce: Some(1) }), out);
+        };
+        let book_ok = |e: &Engine| e.pair_gates(0, T0).into_iter().find(|g| g.code == "BOOK").unwrap();
+        let mut out = vec![];
+
+        // 只要求 1 档（代码默认值）：单档盘口通过
+        let mut e = mk(1);
+        deep(&mut e, 1, &mut out);
+        assert!(book_ok(&e).ok);
+        // 要求 3 档（策略模板的默认值）：单档不过，档数写进了检查详情；3 档才过
+        let mut e = mk(3);
+        deep(&mut e, 1, &mut out);
+        let g = book_ok(&e);
+        assert!(!g.ok && g.detail.contains("至少 3 档"), "{}", g.detail);
+        deep(&mut e, 3, &mut out);
+        assert!(book_ok(&e).ok);
+    }
+}

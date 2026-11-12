@@ -1,0 +1,129 @@
+/* 断点只有两个，壳和页面都用同一套：≤1024px 平板（侧栏自动收成图标栏、页面改单列）、≤767px 手机（侧栏变抽屉、表格横滚）。
+   CSS 媒体查询里不能用变量，所以数字直接写在各处——改的时候全局搜 1024 / 767（JS 侧在 layout/layoutStore.tsx）。 */
+/* 设计 token —— 视觉语言取自 peek.bot：近黑底、单一强调色（默认靛蓝）、Inter + Geist Mono。
+   绿色只保留给语义（涨 / 成功），不再作为品牌强调色。 */
+:root {
+  --cjk: 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', 'Source Han Sans SC', sans-serif;
+  --sans: 'Inter', var(--cjk);
+  --mono: 'Geist Mono', ui-monospace, 'SFMono-Regular', Menlo, Consolas, var(--cjk);
+
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-o: cubic-bezier(0.16, 1, 0.3, 1);
+  --spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+
+  --hdh: 52px;
+  --tabh: 40px;
+  --sb-w: 236px;
+  --sb-w-c: 60px;
+
+  /* 字号只有这 7 档（以前有 15 种：10.5 / 11 / 11.5 / 12 / 12.5 / 13 / 13.5 …，差半个像素没有任何意义，反而让层级模糊）。
+     新样式一律用这些变量，别再写裸的 px（手机上输入框的 16px 是防 iOS 放大，有意写死）。 */
+  --fs-xs: 11px; /* 徽标、时间、角注 */
+  --fs-sm: 12px; /* 提示、副标题、表头 */
+  --fs-base: 13px; /* 正文、表格、控件 */
+  --fs-md: 14px; /* 稍大的正文、卡片标题 */
+  --fs-lg: 18px; /* 页面小标题、品牌字 */
+  --fs-xl: 22px; /* 页面标题 */
+  --fs-kpi: 34px; /* 总览大数字 */
+
+  --r1: 6px;
+  --r2: 8px;
+  --r3: 10px;
+  --r4: 14px;
+  --r5: 18px;
+  --rq: 22px;
+
+  --accent: #7c86ff;
+  --on-accent: #0e0e0e;
+  --accent-soft: color-mix(in srgb, var(--accent) 14%, transparent);
+  --accent-line: color-mix(in srgb, var(--accent) 42%, transparent);
+
+  --pad: 24px;
+  --gap: 16px;
+  --row-h: 44px;
+  --ctl-h: 34px;
+}
+
+:root[data-density='compact'] {
+  --pad: 16px;
+  --gap: 12px;
+  --row-h: 36px;
+  --ctl-h: 30px;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #11120f;
+  --bg-sunken: #0c0d0b;
+  --surface: #171814;
+  --surface-2: #1d1e19;
+  --surface-3: #262721;
+  --border: rgba(255, 255, 255, 0.07);
+  --border-strong: rgba(255, 255, 255, 0.15);
+  --fg: #ededed;
+  --fg-2: #a6a79f;
+  /* --fg-3：表头、字段提示、时间、面包屑等真实信息在用。原值 #6c6e66 在卡片上只有 3.45:1（surface-3 上 2.9:1），
+     提到 #8a8c84：卡片上 5.2:1，surface-3 上 4.4:1。 */
+  --fg-3: #8a8c84;
+  --hover: rgba(255, 255, 255, 0.05);
+  --active: rgba(255, 255, 255, 0.09);
+  --overlay: rgba(5, 6, 4, 0.66);
+  --shadow-pop: 0 14px 44px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.07);
+  --shadow-card: 0 1px 0 rgba(255, 255, 255, 0.03) inset;
+  --accent-fg: var(--accent);
+
+  --c-s: #e3cf9b;
+  --c-s-d: #b9a373;
+  --c-a: #a8c3bc;
+  --c-a-d: #6f8f88;
+  --c-b: #5d6158;
+  --good: #7ee08a;
+  --bad: #ff7f7f;
+  --warn: #e8c46b;
+  --info: #8f9dff;
+
+  /* 日历事件类型的分类色：刻意避开强调色（靛蓝）和语义绿 */
+  --k-launch: #6cb6ff;
+  --k-mint: #e3cf9b;
+  --k-whitelist: #a8c3bc;
+  --k-tge: #ff7ea8;
+  --k-claim: #ffab6b;
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+  --bg: #f4f4f0;
+  --bg-sunken: #ecece6;
+  --surface: #ffffff;
+  --surface-2: #f7f7f3;
+  --surface-3: #ecece6;
+  --border: rgba(20, 22, 15, 0.09);
+  --border-strong: rgba(20, 22, 15, 0.2);
+  --fg: #161712;
+  --fg-2: #5b5d54;
+  /* 原值 #8f9187 在白底只有 3.2:1，页面底 2.9:1；#686a60：白底 5.5:1，页面底 5.0:1 */
+  --fg-3: #686a60;
+  --hover: rgba(20, 22, 15, 0.05);
+  --active: rgba(20, 22, 15, 0.09);
+  --overlay: rgba(20, 22, 15, 0.42);
+  --shadow-pop: 0 14px 40px rgba(20, 22, 15, 0.16), 0 0 0 1px rgba(20, 22, 15, 0.08);
+  --shadow-card: 0 1px 2px rgba(20, 22, 15, 0.04);
+  --accent-fg: color-mix(in srgb, var(--accent) 52%, #101208);
+
+  --c-s: #c4a24a;
+  --c-s-d: #9c7e2c;
+  --c-a: #4f9a8a;
+  --c-a-d: #2f7566;
+  --c-b: #a5a89b;
+  /* 浅色下的语义色当文字用：good 原 #1f9d3a 3.5:1、warn 原 #a97b0b 3.8:1，加深到 ≥5.5:1 */
+  --good: #15782b;
+  --bad: #bf2a2a;
+  --warn: #855f05;
+  --info: #4f5bd5;
+
+  --k-launch: #2f7fd0;
+  --k-mint: #b58a1c;
+  --k-whitelist: #2f8c7b;
+  --k-tge: #d6457a;
+  --k-claim: #d9702a;
+}

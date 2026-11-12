@@ -1,0 +1,135 @@
+/* 共享：文字色（.muted / .up / .down）、表单（.field / .form-*）、提示条（.callout*）、输入框变体。
+   以前这些躺在 accounts.css / markets.css / bots.css 里（.up / .down 还各定义了一遍）：别的页面能用它们，全靠“碰巧也加载了那个文件”。
+   现在放在这个独立的文件里，页面样式表只放页面自己的东西。
+   为什么不直接并进 ui.css：这些规则原来在 accounts.css 里，加载顺序在 layout / dashboard 之后；
+   和同优先级的页面规则谁覆盖谁取决于加载顺序，所以 main.tsx 里让它紧挨着 dashboard.css、排在 accounts.css 原来的位置，行为保持不变。 */
+
+.muted {
+  color: var(--fg-3);
+}
+
+.up {
+  color: var(--good);
+}
+
+.down {
+  color: var(--bad);
+}
+
+.grow {
+  flex: 1;
+  min-width: 0;
+}
+
+/* ───────── 表单 ───────── */
+.form-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.form-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 14px;
+  align-items: start;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.field-label {
+  color: var(--fg-2);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+}
+
+.field-req {
+  margin-left: 3px;
+  color: var(--bad);
+}
+
+.field-msg {
+  color: var(--fg-3);
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+}
+
+.field-err {
+  color: var(--bad);
+}
+
+.switch-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: var(--ctl-h);
+}
+
+.form-err {
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--bad) 35%, transparent);
+  border-radius: var(--r2);
+  background: color-mix(in srgb, var(--bad) 9%, transparent);
+  color: var(--bad);
+  font-size: var(--fs-sm);
+}
+
+.form-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-sm);
+}
+
+.callout {
+  padding: 10px 12px;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--r2);
+  background: var(--accent-soft);
+  color: var(--fg-2);
+  font-size: var(--fs-sm);
+  line-height: 1.55;
+}
+
+.callout b {
+  color: var(--fg);
+  font-weight: 500;
+}
+
+/* 轮询数据过期提示（StaleBanner）：各页面共用 */
+.stale-banner {
+  margin-bottom: 12px;
+}
+
+.callout-warn {
+  border-color: color-mix(in srgb, var(--warn) 40%, transparent);
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+}
+
+.input-mono input {
+  font-family: var(--mono);
+  font-size: var(--fs-sm);
+}
+
+.input.is-invalid {
+  border-color: color-mix(in srgb, var(--bad) 60%, transparent);
+}
+
+.input.is-disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.input-reveal {
+  background: transparent;
+}
+
+.callout-bad {
+  border-color: color-mix(in srgb, var(--bad) 42%, transparent);
+  background: color-mix(in srgb, var(--bad) 9%, transparent);
+}

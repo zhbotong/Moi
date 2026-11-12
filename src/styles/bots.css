@@ -1,0 +1,357 @@
+/* Bot 管理页：列表、新建 / 编辑表单、详情抽屉（总览 / 持仓 / 事件 / 盈亏 / 配置）。沿用 accounts.css 的表格 / 表单 / callout，匹配对选择沿用 strategies.css 的 .wm */
+
+.bots-callout {
+  margin-bottom: 12px;
+}
+.bots-tbl {
+  min-width: 940px;
+}
+.bots-pairs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.bots-act {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  white-space: nowrap;
+  width: auto;
+}
+.bots-outdated {
+  color: var(--warn);
+}
+
+/* ───────── 新建 / 编辑表单 ───────── */
+.bf {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.bf-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.bf-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.bf-sec-hd {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: var(--fs-sm);
+}
+.bf-pairs li.is-off {
+  opacity: 0.55;
+}
+.bf-pick-ctl {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: none;
+}
+.bf-open {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-sm);
+}
+.bf-toggle {
+  align-self: flex-start;
+  color: var(--accent);
+  font-size: var(--fs-base);
+}
+.bf-toggle:hover {
+  text-decoration: underline;
+}
+.bf-paper {
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r2);
+  background: var(--surface-2);
+}
+.bf-paper-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* ───────── 详情抽屉 ───────── */
+.bd {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.bd > .stale-banner {
+  margin-bottom: 0;
+}
+.bd-title {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.bd-head {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.bd-ctl {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.bd-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.bd-kpis {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.bd-kpi {
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--r2);
+  background: var(--surface);
+}
+.bd-kpi-l {
+  font-size: var(--fs-sm);
+}
+.bd-kpi-v {
+  margin-top: 2px;
+  font-size: var(--fs-lg);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.bd-kpi-s {
+  margin-top: 2px;
+  font-size: var(--fs-xs);
+}
+.bd-kv dt,
+.bd-kv dd {
+  font-size: var(--fs-base);
+}
+.bd-foot {
+  margin: 8px 0 0;
+  font-size: var(--fs-sm);
+}
+.bd-callout {
+  margin: 12px 16px 0;
+}
+.bd-pairs {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+/* 事件流 */
+.ev {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-height: 520px;
+  overflow: auto;
+}
+.ev li {
+  display: grid;
+  grid-template-columns: 96px auto minmax(0, 1fr);
+  align-items: baseline;
+  gap: 10px;
+  padding: 8px 16px;
+  border-top: 1px solid var(--border);
+  font-size: var(--fs-base);
+}
+.ev li:first-child {
+  border-top: 0;
+}
+.ev-alert {
+  background: color-mix(in srgb, var(--bad) 7%, transparent);
+}
+.ev-warn {
+  background: color-mix(in srgb, var(--warn) 6%, transparent);
+}
+.ev-text {
+  word-break: break-word;
+}
+
+@media (max-width: 767px) {
+  .bf-grid,
+  .bd-kpis {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ev li {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+  }
+  .bf-pick-ctl {
+    flex-wrap: wrap;
+  }
+}
+
+/* ───────── 实盘 ───────── */
+.lc-lev {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  font-size: var(--fs-base);
+}
+.lc-note {
+  margin-top: 4px;
+  font-size: var(--fs-sm);
+}
+.lc-btn {
+  margin-top: 8px;
+}
+.lg {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.lg-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.lg-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.lg-sum {
+  margin: 0 0 8px;
+  font-size: var(--fs-base);
+  font-weight: 600;
+}
+.lg-sum.ok {
+  color: var(--good);
+}
+.lg-sum.bad {
+  color: var(--bad);
+}
+.lg-checks,
+.lg-acks {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 260px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--r2);
+}
+.lg-acks {
+  max-height: none;
+  gap: 0;
+}
+.lg-checks li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 14em) minmax(0, 1fr);
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 10px;
+  font-size: var(--fs-sm);
+  border-top: 1px solid var(--border);
+}
+.lg-checks li:first-child {
+  border-top: 0;
+}
+.lg-checks li.lg-fail {
+  background: color-mix(in srgb, var(--bad) 8%, transparent);
+}
+.lg-detail {
+  word-break: break-word;
+}
+.lg-acks li {
+  padding: 8px 10px;
+  border-top: 1px solid var(--border);
+  font-size: var(--fs-base);
+}
+.lg-acks li:first-child {
+  border-top: 0;
+}
+.lg-acks label {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  cursor: pointer;
+}
+.live-banner {
+  margin-bottom: 12px;
+}
+
+@media (max-width: 767px) {
+  .lg-checks li {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+  .lg-detail {
+    grid-column: 1 / -1;
+  }
+}
+
+/* Bot 健康状态：徽标下面的一行原因 / 悬停的完整原因 */
+.hs-reason {
+  margin-top: 3px;
+  max-width: 280px;
+  font-size: var(--fs-sm);
+  line-height: 1.4;
+  color: var(--fg-2);
+}
+.hs-reason.is-warn {
+  color: var(--warn);
+}
+.hs-reason.is-bad {
+  color: var(--bad);
+}
+.hs-tip {
+  display: block;
+  max-width: 380px;
+  white-space: pre-line;
+  text-align: left;
+}
+
+/* Bot 详情：健康说明里的逐对原因 / 实盘网关芯片 */
+.bd-issues {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  list-style: disc;
+  font-size: var(--fs-sm);
+}
+.bd-note-sub {
+  margin-top: 4px;
+  font-size: var(--fs-sm);
+  opacity: 0.85;
+}
+.bd-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* 从告警点过来时被高亮的那条事件 */
+.ev li.ev-hl {
+  background: var(--accent-soft);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+/* 列表里实盘 Bot 的网关小芯片 */
+.hs-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}

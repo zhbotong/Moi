@@ -1,0 +1,148 @@
+/* 全局风控页：Kill 总开关、敞口、停用的匹配对 */
+
+.rk-banner {
+  margin-bottom: 12px;
+}
+.rk-tabs {
+  margin-bottom: 14px;
+}
+.rk-kill {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.rk-kill-btns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.rk-kill-hint {
+  margin: 0;
+  padding-left: 18px;
+  font-size: var(--fs-sm);
+}
+.rk-kill-foot {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  font-size: var(--fs-sm);
+}
+.rk-exp {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.rk-exp-hd {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: var(--fs-base);
+}
+.rk-bar {
+  height: 8px;
+  border-radius: 99px;
+  background: var(--hover);
+  overflow: hidden;
+}
+.rk-bar i {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.4s var(--ease);
+}
+.rk-bar i.is-warn {
+  background: var(--warn);
+}
+.rk-bar i.is-hot {
+  background: var(--bad);
+}
+.rk-none {
+  margin: 0;
+  font-size: var(--fs-sm);
+}
+.rk-add-pad {
+  padding: 14px 16px;
+  border-top: 1px solid var(--border);
+}
+.rk-add-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+
+@media (max-width: 767px) {
+  .rk-add-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* 运行时卡片 */
+.rk-rt {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.rk-rt-h {
+  margin: 0 0 8px;
+  font-size: var(--fs-base);
+  font-weight: 600;
+}
+.rk-feeds {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.rk-feeds li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  font-size: var(--fs-base);
+}
+.rk-rec {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-bottom: 8px;
+  font-size: var(--fs-base);
+}
+
+.rk-hold-tag {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: color-mix(in srgb, var(--bad) 14%, transparent);
+  color: var(--bad);
+  font-size: var(--fs-xs);
+}
+
+/* 限额使用度 */
+.rk-uses {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.rk-use-bot {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.rk-use-name {
+  font-size: var(--fs-base);
+  font-weight: 600;
+}
+.rk-use {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.rk-use-hint {
+  font-size: var(--fs-sm);
+}

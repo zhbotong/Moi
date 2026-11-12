@@ -1,0 +1,29 @@
+[Unit]
+Description=Moi (strategy and bot console)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=moi
+Group=moi
+WorkingDirectory=/opt/moi
+ExecStart=/opt/moi/moid /opt/moi/config/moi.toml
+Restart=on-failure
+RestartSec=3
+# moid 收到 SIGTERM 会优雅退出：HTTP 收尾（≤5 秒）→ 实盘 Bot 先平仓再停（≤20 秒）→ 关键状态落库（≤5 秒）。
+# 给够时间，别让 systemd 在它平仓到一半时补一刀 SIGKILL
+TimeoutStopSec=40
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/opt/moi/data
+MemoryMax=1G
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

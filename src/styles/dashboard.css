@@ -1,0 +1,515 @@
+/* ───────── 仪表盘网格（基于容器宽度，而非视口，侧栏折叠也能正确响应） ───────── */
+.dg {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: var(--gap);
+}
+.kpis {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--gap);
+}
+.col-8 {
+  grid-column: span 8;
+  min-width: 0;
+}
+.col-4 {
+  grid-column: span 4;
+  min-width: 0;
+}
+.col-12 {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+/* 同一行的两张卡等高：内容区撑满，页脚 / 说明文字钉在卡片底部，不留大片空白 */
+.col-8 > .card,
+.col-4 > .card {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+.col-8 > .card > .card-bd,
+.col-4 > .card > .card-bd {
+  flex: 1;
+  min-width: 0;
+}
+@container page (max-width: 1080px) {
+  .col-8,
+.col-4 {
+    grid-column: 1 / -1;
+  }
+  .kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@container page (max-width: 560px) {
+  .kpis {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* ───────── KPI ───────── */
+.kpi-bd {
+  padding: 16px 18px 14px;
+}
+.kpi-in {
+  animation: kpi-in 0.55s var(--ease-o) both;
+}
+@keyframes kpi-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+}
+.kpi-label {
+  color: var(--fg-2);
+  font-size: var(--fs-base);
+}
+.kpi-value {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 6px;
+  margin-top: 10px;
+}
+.kpi-num {
+  font-size: var(--fs-kpi);
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+}
+.kpi-unit {
+  color: var(--fg-2);
+  font-size: var(--fs-base);
+}
+.kpi-sub {
+  margin-top: 4px;
+  color: var(--fg-3);
+  font-size: var(--fs-sm);
+}
+.kpi-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 14px;
+}
+.kpi-vs {
+  color: var(--fg-3);
+  font-size: var(--fs-sm);
+  white-space: nowrap;
+}
+.kpi-vs.is-wrap {
+  white-space: normal;
+  line-height: 1.45;
+}
+
+.chart {
+  position: relative;
+  margin: 0 -4px;
+  border-radius: var(--r2);
+}
+.chart svg {
+  overflow: visible;
+  touch-action: pan-y;
+}
+.ch-grid {
+  stroke: var(--border);
+  stroke-dasharray: 3 4;
+}
+.ch-axis {
+  stroke: var(--border-strong);
+}
+.ch-text {
+  fill: var(--fg-3);
+  font-family: var(--mono);
+  font-size: var(--fs-xs);
+}
+.ch-cross {
+  stroke: var(--border-strong);
+  stroke-dasharray: 3 3;
+}
+@keyframes draw {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+@keyframes fade {
+  to {
+    opacity: 1;
+  }
+}
+.chart-tip {
+  position: absolute;
+  z-index: 5;
+  min-width: 150px;
+  padding: 9px 11px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r3);
+  background: var(--surface-2);
+  box-shadow: var(--shadow-pop);
+  font-size: var(--fs-sm);
+  pointer-events: none;
+  transform: translateX(14px);
+}
+.chart-tip[data-flip] {
+  transform: translateX(calc(-100% - 14px));
+}
+.chart-tip-title {
+  margin-bottom: 5px;
+  color: var(--fg-2);
+  font-size: var(--fs-sm);
+}
+.chart-tip-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  line-height: 1.75;
+}
+.chart-tip-row i {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+}
+.chart-tip-row span {
+  flex: 1;
+  color: var(--fg-2);
+}
+.chart-tip-row b {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ───────── 分段条（StackBar，回测报告用） ───────── */
+.stack {
+  display: flex;
+  gap: 3px;
+  margin-top: 16px;
+}
+.stack-seg {
+  flex-basis: 0;
+  min-width: 8px;
+}
+.stack-fill {
+  flex: 1;
+  border-radius: 4px;
+  background: var(--seg);
+  transition: filter 0.16s var(--ease);
+}
+.stack-seg:first-child .stack-fill {
+  border-radius: 99px 4px 4px 99px;
+}
+.stack-seg:last-child .stack-fill {
+  border-radius: 4px 99px 99px 4px;
+}
+.stack-seg:hover .stack-fill {
+  filter: brightness(1.18);
+}
+.note {
+  margin-top: 10px;
+  color: var(--fg-3);
+  font-size: var(--fs-sm);
+}
+@keyframes grow {
+  from {
+    transform: scaleX(0);
+  }
+}
+.tbl-wrap {
+  overflow-x: auto;
+}
+.tbl {
+  width: 100%;
+  min-width: 680px;
+  font-size: var(--fs-base);
+}
+.tbl th {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  color: var(--fg-3);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  text-align: left;
+  white-space: nowrap;
+}
+.tbl td {
+  padding: 9px 12px;
+  height: var(--row-h);
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+/* 能点的行才有手形光标和悬停高亮：带 tabindex（键盘也能进）或 .is-clickable 的行。
+   点一行 = 打开这一项（详情 / 编辑），和行末 ⋯ 菜单里的第一项是同一件事；没有动作的行（数据源、市场浏览、各种明细）就是普通行，不假装能点 */
+.tbl tbody tr {
+  transition: background 0.14s var(--ease);
+}
+.tbl tbody tr[tabindex],
+.tbl tbody tr.is-clickable {
+  cursor: pointer;
+}
+.tbl tbody tr[tabindex]:hover,
+.tbl tbody tr.is-clickable:hover {
+  background: var(--hover);
+}
+.tbl tbody tr[data-selected] {
+  background: var(--accent-soft);
+}
+.tbl tbody tr:last-child td {
+  border-bottom: 0;
+}
+.tbl tbody tr:focus-visible {
+  outline-offset: -2px;
+  border-radius: 0;
+}
+.tbl .c-chk {
+  width: 44px;
+  padding-left: 16px;
+  padding-right: 0;
+}
+.tbl .num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.good {
+  color: var(--good);
+}
+.tbl-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px 10px 16px;
+  border-top: 1px solid var(--border);
+  color: var(--fg-3);
+  font-size: var(--fs-sm);
+}
+.src-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  margin-left: 8px;
+  padding: 0 7px;
+  border-radius: 99px;
+  background: var(--hover);
+  color: var(--fg-2);
+  font-size: var(--fs-xs);
+  vertical-align: 1px;
+  transition: background 0.14s var(--ease), color 0.14s var(--ease);
+}
+.src-chip:hover {
+  background: var(--active);
+  color: var(--fg);
+}
+
+/* 折线图（LineChart）：线不用 .ch-line 的“画出来”动画——它会和虚线冲突，而且实时数据每次刷新都不该重播入场动画 */
+.lc-line {
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.lc-band {
+  opacity: 0.13;
+}
+
+/* ───────── 总览页 ───────── */
+.ov-name {
+  padding: 0;
+  color: var(--fg);
+  font-weight: 500;
+  text-align: left;
+}
+.ov-name:hover {
+  color: var(--accent);
+}
+.ov-alerts li + li {
+  border-top: 1px solid var(--border);
+}
+.ov-alerts button {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding: 10px 16px;
+  text-align: left;
+  transition: background 0.14s var(--ease);
+}
+.ov-alerts button:hover {
+  background: var(--hover);
+}
+.ov-alert-hd {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: var(--fs-base);
+}
+.ov-alert-hd .muted {
+  margin-left: auto;
+  font-size: var(--fs-xs);
+}
+.ov-alert-tx {
+  color: var(--fg-2);
+  font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
+}
+.ov-sys li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 0;
+  font-size: var(--fs-base);
+}
+.ov-sys li + li {
+  border-top: 1px solid var(--border);
+}
+.ov-sys-l {
+  color: var(--fg-2);
+}
+.ov-foot {
+  margin-top: 12px;
+  font-size: var(--fs-sm);
+  line-height: 1.55;
+}
+.ov-pnl-sum {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 20px;
+  margin-bottom: 8px;
+  color: var(--fg-2);
+  font-size: var(--fs-base);
+}
+.ov-pnl-sum b {
+  font-variant-numeric: tabular-nums;
+}
+.ov-acc-total {
+  margin-right: 8px;
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+}
+/* 账户状态里的错误原文可能很长（带 URL 和底层错误链）：单行截断，完整内容在悬停提示里 */
+.ov-acc-err {
+  display: block;
+  max-width: 360px;
+  overflow: hidden;
+  font-size: var(--fs-sm);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ov-acc-err[data-tone='bad'] {
+  color: var(--bad);
+}
+.ov-acc-err[data-tone='warn'] {
+  color: var(--warn);
+}
+
+/* 总览顶部：需要你处理 */
+.ov-attn {
+  grid-column: 1 / -1;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r3);
+  background: var(--surface);
+  overflow: hidden;
+}
+.ov-attn-hd {
+  margin: 0;
+  padding: 10px 16px 6px;
+  font-size: var(--fs-base);
+  font-weight: 600;
+}
+.ov-attn li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--border);
+  border-left: 3px solid transparent;
+}
+.ov-attn li[data-tone='bad'] {
+  border-left-color: var(--bad);
+  color: var(--bad);
+}
+.ov-attn li[data-tone='warn'] {
+  border-left-color: var(--warn);
+  color: var(--warn);
+}
+.ov-attn-tx {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  font-size: var(--fs-base);
+  color: var(--fg);
+}
+.ov-attn-tx span {
+  color: var(--fg-2);
+  font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
+}
+.ov-ok {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--r3);
+  background: color-mix(in srgb, var(--good) 8%, transparent);
+  color: var(--good);
+  font-size: var(--fs-base);
+}
+.ov-ok span {
+  color: var(--fg-2);
+}
+.kpi-link {
+  display: block;
+  width: 100%;
+  text-align: left;
+  color: inherit;
+}
+.kpi.is-link:hover {
+  border-color: var(--border-strong);
+}
+
+/* 可排序的表头 */
+.th-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  white-space: nowrap;
+}
+.th-sort svg {
+  opacity: 0.45;
+}
+.th-sort:hover,
+.th-sort[data-on] {
+  color: var(--fg);
+}
+.th-sort:hover svg,
+.th-sort[data-on] svg {
+  opacity: 1;
+}
+
+/* 窄屏横向滚动时，卡片里表格的「操作」列固定在右边，不用横滑才点得到启停按钮。
+   底色必须是实的（盖住滑到下面的内容），悬停 / 选中的高亮用渐变叠在实色上 */
+.card .tbl td.c-act,
+.card .tbl td.c-act2,
+.card .tbl th[aria-label='操作'] {
+  position: sticky;
+  right: 0;
+  z-index: 1;
+  background-color: var(--surface);
+}
+.card .tbl tbody tr[tabindex]:hover td.c-act,
+.card .tbl tbody tr.is-clickable:hover td.c-act,
+.card .tbl tbody tr[tabindex]:hover td.c-act2 {
+  background-image: linear-gradient(var(--hover), var(--hover));
+}
+.card .tbl tbody tr[data-selected] td.c-act,
+.card .tbl tbody tr[data-selected] td.c-act2 {
+  background-image: linear-gradient(var(--accent-soft), var(--accent-soft));
+}

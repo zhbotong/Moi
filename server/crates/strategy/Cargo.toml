@@ -1,0 +1,18 @@
+[package]
+name = "moi-strategy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+moi-core.workspace = true
+moi-book.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

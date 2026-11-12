@@ -1,0 +1,48 @@
+# Moi 生产配置（bun.zhangbotong.xyz）。后端只监听回环地址，对外由 Caddy 做 HTTPS 反代。
+[server]
+listen = "127.0.0.1:8787"
+data_dir = "/opt/moi/data"
+# 生产没有 Vite 开发 / 预览端口
+dev_ports = []
+# Caddy 转发过来的 Host 就是域名本身（不带端口）
+extra_allowed_hosts = ["bun.zhangbotong.xyz"]
+# 日志同时写进 <data_dir>/logs/moid.log（权限 0600，按大小轮转；journald 在这台机器上存在内存里，几个小时就被刷掉）。
+# 磁盘占用上限约 (log_keep + 1) × log_max_mb；不想要文件就把 log_to_file 设成 false
+log_to_file = true
+log_max_mb = 20
+log_keep = 5
+
+[lighter]
+# 官方 lighter-go 的共享库（Apache-2.0）：已经构建好放在 server/lib/ 里（线上是 /opt/moi/lib/），相对路径按本配置文件所在目录解析。
+# 留空 = 只做只读校验（查账户、查 nonce），不检查 API 私钥能否签名，实盘预检也会失败。
+# 加载它不会打开实盘——实盘总闸是下面 [strategy] 的 allow_live。重新构建：scripts/build-signer.sh；说明见 server/lib/README.md
+signer_lib = "../lib/lighter-signer-linux.so"
+
+[catalog]
+sync_interval_minutes = 30
+stale_minutes = 120
+deviation_threshold_bp = 300
+
+[strategy]
+enabled = true
+# 行情录制默认关（开关在「全局风控」页）；这台机器磁盘小，上限压到 2 GB、只留 3 天
+rec_dir = "/opt/moi/data/rec"
+rec_retention_days = 3
+rec_max_gb = 2
+
+# 实盘总闸：这台服务器上关着。实盘路径从未在真实交易所跑过；要开请改这里并重启 moid。
+allow_live = false
+live_max_total_notional_usd = 1000
+probation_u_usd = 25
+require_paper_days = 14
+
+# ───────── 对外告警（线上没有配之前，告警只在界面里；配好后重启 moi 生效）─────────
+# Bot 的 P0 / P1 告警（对冲守护补腿失败后的冻结、持仓与 lot 对不上、熔断、引擎崩溃……）以前只出现在界面右上角的铃铛里：
+# 没人盯着页面就谁也不知道，裸敞口会一直挂在交易所上。配了 Telegram 之后，实盘 Bot 的这些告警会推送到你的手机（纸面 Bot 的不推）：
+# 一阵告警合并成一条消息，每小时最多 20 条；moid 启动 / 退出也会通知（重启会让所有人退出登录、Bot 回到暂停）。
+# 步骤：在 @BotFather 里建机器人拿 token → 让它进你的群（或你先给它发一句话）→ 用
+#   https://api.telegram.org/bot<token>/getUpdates 看 chat id（群是负数）→ 填在下面 → 运行 `moid test-alert 这个文件` 试一下。
+# **token 等于这个机器人的密码**：这个文件只给运行 moid 的用户读（chmod 600），别提交进版本库。两项都留空 = 不启用；只填一项会拒绝启动。
+# [alerts.telegram]
+# bot_token = "123456789:AAxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+# chat_id = "-1001234567890"

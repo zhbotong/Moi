@@ -1,0 +1,11 @@
+[package]
+name = "moi-risk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+moi-core.workspace = true
+moi-portfolio.workspace = true
+serde.workspace = true

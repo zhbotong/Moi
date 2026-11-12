@@ -1,0 +1,42 @@
+[package]
+name = "moi-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+moi-core.workspace = true
+moi-venue-api.workspace = true
+moi-venue-hl.workspace = true
+moi-venue-lighter.workspace = true
+moi-strategy.workspace = true
+moi-trader.workspace = true
+moi-sim.workspace = true
+moi-accounts.workspace = true
+moi-risk.workspace = true
+moi-recorder.workspace = true
+moi-live.workspace = true
+moi-portfolio.workspace = true
+chrono.workspace = true
+moi-store.workspace = true
+moi-catalog.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+anyhow.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+
+[features]
+# 测试专用的入口（`Runtime::abort_actor_for_test`）。只由下面的 dev-dependency 自引用打开，正式构建里没有
+test-util = []
+
+[dev-dependencies]
+moi-runtime = { path = ".", features = ["test-util"] }
+moi-execution.workspace = true
+tempfile = "3"
+axum.workspace = true
+tokio-tungstenite.workspace = true

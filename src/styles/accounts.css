@@ -1,0 +1,374 @@
+/* 账户管理页：密钥库状态条、账户表、表单、详情抽屉。只用 tokens.css 里的变量，深 / 浅主题自动适配 */
+
+code {
+  font-family: var(--mono);
+  font-size: 0.92em;
+}
+
+.acct-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap);
+}
+
+/* ───────── 密钥库状态条 ───────── */
+.vault-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 20px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--r4);
+  background: var(--surface);
+}
+.vault-bar.is-open {
+  border-color: color-mix(in srgb, var(--good) 28%, var(--border));
+}
+.vault-state {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  min-width: 0;
+  flex: 1 1 380px;
+}
+.vault-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--fg-2);
+}
+.vault-bar.is-open .vault-icon {
+  color: var(--good);
+}
+.vault-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-md);
+  font-weight: 500;
+}
+.vault-desc {
+  margin-top: 3px;
+  max-width: 62ch;
+  color: var(--fg-2);
+  font-size: var(--fs-sm);
+}
+.vault-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+/* ───────── 账户表 ───────── */
+.acct-tbl {
+  min-width: 860px;
+}
+.acct-tbl tbody tr.is-off td {
+  opacity: 0.55;
+}
+.acct-tbl tbody tr.is-off td:last-child,
+.acct-tbl tbody tr.is-off td:nth-last-child(2) {
+  opacity: 1;
+}
+.acct-name {
+  font-weight: 500;
+}
+.acct-note {
+  max-width: 220px;
+  overflow: hidden;
+  font-size: var(--fs-sm);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mono-sm {
+  font-size: var(--fs-sm);
+}
+.status-cell {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+}
+.status-time {
+  font-size: var(--fs-xs);
+}
+.c-act {
+  width: 44px;
+  text-align: right;
+}
+.key-chips {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.key-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--fg-2);
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+}
+.key-chip code {
+  color: var(--fg-3);
+  font-size: var(--fs-xs);
+}
+.key-chip.is-removed {
+  opacity: 0.5;
+  text-decoration: line-through;
+}
+
+.preset-line {
+  margin-top: -6px;
+}
+
+.saved-key {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.saved-key-addr {
+  color: var(--fg-3);
+  font-size: var(--fs-xs);
+  word-break: break-all;
+}
+.saved-key-actions {
+  display: flex;
+  gap: 4px;
+  margin-left: auto;
+}
+.key-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: flex-start;
+}
+.key-row {
+  width: 100%;
+}
+.key-row-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.key-idx {
+  flex: none;
+  width: 76px;
+}
+.key-row-note {
+  flex: 1;
+  font-size: var(--fs-sm);
+}
+.key-row.is-removed .key-idx {
+  opacity: 0.5;
+}
+
+/* ───────── 详情抽屉 ───────── */
+.detail-title {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.dsec + .dsec {
+  margin-top: 24px;
+  padding-top: 20px;
+  border-top: 1px solid var(--border);
+}
+.dsec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.dsec-title {
+  margin-bottom: 10px;
+  font-size: var(--fs-base);
+  font-weight: 600;
+}
+.dsec-head .dsec-title {
+  margin-bottom: 0;
+}
+.dsec-empty {
+  font-size: var(--fs-sm);
+}
+.kv {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr);
+  gap: 8px 12px;
+  font-size: var(--fs-sm);
+}
+.kv dt {
+  color: var(--fg-3);
+}
+.kv dd {
+  min-width: 0;
+  word-break: break-all;
+}
+.checks {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.check {
+  display: flex;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r2);
+  background: var(--surface-2);
+}
+.check-icon {
+  flex: none;
+  margin-top: 1px;
+}
+.check-ok .check-icon {
+  color: var(--good);
+}
+.check-warn .check-icon {
+  color: var(--warn);
+}
+.check-fail {
+  border-color: color-mix(in srgb, var(--bad) 35%, var(--border));
+}
+.check-fail .check-icon {
+  color: var(--bad);
+}
+.check-skip .check-icon {
+  color: var(--fg-3);
+}
+.check-body {
+  min-width: 0;
+}
+.check-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-base);
+  font-weight: 500;
+}
+.check-tag {
+  color: var(--fg-3);
+  font-size: var(--fs-xs);
+  font-weight: 400;
+}
+.check-detail {
+  margin-top: 2px;
+  color: var(--fg-2);
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+  word-break: break-word;
+}
+.mini-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.mini-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r2);
+  background: var(--surface-2);
+}
+.mini-kpi-l {
+  color: var(--fg-3);
+  font-size: var(--fs-xs);
+}
+.mini-kpi-v {
+  font-size: var(--fs-md);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.tbl-mini {
+  min-width: 0;
+  font-size: var(--fs-sm);
+}
+.tbl-mini td,
+.tbl-mini th {
+  padding-left: 8px;
+  padding-right: 8px;
+}
+.ov-skel {
+  display: grid;
+  gap: 10px;
+}
+.ov-time {
+  margin-top: 10px;
+  font-size: var(--fs-xs);
+}
+
+/* ───────── 操作记录 ───────── */
+.audit {
+  padding: 4px 0 8px;
+}
+.audit-row {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  padding: 8px 16px;
+  font-size: var(--fs-sm);
+}
+.audit-row + .audit-row {
+  border-top: 1px solid var(--border);
+}
+.audit-time {
+  flex: none;
+  width: 92px;
+  font-variant-numeric: tabular-nums;
+}
+.audit-act {
+  font-weight: 500;
+}
+.audit-target {
+  color: var(--fg-2);
+}
+.audit-detail {
+  font-size: var(--fs-sm);
+}
+.audit-who {
+  margin-left: auto;
+  font-family: var(--mono);
+  font-size: var(--fs-xs);
+}
+.audit-empty {
+  padding: 18px 16px;
+  font-size: var(--fs-sm);
+}
+
+/* 抽屉在右侧、底部有主操作按钮：打开时把 Toast 挪到左下角，避免盖住按钮（鼠标悬停 Toast 会暂停计时，盖住后点不到按钮） */
+body:has(.ov-drawer) .toasts {
+  right: auto;
+  left: 20px;
+}
+
+.cmd {
+  display: block;
+  margin: 10px auto;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r2);
+  background: var(--surface-2);
+  color: var(--fg);
+  text-align: left;
+  user-select: all;
+}

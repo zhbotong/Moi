@@ -1,0 +1,79 @@
+# Moi 后端配置。相对路径按本文件所在目录解析。
+
+[server]
+# 只允许监听回环地址（127.0.0.1 / ::1），否则拒绝启动：服务本身没有 HTTPS，登录口令不能在网络上明文传输。
+# 界面和接口都要登录；默认账号 admin（第一次启动自动建出，登录后请改口令；忘了就用 `moid reset-admin-password`）
+listen = "127.0.0.1:8787"
+# SQLite 数据库所在目录（含加密后的交易所密钥）。已加入 .gitignore
+data_dir = "../data"
+# 经 Vite 开发 / 预览代理访问时，浏览器带的 Host 是这些端口，必须放行
+dev_ports = [5173, 4173]
+# extra_allowed_hosts = ["moi.local:8787"]
+# 日志同时写进 <data_dir>/logs/moid.log（权限 0600，按大小轮转；journald 在这台机器上存在内存里，几个小时就被刷掉）。
+# 磁盘占用上限约 (log_keep + 1) × log_max_mb；不想要文件就把 log_to_file 设成 false
+log_to_file = true
+log_max_mb = 20
+log_keep = 5
+
+[lighter]
+# 官方 lighter-go 的共享库（Apache-2.0）：已经构建好放在 server/lib/ 里（线上是 /opt/moi/lib/），相对路径按本配置文件所在目录解析。
+# 留空 = 只做只读校验（查账户、查 nonce），不检查 API 私钥能否签名，实盘预检也会失败。
+# 加载它不会打开实盘——实盘总闸是下面 [strategy] 的 allow_live。重新构建：scripts/build-signer.sh；说明见 server/lib/README.md
+signer_lib = "../lib/lighter-signer-linux.so"
+
+[catalog]
+# 市场目录：每隔多少分钟自动同步全部已启用的数据源（Hyperliquid 每个 dex 一次请求，Lighter 一次请求）；0 = 只手动同步
+sync_interval_minutes = 30
+# 数据源超过多少分钟没同步成功，匹配对会提示「数据已过期」
+stale_minutes = 120
+# 两边中间价偏差阈值（bp，300 = 3%，沿用 Top）：超过时创建匹配必须二次确认
+deviation_threshold_bp = 300
+
+[strategy]
+# 策略运行时：连交易所行情、按策略模板观察匹配对并实时出信号。关闭后模板的增删改照常，只是没有实时信号
+enabled = true
+# 美股交易日历内置了 2026–2027 的休市日。**之后所有美股时段的交易日一律按休市处理**（宁可不开仓）。
+# 每年核对完 NYSE 休市表后，在这里追加，并声明日历现在覆盖到哪一年：
+# extra_holidays = ["2028-01-17"]
+# extra_early_close = ["2028-11-24"]
+# holidays_through_year = 2028
+
+# 行情录制：把交易所的原始 WebSocket 帧录到这个目录（每个数据源一个子目录，按小时压缩），之后可以拿它做回测。
+# 录制默认关，开关在「全局风控」页（会让正在跑的行情连接重建一次）。留空 rec_dir = 不提供录制和回测。
+rec_dir = "../data/rec"
+rec_retention_days = 7
+# 录制目录的总大小上限（GB，0 = 不限）：超了就从最老的日期目录删起（今天的不删）
+rec_max_gb = 5
+
+# ───────── 实盘（高风险，默认关闭）─────────
+# 实盘路径**从未在真实交易所上跑过**：所有测试都用本地 mock 交易所；Lighter 是否接受我们的签名、Hyperliquid 的
+# extraAgents 响应格式、订单状态对账等，都需要用真实账户小额验证。登录之后（或拿到会话 / 登录口令的）任何调用方都能调 API，
+# 所以实盘的总闸只能在这个文件里开（改了要重启 moid）。打开之后仍要：预检全过 → 逐字输入 `LIVE <Bot 名称>` → 单次 token 启动。
+allow_live = false
+# 实盘 Bot 的总名义额上限（美元），压在界面里设的风控限额之上；0 = 不额外限制
+live_max_total_notional_usd = 1000
+# 是否启用试用期。true（默认）= 实盘完成 20 个来回或 72 小时之前，层数钳到 1、单笔名义额钳到 probation_u_usd；
+# false = 不钳制，实盘 Bot 一开始就按策略模板的层数和单笔额跑（总名义额上限 live_max_total_notional_usd 仍然生效）。改了要重启 moid
+require_probation = true
+# 试用期内的单笔名义额上限（美元）。require_probation = false 时用不到
+probation_u_usd = 25
+# 实盘前至少要有多少天的纸面记录（0 = 不要求，不推荐；14 与程序默认值、线上配置一致，示例里不要关掉这两层保护）
+require_paper_days = 14
+# “进入实盘”口令的哈希。生成：  echo '你的口令' | cargo run -p moid -- hash-secret
+# 配了之后武装实盘必须输入口令——登录会话被偷或登录口令泄露之后，这是最后一道挡住直接调 API 启动实盘的东西
+# live_start_secret_hash = "argon2id$m=65536,t=3,p=1$…"
+# 实盘 Bot 被系统自停（Lighter 私有订单流断开、持仓轮询连续失败——都是连接问题）之后，连接恢复并**连续稳定**这么多秒、
+# 持仓对账一致、没有冻结的 lane / 守护敞口 / kill，就自动恢复交易（每小时最多 3 次，超了就停在暂停等人）。
+# 拒单、全撤失败等造成的自停不受影响，永远要人工恢复。0 = 关闭（一律人工恢复）；否则 10–3600。改了要重启 moid
+live_auto_resume_secs = 30
+
+# ───────── 对外告警（推荐在开实盘之前配好）─────────
+# Bot 的 P0 / P1 告警（对冲守护补腿失败后的冻结、持仓与 lot 对不上、熔断、引擎崩溃……）以前只出现在界面右上角的铃铛里：
+# 没人盯着页面就谁也不知道，裸敞口会一直挂在交易所上。配了 Telegram 之后，实盘 Bot 的这些告警会推送到你的手机（纸面 Bot 的不推）：
+# 一阵告警合并成一条消息，每小时最多 20 条；moid 启动 / 退出也会通知（重启会让所有人退出登录、Bot 回到暂停）。
+# 步骤：在 @BotFather 里建机器人拿 token → 让它进你的群（或你先给它发一句话）→ 用
+#   https://api.telegram.org/bot<token>/getUpdates 看 chat id（群是负数）→ 填在下面 → 运行 `moid test-alert 这个文件` 试一下。
+# **token 等于这个机器人的密码**：这个文件只给运行 moid 的用户读（chmod 600），别提交进版本库。两项都留空 = 不启用；只填一项会拒绝启动。
+# [alerts.telegram]
+# bot_token = "123456789:AAxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+# chat_id = "-1001234567890"

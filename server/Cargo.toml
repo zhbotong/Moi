@@ -1,0 +1,76 @@
+[workspace]
+resolver = "2"
+members = [
+  "bins/moid",
+  "crates/core", "crates/venue-api", "crates/venue-hl", "crates/venue-lighter", "crates/accounts", "crates/store", "crates/catalog", "crates/api",
+  "crates/book", "crates/strategy", "crates/portfolio", "crates/risk", "crates/execution", "crates/trader", "crates/recorder", "crates/sim", "crates/live", "crates/runtime",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "UNLICENSED"
+publish = false
+
+[workspace.dependencies]
+moi-core = { path = "crates/core" }
+moi-venue-api = { path = "crates/venue-api" }
+moi-venue-hl = { path = "crates/venue-hl" }
+moi-venue-lighter = { path = "crates/venue-lighter" }
+moi-accounts = { path = "crates/accounts" }
+moi-store = { path = "crates/store" }
+moi-catalog = { path = "crates/catalog" }
+moi-api = { path = "crates/api" }
+moi-book = { path = "crates/book" }
+moi-strategy = { path = "crates/strategy" }
+moi-portfolio = { path = "crates/portfolio" }
+moi-risk = { path = "crates/risk" }
+moi-execution = { path = "crates/execution" }
+moi-trader = { path = "crates/trader" }
+moi-recorder = { path = "crates/recorder" }
+moi-sim = { path = "crates/sim" }
+moi-live = { path = "crates/live" }
+moi-runtime = { path = "crates/runtime" }
+
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "sync", "net", "signal", "fs", "io-util"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "query", "form"] }
+axum = { version = "0.8", features = ["ws"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+chrono-tz = "0.10"
+zstd = "0.14"
+proptest = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+thiserror = "2"
+anyhow = "1"
+rust-embed = "8"
+mime_guess = "2"
+parking_lot = "0.13"
+toml = "1"
+k256 = { version = "0.14", features = ["ecdsa"] }
+sha3 = "0.12"
+rmp-serde = "1"
+hex = "0.4"
+libloading = "0.8"
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+zeroize = { version = "1", features = ["derive"] }
+getrandom = "0.2"
+subtle = "2"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+# 必须是 unwind：每个 bot 的 tick 都包在 catch_unwind 里，一个 bot 的 panic 不能带走其它实盘 bot
+panic = "unwind"
+opt-level = 3
+debug = false
+strip = "symbols"
+
+[profile.dev]
+opt-level = 1

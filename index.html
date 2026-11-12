@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark light" />
+    <title>Moi · 后台</title>
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 9 10' shape-rendering='crispEdges'%3E%3Cpath fill='%23ededed' d='M2 0h5v1H2zM1 1h7v1H1zM0 2h9v7H0z'/%3E%3Cpath fill='%237c86ff' d='M2 3h1v2H2zM6 3h1v2H6z'/%3E%3C/svg%3E" />
+    <!-- 网页字体（Inter / Geist Mono）不在这里引：放在 <head> 里的样式表会阻塞首屏，Google 字体连不上时整页要等到超时。改由 src/main.tsx 在界面渲染之后再加载 -->
+    <script>
+      // 首屏前就设好主题与强调色，避免深/浅色、强调色闪烁（key 与 layoutStore.tsx 保持一致）
+      try {
+        var p = JSON.parse(localStorage.getItem('moi.layout.v2') || '{}');
+        var t = p.theme || 'dark';
+        if (t === 'system') t = matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+        document.documentElement.dataset.theme = t;
+        var accents = { indigo: '#7c86ff', cyan: '#4fe0c8', amber: '#ffc247', rose: '#ff7ea8', lime: '#81fa0a' };
+        if (accents[p.accent]) document.documentElement.style.setProperty('--accent', accents[p.accent]);
+      } catch (e) {
+        document.documentElement.dataset.theme = 'dark';
+      }
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
