@@ -449,9 +449,10 @@ impl HlExchange {
         self.post_action(&CancelByCloidAction::new(vec![CancelByCloidItem { asset, cloid: cloid_hex.to_string() }]), now_ms).await
     }
 
-    /// 该 SDK 只支持逐仓（isolated）
-    pub async fn update_leverage(&mut self, asset: u32, leverage: u32, now_ms: i64) -> Result<Value> {
-        self.post_action(&UpdateLeverageAction::isolated(asset, leverage), now_ms).await
+    /// 设置这个标的的全仓或逐仓杠杆；HIP-3 是否允许全仓由调用方先按市场元数据检查。
+    pub async fn update_leverage(&mut self, asset: u32, leverage: u32, is_cross: bool, now_ms: i64) -> Result<Value> {
+        let action = if is_cross { UpdateLeverageAction::cross(asset, leverage) } else { UpdateLeverageAction::isolated(asset, leverage) };
+        self.post_action(&action, now_ms).await
     }
 
     /// 死人开关：`time_ms` 须晚于当前时间至少 5 秒

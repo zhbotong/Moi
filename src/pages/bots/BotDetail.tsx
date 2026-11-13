@@ -12,6 +12,7 @@ import { Segmented } from '../../ui/controls';
 import { Term } from '../../ui/Term';
 import { Badge, Card, Empty, Skeleton } from '../../ui/misc';
 import { LiveInfoCard } from './LiveInfoCard';
+import { HedgeRoundsPanel } from './HedgeRounds';
 import { PairDrawer } from '../strategies/PairDrawer';
 import { SignalsGrid } from '../strategies/SignalsTable';
 import { SESSION_KIND_LABEL, type PairSignal } from '../strategies/types';
@@ -19,9 +20,9 @@ import type { BotActions } from './BotsTable';
 import { CLOSE_REASON, EVENT_KIND_LABEL, StatusBadge, botHealth, closedText, describeEvent } from './status';
 import { ALGO_LABEL, FIRST_LEG_LABEL, STOP_WAIT_SECS, type Bot, type BotEvent, type BotSnapshot, type Pnl } from './types';
 
-type Tab = 'overview' | 'signals' | 'lots' | 'events' | 'pnl' | 'config';
+type Tab = 'overview' | 'rounds' | 'signals' | 'lots' | 'events' | 'pnl' | 'config';
 
-export const DETAIL_TABS: readonly Tab[] = ['overview', 'signals', 'lots', 'events', 'pnl', 'config'];
+export const DETAIL_TABS: readonly Tab[] = ['overview', 'rounds', 'signals', 'lots', 'events', 'pnl', 'config'];
 
 /** 打开 Bot 详情时的落点（`/bots?bot=ID&tab=events&event=EID`）。`nonce` 让同一个落点能再触发一次 */
 export interface DetailFocus {
@@ -544,6 +545,7 @@ export function BotDetail({ bot, focus = null, staleSince = null, open, onClose,
                 onChange={setTab}
                 options={[
                   { value: 'overview', label: '总览', icon: 'dashboard' },
+                  ...(b.kind === 'hedge' ? [{ value: 'rounds' as const, label: '轮次', icon: 'history' as const }] : []),
                   { value: 'signals', label: '信号', icon: 'activity' },
                   { value: 'lots', label: `持仓 ${snap?.trading?.lots.length ?? 0}`, icon: 'layers' },
                   { value: 'events', label: '事件', icon: 'history' },
@@ -553,6 +555,7 @@ export function BotDetail({ bot, focus = null, staleSince = null, open, onClose,
               />
             </div>
             {tab === 'overview' && <Overview bot={b} snap={snap} onUnfreeze={(mp, s) => void unfreeze(mp, s)} />}
+            {tab === 'rounds' && b.kind === 'hedge' && <HedgeRoundsPanel botId={b.id} view={snap?.trading?.hedge} active={open} />}
             {tab === 'signals' &&
               (pairs.length === 0 ? (
                 <Card>

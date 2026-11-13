@@ -88,9 +88,11 @@ pub struct StrategyRow {
     pub archived: bool,
     pub created_at: i64,
     pub updated_at: i64,
+    /// `spread`（价差套利）/ `hedge`（跨所对冲），创建后不能改
+    pub kind: String,
 }
 
-const STRATEGY_COLS: &str = "id, name, note, params_json, version, archived, created_at, updated_at";
+const STRATEGY_COLS: &str = "id, name, note, params_json, version, archived, created_at, updated_at, kind";
 
 fn strategy_of(r: &Row<'_>) -> rusqlite::Result<StrategyRow> {
     Ok(StrategyRow {
@@ -102,6 +104,7 @@ fn strategy_of(r: &Row<'_>) -> rusqlite::Result<StrategyRow> {
         archived: r.get::<_, i64>(5)? != 0,
         created_at: r.get(6)?,
         updated_at: r.get(7)?,
+        kind: r.get(8)?,
     })
 }
 
@@ -188,10 +191,19 @@ impl Store {
 
     /// 新建模板（版本 1），并留下版本 1 的历史快照。`changes_json` 是创建原因的描述（复制自哪个模板等）。
     pub fn create_strategy(&mut self, name: &str, note: &str, params_json: &str, actor: &str, history_note: &str, now_ms: i64) -> Result<StrategyRow> {
+        self.create_strategy_kind(name, note, params_json, "spread", actor, history_note, now_ms)
+    }
+
+    /// 新建指定类型（`spread` / `hedge`）的模板。类型不对 → `Data`
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_strategy_kind(&mut self, name: &str, note: &str, params_json: &str, kind: &str, actor: &str, history_note: &str, now_ms: i64) -> Result<StrategyRow> {
+        if !matches!(kind, "spread" | "hedge") {
+            return Err(StoreError::Data(format!("未知的策略类型「{kind}」")));
+        }
         let tx = self.conn.transaction()?;
         let ins = tx.execute(
-            "INSERT INTO strategies (name, note, params_json, version, archived, created_at, updated_at) VALUES (?1, ?2, ?3, 1, 0, ?4, ?4)",
-            params![name, note, params_json, now_ms],
+            "INSERT INTO strategies (name, note, params_json, version, archived, created_at, updated_at, kind) VALUES (?1, ?2, ?3, 1, 0, ?4, ?4, ?5)",
+            params![name, note, params_json, now_ms, kind],
         );
         match ins {
             Ok(_) => {}

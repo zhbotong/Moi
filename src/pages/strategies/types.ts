@@ -11,13 +11,19 @@ export const SESSION_KIND_LABEL: Record<SessionKind, string> = { nyse: '按美�
 export interface ParamSet {
   strategy: Record<string, unknown>;
   trade: Record<string, unknown>;
+  /** 跨所对冲的参数（旧后端没有） */
+  hedge?: Record<string, unknown>;
 }
+
+/** 模板类型：价差套利 / 跨所对冲（创建后不能改） */
+export type StrategyKind = 'spread' | 'hedge';
+export const STRATEGY_KIND_LABEL: Record<StrategyKind, string> = { spread: '价差套利', hedge: '跨所对冲' };
 
 export interface SchemaField {
   path: string;
   label: string;
   unit: string;
-  group: 'signal' | 'fees' | 'estimator' | 'gates' | 'exit' | 'exec' | 'guard' | 'risk';
+  group: 'signal' | 'fees' | 'estimator' | 'gates' | 'exit' | 'exec' | 'guard' | 'risk' | 'hedge_cost' | 'hedge_slice' | 'hedge_liq';
   min: number;
   max: number;
   /** 能否推给运行中的监控 / bot；false = 下次启动才生效 */
@@ -32,6 +38,8 @@ export interface SchemaField {
 export interface SchemaGroup {
   id: string;
   label: string;
+  /** 这个分组属于哪种模板（旧后端没有 = 都显示） */
+  kinds?: StrategyKind[];
 }
 
 export interface MonitorBrief {
@@ -64,6 +72,8 @@ export interface Strategy {
   params: ParamSet;
   watch: WatchItem[];
   monitor: MonitorBrief | null;
+  /** 旧后端没有 = 价差套利 */
+  kind?: StrategyKind;
 }
 
 export interface Change {

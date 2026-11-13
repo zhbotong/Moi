@@ -79,7 +79,9 @@ pub struct UpdateLeverageAction {
     pub leverage: u32,
 }
 impl UpdateLeverageAction {
-    /// 该 SDK 只支持逐仓（isolated）：`isCross = false`
+    pub fn cross(asset: u32, leverage: u32) -> Self {
+        Self { ty: "updateLeverage", asset, is_cross: true, leverage }
+    }
     pub fn isolated(asset: u32, leverage: u32) -> Self {
         Self { ty: "updateLeverage", asset, is_cross: false, leverage }
     }
@@ -117,6 +119,7 @@ mod tests {
         let c = serde_json::to_string(&CancelByCloidAction::new(vec![CancelByCloidItem { asset: 1, cloid: "0x01".into() }])).unwrap();
         assert_eq!(c, r#"{"type":"cancelByCloid","cancels":[{"asset":1,"cloid":"0x01"}]}"#);
         assert_eq!(serde_json::to_string(&UpdateLeverageAction::isolated(200014, 3)).unwrap(), r#"{"type":"updateLeverage","asset":200014,"isCross":false,"leverage":3}"#);
+        assert_eq!(serde_json::to_string(&UpdateLeverageAction::cross(200014, 3)).unwrap(), r#"{"type":"updateLeverage","asset":200014,"isCross":true,"leverage":3}"#);
         assert_eq!(serde_json::to_string(&ScheduleCancelAction::at(5)).unwrap(), r#"{"type":"scheduleCancel","time":5}"#);
         assert_eq!(serde_json::to_string(&ScheduleCancelAction::clear()).unwrap(), r#"{"type":"scheduleCancel"}"#);
     }

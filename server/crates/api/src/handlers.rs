@@ -163,7 +163,7 @@ pub async fn vault_lock(State(st): State<ApiState>, ConnectInfo(remote): Remote,
             for id in live {
                 match rt.stop_bot(id, true).await {
                     Ok(out) if !out.flat => {
-                        return Err(ApiError::conflict("live_stop_not_flat", format!("Bot #{id} 停止了，但没有确认已经平仓（还记着 {} 个 lot，敞口可能还在交易所上）。没有上锁：先去处理敞口", out.open_lots)));
+                        return Err(ApiError::conflict("live_stop_not_flat", format!("Bot #{id} 未确认平仓（还记着 {} 个 lot，敞口可能还在交易所上）。Bot 会继续守护并尝试平仓；没有上锁", out.open_lots)));
                     }
                     Ok(_) | Err(BotError::NotRunning) => {}
                     // 别人（比如界面上刚点的“停止”）已经在停它了：等它停完再来，别在它还握着仓位时上锁

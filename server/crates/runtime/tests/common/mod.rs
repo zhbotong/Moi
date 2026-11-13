@@ -196,7 +196,7 @@ pub fn make_pair(s: &mut Store, base: &str, hl_coin: &str, lt_market: u32) -> i6
     let lt = s.upsert_source(&src("lighter", "mock-lt".into()), 1).unwrap().0;
     let mk = |ext: &str, sz: u32| NewMarket {
         ext_id: ext.into(), symbol: ext.into(), base: "NVDA".into(), status: "active".into(), size_decimals: sz, price_decimals: Some(2), min_base: Some(0.04), min_quote: Some(10.0), max_leverage: Some(20.0),
-        mark_px: Some(100.0), index_px: None, funding_bp_h: None, open_interest: None, day_ntl_vlm: None, extra_json: json!({"asset_id": 200014, "growth_mode": true}).to_string(),
+        mark_px: Some(100.0), index_px: None, funding_bp_h: None, open_interest: None, day_ntl_vlm: None, extra_json: json!({"asset_id": 200014, "growth_mode": true, "only_isolated": false}).to_string(),
     };
     // 同一个数据源下可以有多个市场：先取现有的，再追加
     let mut hl_markets: Vec<NewMarket> = s.markets_of_sources(&[hl]).unwrap().iter().map(|m| mk(&m.ext_id, 3)).collect();
@@ -239,13 +239,13 @@ pub fn fast_strategy(s: &mut Store, name: &str) -> i64 {
 /// 纸面 Bot（延迟调小，测试里成交快一点）。匹配对一律按 24x7 运行，免得测试依赖今天是不是美股交易日
 pub fn make_bot(s: &mut Store, name: &str, strategy: i64, pairs: &[i64]) -> i64 {
     let paper = json!({"hl_latency_ms": 50, "lighter_latency_ms": 50, "jitter_ms": 0});
-    let nb = NewBot { name: name.into(), note: String::new(), strategy_id: strategy, mode: "paper".into(), algo: "e1".into(), first_leg: "hyperliquid".into(), paper_cfg_json: paper.to_string() };
+    let nb = NewBot { name: name.into(), note: String::new(), strategy_id: strategy, mode: "paper".into(), algo: "e1".into(), first_leg: "hyperliquid".into(), paper_cfg_json: paper.to_string(), hedge_cfg_json: String::new() };
     s.create_bot(&nb, &pairs.iter().map(|p| (*p, "24x7".to_string(), true)).collect::<Vec<_>>(), 1).unwrap().id
 }
 
 /// 实盘 Bot（E1，模式 live）。匹配对一律按 24x7 运行
 pub fn make_live_bot(s: &mut Store, name: &str, strategy: i64, pairs: &[i64], algo: &str) -> i64 {
-    let nb = NewBot { name: name.into(), note: String::new(), strategy_id: strategy, mode: "live".into(), algo: algo.into(), first_leg: "hyperliquid".into(), paper_cfg_json: "{}".into() };
+    let nb = NewBot { name: name.into(), note: String::new(), strategy_id: strategy, mode: "live".into(), algo: algo.into(), first_leg: "hyperliquid".into(), paper_cfg_json: "{}".into(), hedge_cfg_json: String::new() };
     s.create_bot(&nb, &pairs.iter().map(|p| (*p, "24x7".to_string(), true)).collect::<Vec<_>>(), 1).unwrap().id
 }
 
@@ -368,7 +368,7 @@ pub async fn live_attach(base: &str, intent_base: u64, probation: bool) -> (moi_
         hl_ws: format!("{ws}/ws"),
         lt_rest: base.into(),
         lt_ws: format!("{ws}/stream"),
-        specs: vec![PairSpec { coin: "io:NVDA".into(), asset_id: 200014, lighter: moi_venue_lighter::trade::MarketSpec { market_index: 15, size_decimals: 4, price_decimals: 2 }, fee_a_bp: 0.9, fee_b_bp: 0.0, enabled: true }],
+        specs: vec![PairSpec { coin: "io:NVDA".into(), asset_id: 200014, hl_cross_supported: true, lighter: moi_venue_lighter::trade::MarketSpec { market_index: 15, size_decimals: 4, price_decimals: 2 }, fee_a_bp: 0.9, fee_b_bp: 0.0, enabled: true }],
         lane: LaneBuild {
             hl_signer: moi_venue_hl::sign::HlSigner::from_hex("0x0123456789012345678901234567890123456789012345678901234567890123", true).unwrap(),
             hl_user: "0xuser".into(),

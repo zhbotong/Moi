@@ -25,6 +25,8 @@ struct Script {
     cmds: Arc<Mutex<Vec<Command>>>,
     out: Arc<Mutex<VecDeque<SimOut>>>,
     reject: Arc<AtomicBool>,
+    /// 拒单时交易所给的理由（默认是个普通的、非暂时性的理由）
+    reject_reason: Arc<Mutex<String>>,
 }
 
 struct ScriptSink(Script);
@@ -33,7 +35,9 @@ impl LiveSink for ScriptSink {
     fn submit(&mut self, cmd: &Command, now_ms: i64) {
         self.0.cmds.lock().push(cmd.clone());
         if let (true, Command::Place(r)) = (self.0.reject.load(Ordering::SeqCst), cmd) {
-            self.0.out.lock().push_back(SimOut::Order(OrderEvent { ts_ms: now_ms, cid: r.cid, kind: OrderEventKind::Rejected { reason: "mock: 交易所拒单".into() } }));
+            let reason = self.0.reject_reason.lock().clone();
+            let reason = if reason.is_empty() { "mock: 交易所拒单".to_string() } else { reason };
+            self.0.out.lock().push_back(SimOut::Order(OrderEvent { ts_ms: now_ms, cid: r.cid, kind: OrderEventKind::Rejected { reason } }));
         }
     }
     fn poll(&mut self) -> Vec<SimOut> {
@@ -144,7 +148,7 @@ async fn the_read_only_precheck_reports_the_same_refusals_as_a_real_start_and_cl
     rt.start_bot_live(a, attach(&script, true, vec![]).0).await.unwrap();
     // 甲在跑：同一个账户被占 → 乙的预检就拒绝（真正启动也会拒绝）
     match rt.precheck_live_start(b, 1, 99).await {
-        Err(BotError::Invalid(m)) => assert!(m.contains("正被运行中的实盘 Bot"), "{m}"),
+        Err(BotError::AccountClaimed { account_id, bot_id }) => assert_eq!((account_id, bot_id), (1, a)),
         o => panic!("{o:?}"),
     }
     // 匹配对被占（丙和甲用同一个匹配对，账户不同）
@@ -195,7 +199,7 @@ async fn a_live_bot_starts_paused_clamped_and_cleans_up_its_own_stray_orders() {
         make_live_bot(&mut s, "live2", st, &[p2], "e1")
     };
     match rt.start_bot_live(second, attach(&script, true, vec![]).0).await {
-        Err(BotError::Invalid(m)) => assert!(m.contains("同一个账户"), "{m}"),
+        Err(BotError::AccountClaimed { account_id, bot_id }) => assert_eq!((account_id, bot_id), (1, live)),
         o => panic!("{o:?}"),
     }
     // 停止后账户释放
@@ -444,6 +448,69 @@ async fn repeated_rejections_pause_the_bot() {
     // 暂停之后不再有新的下单
     tokio::time::sleep(Duration::from_millis(2500)).await;
     assert_eq!(script.cmds.lock().iter().filter(|c| matches!(c, Command::Place(_))).count(), placed);
+    rt.shutdown();
+}
+
+/// 起一个“价差一直诱人、每张单都被拒”的实盘 Bot，并恢复交易。`reason` 是交易所给的拒单理由，`secs` 是自动恢复的稳定时间
+async fn rejecting_bot(secs: i64, reason: &str) -> (Arc<Mutex<Store>>, Arc<Runtime>, Arc<Mock>, i64, Script) {
+    let (store, rt, mock, base) = env().await;
+    let live = {
+        let mut s = store.lock();
+        let p = make_pair(&mut s, &base, "io:NVDA", 15);
+        let st = fast_strategy(&mut s, "t");
+        make_live_bot(&mut s, "live", st, &[p], "e1")
+    };
+    allow(&rt);
+    let script = Script::default();
+    script.reject.store(true, Ordering::SeqCst);
+    *script.reject_reason.lock() = reason.to_string();
+    // 试用期之外（不钳 u_usd），免得小额触发“低于最小名义额”而根本不下单
+    let (mut a, _health) = attach(&script, false, vec![]);
+    a.limits.auto_resume_secs = secs;
+    rt.start_bot_live(live, a).await.unwrap();
+    bot_when(&rt, live, "预热完成", 25, |s| s.pairs.first().is_some_and(|p| p.view.warmed && p.view.a.bid.is_some() && p.view.b.bid.is_some())).await;
+    *mock.hl_offset_bp.lock() = 30.0;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    rt.resume_bot(live).await.unwrap();
+    (store, rt, mock, live, script)
+}
+
+fn placed(script: &Script) -> usize {
+    script.cmds.lock().iter().filter(|c| matches!(c, Command::Place(_))).count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_network_upgrade_rejection_pauses_at_once_and_lifts_itself_after_the_longer_wait() {
+    // 线上 2026-11-12：Hyperliquid 网络升级后几分钟内只收 post-only，E1 的吃单全被拒。以前要攒满 3 次拒单才停，
+    // 停了之后还只能人工恢复，Bot 就这样停了 14 个小时。自动恢复的稳定时间设成 1 秒 → 暂时性限制要等 10 倍 = 10 秒
+    let (store, rt, _mock, live, script) = rejecting_bot(1, "Only post-only orders allowed immediately after network upgrade").await;
+    // 注意不能只等 paused：Bot 启动时本来就是暂停的，快照可能还停在“恢复之前”。要等“系统自停”的标记出现
+    let s = bot_when(&rt, live, "第一次拒单就自动暂停", 40, |s| s.paused && s.live.as_ref().is_some_and(|l| l.auto_pause.is_some())).await;
+    assert!(s.live.as_ref().unwrap().auto_pause.as_deref().is_some_and(|m| m.contains("交易所暂时性限制")), "{:?}", s.live);
+    let n = placed(&script);
+    assert!((1..=2).contains(&n), "交易所明说不收这种单：第一次拒单就该停，不能攒到 3 次，发了 {n} 张");
+    wait_for("暂停说明落库", 10, || events(&store, live).iter().any(|e| e.contains("已自动暂停") && e.contains("交易所暂时性限制") && e.contains("约 10 秒后会自动恢复交易")).then_some(())).await;
+    // 连接是好的，但限制期还没过：等得比普通连接问题（1 秒）久得多
+    tokio::time::sleep(Duration::from_millis(5000)).await;
+    assert!(rt.bot_snapshot(live).unwrap().paused, "暂时性限制要等 10 倍的时间，不能 1 秒就恢复");
+    assert_eq!(placed(&script), n, "暂停期间不能再发单");
+    // 限制解除（不再拒单）之后，等够时间自己恢复
+    script.reject.store(false, Ordering::SeqCst);
+    let s = bot_when(&rt, live, "等够时间后自动恢复", 25, |s| !s.paused).await;
+    assert!(s.live.as_ref().unwrap().auto_pause.is_none());
+    wait_for("自动恢复落库", 10, || events(&store, live).iter().any(|e| e.contains("系统自动恢复交易") && e.contains("交易所暂时性限制")).then_some(())).await;
+    rt.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ordinary_rejection_pause_stays_manual_even_with_auto_resume_on() {
+    // 别的拒单理由（保证金不足、参数错、没权限…）说明问题在我们这边：连接再好、等再久也不能自动恢复，只会反复撞墙
+    let (store, rt, _mock, live, _script) = rejecting_bot(1, "Insufficient margin to place order").await;
+    bot_when(&rt, live, "拒单触发自动暂停", 40, |s| s.paused && s.live.as_ref().is_some_and(|l| l.auto_pause.is_some())).await;
+    wait_for("暂停说明落库", 10, || events(&store, live).iter().any(|e| e.contains("已自动暂停") && e.contains("被拒单") && e.contains("需要人工恢复交易")).then_some(())).await;
+    tokio::time::sleep(Duration::from_millis(14_000)).await; // 比暂时性限制的等待（10 秒）还久
+    assert!(rt.bot_snapshot(live).unwrap().paused, "非暂时性的拒单只能人工恢复");
+    assert!(!events(&store, live).iter().any(|e| e.contains("系统自动恢复交易")));
     rt.shutdown();
 }
 

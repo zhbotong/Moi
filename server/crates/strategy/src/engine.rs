@@ -5,6 +5,7 @@
 use crate::cost::{self, CostBreakdown, CostInputs, Fees, Mode};
 use crate::estimator::{Estimator, Sample};
 use crate::ewma::Ewma;
+use crate::micro::{MicroSample, MicroStats, MicroView};
 use crate::params::Params;
 use crate::session::{Calendar, SessionInfo, SessionKind, SessionState};
 use crate::view::*;
@@ -22,6 +23,8 @@ pub struct PairMeta {
     pub hl_sz_decimals: u32,
     /// Hyperliquid 该市场的最大杠杆 Λ：LULD 带宽 = ±1/Λ；0 表示未知（不做带边检测）
     pub hl_max_leverage: u32,
+    /// HIP-3 该标的是否明确支持 Hyperliquid 全仓（目录元数据缺失时为 false）
+    pub hl_cross_supported: bool,
     pub lighter_size_decimals: u32,
     pub lighter_price_decimals: u32,
     pub lighter_min_base: f64,
@@ -30,6 +33,11 @@ pub struct PairMeta {
     pub mapping_note: String,
     /// 这一对按哪种交易时段规则运行（默认美股）。同一个引擎里可以混着放 NYSE 和 24x7 的对。
     pub session_kind: SessionKind,
+    /// Lighter 该市场的最大杠杆（10000 ÷ `min_initial_margin_fraction`）；0 = 未知
+    pub lighter_max_leverage: f64,
+    /// 维持保证金率（比例）：交易所给了就用，没给按“最大杠杆下初始保证金的一半”估（Hyperliquid 的规则）；都不知道 = None
+    pub hl_mmr: Option<f64>,
+    pub lighter_mmr: Option<f64>,
 }
 
 #[derive(Default, Clone)]
@@ -54,6 +62,7 @@ struct PairRt {
     lag_a: Ewma,
     lag_b: Ewma,
     est: Estimator,
+    micro: MicroStats,
     last_sample_ms: i64,
     last_bar_bucket: i64,
     last_state_ms: i64,
@@ -98,6 +107,7 @@ impl Engine {
                 let step = moi_core::Qty::parse(&cfg.qty_step).unwrap_or(Qty(SCALE / 1000));
                 PairRt {
                     est: Estimator::new(&p),
+                    micro: MicroStats::default(),
                     cfg,
                     meta,
                     qty_step: step,
@@ -247,6 +257,7 @@ impl Engine {
             }
             if now_ms - self.pairs[i].last_sample_ms >= 1000 {
                 self.pairs[i].last_sample_ms = now_ms;
+                self.sample_micro(i, now_ms);
                 if let Some(s) = self.sample_inputs(i, now_ms, info) {
                     let p = self.p.clone();
                     self.pairs[i].est.sample(s, &p);
@@ -387,7 +398,69 @@ impl Engine {
         }
     }
 
+    /// 短周期统计采样（每秒一次）：两所的中间价与点差都有、行情新鲜时才记，资金费有就记
+    fn sample_micro(&mut self, i: usize, now_ms: i64) {
+        let (fa, fb) = (self.pairs[i].ctx_a.funding, self.pairs[i].ctx_b.funding);
+        let ok = self.venue_ok(i, Venue::Hyperliquid, now_ms) && self.venue_ok(i, Venue::Lighter, now_ms);
+        let quotes = (self.best_bid_ask(i, Venue::Hyperliquid), self.best_bid_ask(i, Venue::Lighter));
+        let pr = &mut self.pairs[i];
+        pr.micro.push_funding(now_ms, fa, fb);
+        if let (true, (Some((ba, aa)), Some((bb, ab)))) = (ok, quotes) {
+            let (ma, mb) = ((ba + aa) / 2.0, (bb + ab) / 2.0);
+            if ma > 0.0 && mb > 0.0 {
+                pr.micro.push(MicroSample { ts_ms: now_ms, mid_a: ma, mid_b: mb, spread_a_bp: (aa - ba) / ma * 1e4, spread_b_bp: (ab - bb) / mb * 1e4 });
+            }
+        }
+    }
+
     // ------------------------------------------------------------ 给决策层用的只读接口
+
+    /// 标记价：交易所推了就用，没有就用盘口中间价
+    pub fn mark(&self, i: usize, venue: Venue) -> Option<f64> {
+        let pr = &self.pairs[i];
+        let m = match venue {
+            Venue::Hyperliquid => pr.ctx_a.mark,
+            Venue::Lighter => pr.ctx_b.mark,
+        };
+        m.filter(|x| *x > 0.0).or_else(|| self.mid(i, venue))
+    }
+    /// 当前点差（bp，相对中间价）
+    pub fn spread_bp(&self, i: usize, venue: Venue) -> Option<f64> {
+        let (b, a) = self.best_bid_ask(i, venue)?;
+        let m = (a + b) / 2.0;
+        (m > 0.0).then(|| (a - b) / m * 1e4)
+    }
+    /// 最近 `window_ms` 内这一所点差的中位数（bp）
+    pub fn spread_median_bp(&self, i: usize, venue: Venue, now_ms: i64, window_ms: i64) -> Option<f64> {
+        self.pairs[i].micro.spread_median_bp(venue == Venue::Hyperliquid, now_ms, window_ms)
+    }
+    /// 最近 `window_ms` 内价格振幅（两所较大者，bp）
+    pub fn move_bp(&self, i: usize, now_ms: i64, window_ms: i64) -> Option<f64> {
+        self.pairs[i].micro.move_bp(now_ms, window_ms)
+    }
+    /// 资金费近期平均（Hyperliquid, Lighter），bp/h
+    pub fn funding_avg_bp_h(&self, i: usize) -> (Option<f64>, Option<f64>) {
+        self.pairs[i].micro.funding_avg()
+    }
+    /// 短周期统计的摘要（界面用）
+    pub fn micro_view(&self, i: usize, now_ms: i64) -> MicroView {
+        let (fa, fb) = self.funding_avg_bp_h(i);
+        MicroView {
+            spread_a_bp: self.spread_bp(i, Venue::Hyperliquid),
+            spread_b_bp: self.spread_bp(i, Venue::Lighter),
+            spread_a_median_bp: self.spread_median_bp(i, Venue::Hyperliquid, now_ms, 10 * 60_000),
+            spread_b_median_bp: self.spread_median_bp(i, Venue::Lighter, now_ms, 10 * 60_000),
+            move_1m_bp: self.move_bp(i, now_ms, 60_000),
+            funding_avg_a_bp_h: fa,
+            funding_avg_b_bp_h: fb,
+        }
+    }
+    /// 跨所对冲要的数据检查：连接、两所行情新鲜、盘口档数、映射。不看预热、价差合理性、时段、LULD（对冲按全天候处理）。
+    /// 返回没通过的检查（空 = 都通过）
+    pub fn hedge_gate_failures(&self, i: usize, now_ms: i64) -> Vec<Check> {
+        const HEDGE_GATES: &[&str] = &["LINK", "FRESH_A", "FRESH_B", "BOOK", "MAPPING"];
+        self.pair_gates(i, now_ms).into_iter().filter(|c| HEDGE_GATES.contains(&c.code) && !c.ok).collect()
+    }
 
     pub fn mu(&self, i: usize) -> f64 {
         self.pairs[i].est.mu

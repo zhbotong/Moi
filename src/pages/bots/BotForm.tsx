@@ -9,7 +9,8 @@ import { toast } from '../../ui/Toast';
 import { Checkbox, Input, Segmented, Switch } from '../../ui/controls';
 import { Badge } from '../../ui/misc';
 import { STATE_LABEL } from '../markets/types';
-import { SESSION_KIND_LABEL, type Pair, type RuntimeStatus, type SessionKind, type Strategy } from '../strategies/types';
+import { SESSION_KIND_LABEL, STRATEGY_KIND_LABEL, type Pair, type RuntimeStatus, type SessionKind, type Strategy, type StrategyKind } from '../strategies/types';
+import { HedgeFields, hedgeFromText, hedgeProblem, hedgeToText, type HedgeText } from './HedgeFields';
 import { LiveConfigForm, liveBody, liveToText, liveValid, type LiveText } from './LiveConfig';
 import type { BotPreset } from './preset';
 import { PaperFields, paperFromText, paperToText, type PaperText } from './PaperFields';
@@ -30,12 +31,14 @@ export function BotForm({ open, bot, preset = null, bots, strategies, pairs, run
   const [name, setName] = useState('');
   const [note, setNote] = useState('');
   const [strategyId, setStrategyId] = useState('');
+  const [selectedKind, setSelectedKind] = useState<StrategyKind>('spread');
   const [algo, setAlgo] = useState<BotAlgo>('e1');
   const [firstLeg, setFirstLeg] = useState<BotFirstLeg>('hyperliquid');
   const [picked, setPicked] = useState<Map<number, Picked>>(new Map());
   const [paper, setPaper] = useState<PaperText>(paperToText());
   const [mode, setMode] = useState<'paper' | 'live'>('paper');
   const [live, setLive] = useState<LiveText>(liveToText());
+  const [hedge, setHedge] = useState<HedgeText>(hedgeToText());
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
@@ -52,23 +55,28 @@ export function BotForm({ open, bot, preset = null, bots, strategies, pairs, run
       setName(pr.name);
       setNote(pr.note);
       setStrategyId(String(pr.strategy_id));
+      setSelectedKind(ss.find((s) => s.id === pr.strategy_id)?.kind ?? 'spread');
       setAlgo(pr.algo);
       setFirstLeg('hyperliquid');
       setPicked(new Map(pr.pairs.map((p) => [p.pair_id, { kind: p.kind, enabled: true }])));
       setPaper(paperToText(pr.paper));
       setMode('paper');
       setLive(liveToText());
+      setHedge(hedgeToText(pr.hedge ?? undefined));
       return;
     }
     setName(b?.name ?? '');
     setNote(b?.note ?? '');
-    setStrategyId(String(b?.strategy_id ?? ss.find((s) => !s.archived)?.id ?? ''));
+    const initial = ss.find((s) => s.id === b?.strategy_id) ?? ss.find((s) => !s.archived);
+    setStrategyId(String(initial?.id ?? ''));
+    setSelectedKind(b?.kind ?? initial?.kind ?? 'spread');
     setAlgo(b?.algo ?? 'e1');
     setFirstLeg(b?.first_leg ?? 'hyperliquid');
     setPicked(new Map((b?.pairs ?? []).map((p) => [p.market_pair_id, { kind: p.session_kind, enabled: p.enabled }])));
     setPaper(paperToText(b?.paper));
     setMode(b?.mode ?? 'paper');
     setLive(liveToText(b?.live?.config));
+    setHedge(hedgeToText(b?.hedge ?? undefined));
   }, [open, botId]);
 
   /** 被别的运行中 Bot 占着的匹配对 → 占用者 */
@@ -90,10 +98,18 @@ export function BotForm({ open, bot, preset = null, bots, strategies, pairs, run
     });
   const patchPick = (id: number, patch: Partial<Picked>) => setPicked((m) => (m.has(id) ? new Map(m).set(id, { ...m.get(id)!, ...patch }) : m));
 
-  const strategyOptions = strategies.filter((s) => !s.archived || String(s.id) === strategyId).map((s) => ({ value: String(s.id), label: `${s.name}（v${s.version}）` }));
+  // 策略类型跟着模板走：跨所对冲的 Bot 只能用对冲模板，价差套利的只能用价差模板（编辑时不能换类型）
+  const kindOf = (s: Strategy | undefined) => s?.kind ?? 'spread';
+  const editKind = bot ? (bot.kind ?? 'spread') : null;
+  const strategyOptions = strategies
+    .filter((s) => !s.archived || String(s.id) === strategyId)
+    .filter((s) => editKind == null || kindOf(s) === editKind)
+    .filter((s) => kindOf(s) === selectedKind)
+    .map((s) => ({ value: String(s.id), label: `${s.name}（v${s.version}）· ${STRATEGY_KIND_LABEL[kindOf(s)]}` }));
+  const isHedge = selectedKind === 'hedge';
   const liveAllowed = runtime?.live?.allow === true;
   const liveOk = mode === 'paper' || (liveAllowed && algo === 'e1' && liveValid(live));
-  const canSave = name.trim() !== '' && strategyId !== '' && picked.size > 0 && liveOk;
+  const canSave = name.trim() !== '' && strategyId !== '' && strategies.some((s) => String(s.id) === strategyId && kindOf(s) === selectedKind) && picked.size > 0 && liveOk && (!isHedge || hedgeProblem(hedge) == null);
 
   const submit = async () => {
     setBusy(true);
@@ -106,8 +122,9 @@ export function BotForm({ open, bot, preset = null, bots, strategies, pairs, run
         algo,
         first_leg: firstLeg,
         mode,
-        pairs: pairs.filter((p) => picked.has(p.id)).map((p) => ({ pair_id: p.id, session_kind: picked.get(p.id)!.kind, enabled: picked.get(p.id)!.enabled })),
+        pairs: pairs.filter((p) => picked.has(p.id)).map((p) => ({ pair_id: p.id, session_kind: isHedge ? '24x7' : picked.get(p.id)!.kind, enabled: picked.get(p.id)!.enabled })),
         paper: paperFromText(paper),
+        ...(isHedge ? { hedge: hedgeFromText(hedge) } : {}),
       };
       const saved = bot ? await api.patch<Bot>(`/api/bots/${bot.id}`, body) : await api.post<Bot>('/api/bots', body);
       if (mode === 'live') {
@@ -162,16 +179,25 @@ export function BotForm({ open, bot, preset = null, bots, strategies, pairs, run
           </div>
         )}
         <div className="bf-grid">
+          {!bot && <Field label="策略类型" required><Segmented<StrategyKind> aria-label="策略类型" value={selectedKind} onChange={(k) => { setSelectedKind(k); setStrategyId(String(strategies.find((s) => !s.archived && kindOf(s) === k)?.id ?? '')); setMode('paper'); setAlgo('e1'); }} options={(Object.keys(STRATEGY_KIND_LABEL) as StrategyKind[]).map((value) => ({ value, label: STRATEGY_KIND_LABEL[value] }))} /></Field>}
           <Field label="名称" required>
             <Input aria-label="名称" value={name} onChange={setName} placeholder="例如：美股纸面 1" />
           </Field>
-          <Field label="策略模板" required hint="Bot 用这个模板的参数；模板里热更新的参数改了会自动推给运行中的 Bot">
+          <Field label="策略模板" required hint={isHedge ? '跨所对冲模板：开平仓按轮次走（见下面的对冲配置），模板里管手续费、分批节奏和爆仓保护的细节' : 'Bot 用这个模板的参数；模板里热更新的参数改了会自动推给运行中的 Bot'}>
             {strategies.filter((s) => !s.archived).length === 0 ? (
               <div className="callout callout-warn">
                 还没有可用的策略模板。<Link to="/strategies">去策略管理新建一个</Link>
               </div>
             ) : (
-              <Select<string> aria-label="策略模板" value={strategyId} onChange={setStrategyId} options={strategyOptions} />
+              <Select<string>
+                aria-label="策略模板"
+                value={strategyId}
+                onChange={(v) => {
+                  setStrategyId(v);
+                  if (kindOf(strategies.find((s) => String(s.id) === v)) === 'hedge') setAlgo('e1');
+                }}
+                options={strategyOptions}
+              />
             )}
           </Field>
         </div>
@@ -199,9 +225,11 @@ export function BotForm({ open, bot, preset = null, bots, strategies, pairs, run
         )}
         {mode === 'live' && algo !== 'e1' && <div className="callout callout-bad">实盘只允许 E1（吃单）。E3（做市）只能在纸面和回测里用。</div>}
         <div className="bf-grid">
+          {!isHedge && (
           <Field label="下单算法" hint={algo === 'e3' ? 'E3：先在 Hyperliquid 挂单，成交后在 Lighter 吃单对冲。只用于纸面和回测——实盘不允许。' : 'E1：两边都吃单，先打慢的那一腿（默认 Hyperliquid）'}>
             <Segmented<BotAlgo> aria-label="下单算法" value={algo} onChange={setAlgo} options={(Object.keys(ALGO_LABEL) as BotAlgo[]).map((a) => ({ value: a, label: ALGO_LABEL[a] }))} />
           </Field>
+          )}
           <Field label="先打哪一腿">
             <Segmented<BotFirstLeg> aria-label="先打哪一腿" value={firstLeg} onChange={setFirstLeg} options={(Object.keys(FIRST_LEG_LABEL) as BotFirstLeg[]).map((a) => ({ value: a, label: FIRST_LEG_LABEL[a] }))} />
           </Field>
@@ -212,8 +240,8 @@ export function BotForm({ open, bot, preset = null, bots, strategies, pairs, run
 
         <div className="bf-sec">
           <div className="bf-sec-hd">
-            <b>匹配对</b>
-            <span className="muted">已选 {picked.size} 个。同一个匹配对同一时间只能属于一个运行中的 Bot；一个 Bot 的匹配对必须来自同一个 Hyperliquid 数据源和同一个 Lighter 数据源。</span>
+            <b>{isHedge ? '标的（可多选，每轮拿一个）' : '匹配对'}</b>
+            <span className="muted">已选 {picked.size} 个。同一个匹配对同一时间只能属于一个运行中的 Bot；一个 Bot 的匹配对必须来自同一个 Hyperliquid 数据源和同一个 Lighter 数据源。{isHedge && picked.size === 1 ? '只选一个时每轮都用它。' : ''}</span>
           </div>
           {pairs.length === 0 ? (
             <div className="callout callout-warn">
@@ -244,7 +272,7 @@ export function BotForm({ open, bot, preset = null, bots, strategies, pairs, run
                     </label>
                     {on && pk && (
                       <div className="bf-pick-ctl">
-                        <Select<SessionKind> size="sm" aria-label={`${p.symbol} 的时段规则`} value={pk.kind} onChange={(v) => patchPick(p.id, { kind: v })} options={kinds} />
+                        {isHedge ? <Badge tone="neutral">全天候</Badge> : <Select<SessionKind> size="sm" aria-label={`${p.symbol} 的时段规则`} value={pk.kind} onChange={(v) => patchPick(p.id, { kind: v })} options={kinds} />}
                         <span className="bf-open">
                           <Switch aria-label={`${p.symbol} 开仓`} checked={pk.enabled} onChange={(v) => patchPick(p.id, { enabled: v })} />
                           <span className="muted">{pk.enabled ? '开仓' : '只看信号'}</span>
@@ -258,7 +286,21 @@ export function BotForm({ open, bot, preset = null, bots, strategies, pairs, run
           )}
         </div>
 
-        {mode === 'live' ? <LiveConfigForm value={live} onChange={setLive} /> : <PaperFields value={paper} onChange={setPaper} />}
+        {isHedge && (
+          <HedgeFields
+            value={hedge}
+            onChange={setHedge}
+            strategyId={strategyId === '' ? null : Number(strategyId)}
+            pairIds={pairs.filter((p) => picked.get(p.id)?.enabled).map((p) => p.id)}
+            paper={mode === 'live' ? undefined : (() => {
+              const pc = paperFromText(paper);
+              return Number.isFinite(pc.init_equity_usd) ? pc : undefined;
+            })()}
+            liveAccounts={mode === 'live' ? { hl: live.hl, lt: live.lt } : undefined}
+            botId={bot?.id}
+          />
+        )}
+        {mode === 'live' ? <LiveConfigForm value={live} onChange={setLive} hedge={isHedge} /> : <PaperFields value={paper} onChange={setPaper} />}
         {err && (
           <p className="form-err" role="alert">
             {err}

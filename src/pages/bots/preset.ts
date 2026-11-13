@@ -1,5 +1,5 @@
 import type { SessionKind } from '../strategies/types';
-import type { BotAlgo, PaperCfg } from './types';
+import type { BotAlgo, HedgeCfg, PaperCfg } from './types';
 
 /** 从别处（回测报告）带过来的「新建 Bot」初始值 */
 export interface BotPreset {
@@ -11,6 +11,8 @@ export interface BotPreset {
   algo: BotAlgo;
   pairs: { pair_id: number; kind: SessionKind }[];
   paper: PaperCfg;
+  /** 跨所对冲的回测：带上它的对冲配置 */
+  hedge?: HedgeCfg | null;
   fromBacktest: number;
 }
 

@@ -95,6 +95,8 @@ pub struct LtMarketDetail {
     pub maker_fee: f64,
     /// 最大杠杆 = 10000 ÷ `min_initial_margin_fraction`（500 = 5% → 20 倍）
     pub max_leverage: Option<f64>,
+    /// 维持保证金率（比例）：`maintenance_margin_fraction` ÷ 10000（和 `min_initial_margin_fraction` 同一个单位）。没给 = None
+    pub maintenance_margin: Option<f64>,
     pub mark_px: Option<f64>,
     pub index_px: Option<f64>,
     pub last_trade_px: Option<f64>,
@@ -133,6 +135,7 @@ pub fn parse_perp_details(v: &serde_json::Value) -> Result<Vec<LtMarketDetail>> 
                 taker_fee: n("taker_fee").unwrap_or(0.0),
                 maker_fee: n("maker_fee").unwrap_or(0.0),
                 max_leverage: n("min_initial_margin_fraction").filter(|f| *f > 0.0).map(|f| 10_000.0 / f),
+                maintenance_margin: n("maintenance_margin_fraction").filter(|f| *f > 0.0).map(|f| f / 10_000.0),
                 mark_px: n("mark_price").filter(|p| *p > 0.0),
                 index_px: n("index_price").filter(|p| *p > 0.0),
                 last_trade_px: n("last_trade_price").filter(|p| *p > 0.0),
@@ -408,6 +411,8 @@ mod market_tests {
         assert_eq!((n.market_id, n.size_decimals, n.price_decimals, n.min_base_amount, n.min_quote_amount), (15, 4, 2, 0.04, 10.0));
         assert_eq!((n.mark_px, n.index_px, n.last_trade_px), (Some(187.89), Some(187.94), Some(187.83)));
         assert_eq!(n.max_leverage, Some(20.0), "500 = 5% → 20 倍");
+        assert_eq!(n.maintenance_margin, Some(0.03), "300 = 3%");
+        assert_eq!(d[1].maintenance_margin, None, "没给就是 None");
         assert_eq!((n.open_interest, n.daily_quote_volume.map(|v| v.round())), (Some(51589.3319), Some(23473907.0)));
         assert_eq!((n.taker_fee, n.maker_fee, n.is_frozen), (0.0, 0.0, false));
     }

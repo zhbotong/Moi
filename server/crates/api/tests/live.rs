@@ -184,7 +184,7 @@ impl Env {
         let lt = s.upsert_source(&src("lighter"), 1).unwrap().0;
         let mk = |ext: &str| NewMarket {
             ext_id: ext.into(), symbol: ext.into(), base: "NVDA".into(), status: "active".into(), size_decimals: 3, price_decimals: Some(2), min_base: Some(0.04), min_quote: Some(10.0), max_leverage: Some(20.0),
-            mark_px: Some(100.0), index_px: None, funding_bp_h: None, open_interest: None, day_ntl_vlm: None, extra_json: json!({"asset_id": 200014, "growth_mode": true}).to_string(),
+            mark_px: Some(100.0), index_px: None, funding_bp_h: None, open_interest: None, day_ntl_vlm: None, extra_json: json!({"asset_id": 200014, "growth_mode": true, "only_isolated": false}).to_string(),
         };
         let mut hm: Vec<NewMarket> = s.markets_of_sources(&[hl]).unwrap().iter().map(|m| mk(&m.ext_id)).collect();
         let mut lm: Vec<NewMarket> = s.markets_of_sources(&[lt]).unwrap().iter().map(|m| mk(&m.ext_id)).collect();
@@ -255,7 +255,7 @@ async fn live_is_closed_by_default_at_every_entry_point() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn live_config_is_validated_and_accounts_are_exclusive() {
+async fn live_config_is_validated_and_stopped_bots_may_share_accounts() {
     let e = env(Some(open_cfg()), true).await;
     let (hl, lt, pair, sid) = e.setup().await;
     let b1 = e.live_bot("L1", (hl, lt), pair, sid).await;
@@ -273,11 +273,10 @@ async fn live_config_is_validated_and_accounts_are_exclusive() {
     let mut bad = ok.clone();
     bad["leverage"] = json!(50);
     assert_eq!(err_code(&put(bad).await.1), "invalid_leverage");
-    // 同一个账户不能配给第二个实盘 Bot
+    // 未运行的 Bot 可以预先共用账户；占用只在启动时检查
     let b2 = e.post("/api/bots", json!({"name": "L2", "strategy_id": sid, "mode": "live", "pairs": [{"pair_id": pair}]})).await.1["id"].as_i64().unwrap();
     let (s, c) = e.put(&format!("/api/bots/{b2}/live"), ok).await;
-    assert_eq!((s, err_code(&c)), (StatusCode::CONFLICT, "account_in_use"));
-    assert!(c["error"]["message"].as_str().unwrap().contains("L1"), "{c}");
+    assert_eq!(s, StatusCode::OK, "{c}");
     // 被实盘配置用着的账户删不掉，并且说清楚是谁
     let (s, d) = e.delete(&format!("/api/accounts/{hl}")).await;
     assert_eq!(s, StatusCode::CONFLICT, "{d}");
@@ -288,7 +287,36 @@ async fn live_config_is_validated_and_accounts_are_exclusive() {
     // 切回纸面后才能改成 E3，然后删掉实盘配置
     assert_eq!(e.patch(&format!("/api/bots/{b1}"), json!({"mode": "paper", "algo": "e3"})).await.0, StatusCode::OK);
     assert_eq!(e.delete(&format!("/api/bots/{b1}/live")).await.0, StatusCode::OK);
+    assert_eq!(e.delete(&format!("/api/accounts/{hl}")).await.0, StatusCode::CONFLICT, "L2 仍引用这个账户");
+    assert_eq!(e.patch(&format!("/api/bots/{b2}"), json!({"mode": "paper"})).await.0, StatusCode::OK);
+    assert_eq!(e.delete(&format!("/api/bots/{b2}/live")).await.0, StatusCode::OK);
     assert_eq!(e.delete(&format!("/api/accounts/{hl}")).await.0, StatusCode::OK);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_live_accounts_conflict_only_while_the_other_bot_is_running() {
+    let e = env(Some(open_cfg()), true).await;
+    let (hl, lt, pair, sid) = e.setup().await;
+    let b1 = e.live_bot("L1", (hl, lt), pair, sid).await;
+    let token = e.post(&format!("/api/bots/{b1}/live/arm"), json!({"confirm": "LIVE L1"})).await.1["live_token"].as_str().unwrap().to_string();
+    let (s, body) = e.post(&format!("/api/bots/{b1}/start"), json!({"live_token": token})).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+
+    // L1 正在运行时，创建和配置 L2 仍可使用同一账户；仅启动 L2 时发生冲突。
+    let b2 = e.live_bot("L2", (hl, lt), pair, sid).await;
+
+    let token = e.post(&format!("/api/bots/{b2}/live/arm"), json!({"confirm": "LIVE L2"})).await.1["live_token"].as_str().unwrap().to_string();
+    let (s, body) = e.post(&format!("/api/bots/{b2}/start"), json!({"live_token": token})).await;
+    assert_eq!((s, err_code(&body)), (StatusCode::CONFLICT, "account_in_use"), "{body}");
+    assert_eq!(body["error"]["details"]["bot_id"], b1);
+    assert_eq!(body["error"]["details"]["account_id"], hl);
+
+    assert_eq!(e.post(&format!("/api/bots/{b1}/stop"), json!({})).await.0, StatusCode::OK);
+    let token = e.post(&format!("/api/bots/{b2}/live/arm"), json!({"confirm": "LIVE L2"})).await.1["live_token"].as_str().unwrap().to_string();
+    let (s, body) = e.post(&format!("/api/bots/{b2}/start"), json!({"live_token": token})).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(e.rt.running_live_bots(), vec![b2]);
+    e.rt.shutdown();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -708,12 +736,15 @@ async fn a_live_bot_that_is_stopping_is_reported_as_such_and_blocks_locking_the_
     let (s, r) = e.post("/api/vault/lock?stop_bots=true", json!({})).await;
     assert_eq!((s, err_code(&r)), (StatusCode::CONFLICT, "live_stop_in_progress"), "{r}");
     assert_eq!(e.get("/api/vault").await.1["unlocked"], true, "没有上锁");
-    // 停完了（没平掉：mock 不成交）：停止的结果如实说没平；Bot 不再在运行
+    // mock 不成交：超时后如实报告未平，并让 Bot 继续守护和尝试平仓
     let (s, out) = stopper.await.unwrap();
     assert_eq!(s, StatusCode::OK, "{out}");
     assert_eq!(out["outcome"]["flat"], false, "{out}");
     assert_eq!(out["outcome"]["open_lots"], 1, "{out}");
-    assert!(e.rt.running_live_bots().is_empty());
+    assert_eq!(e.rt.running_live_bots(), vec![bot]);
     assert_eq!(e.get(&format!("/api/bots/{bot}")).await.1["stopping"], false);
+    let (s, r) = e.post("/api/vault/lock", json!({})).await;
+    assert_eq!((s, err_code(&r)), (StatusCode::CONFLICT, "live_bots_running"), "{r}");
+    assert_eq!(e.get("/api/vault").await.1["unlocked"], true);
     e.rt.shutdown();
 }

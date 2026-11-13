@@ -353,6 +353,28 @@ impl LighterGateway {
         Ok(res)
     }
 
+    /// 全仓杠杆按品种、按轮设置。`sendTx` 接受后才能开始开仓。
+    pub async fn update_leverage(&mut self, market_index: i64, leverage: u32) -> Result<SendTxResult> {
+        if leverage == 0 || leverage > 100 { return Err(anyhow!("无效杠杆 {leverage}")); }
+        let key = self.key_open;
+        if self.needs_resync.remove(&key).unwrap_or(false) || !self.nonces.contains_key(&key) {
+            let n = self.next_nonce(key).await?;
+            self.nonces.insert(key, LighterNonce::new(n));
+        }
+        let nonce = self.nonces.get_mut(&key).unwrap().take();
+        let fraction = (10_000 / leverage) as i32;
+        let tx = match self.signer.sign_update_leverage(key, market_index, fraction, 0, nonce) {
+            Ok(tx) => tx,
+            Err(e) => { self.needs_resync.insert(key, true); return Err(e); }
+        };
+        let res = match self.send_tx(&tx).await {
+            Ok(res) => res,
+            Err(e) => { self.needs_resync.insert(key, true); return Err(e); }
+        };
+        if !res.ok() && res.message.to_lowercase().contains("nonce") { self.needs_resync.insert(key, true); }
+        Ok(res)
+    }
+
     pub fn auth_token(&mut self, key: KeyRef, deadline_unix: i64) -> Result<String> {
         self.signer.auth_token(key, deadline_unix)
     }

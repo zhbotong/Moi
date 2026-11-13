@@ -9,12 +9,14 @@ use moi_accounts::vault::{secret_aad, MasterKey, Sealed, VaultError, VaultHeader
 mod backtests;
 mod bots;
 mod catalog;
+mod hedge;
 mod live;
 mod strategy;
 mod users;
 pub use backtests::*;
 pub use bots::*;
 pub use catalog::*;
+pub use hedge::*;
 pub use live::*;
 pub use strategy::*;
 pub use users::*;
@@ -98,7 +100,7 @@ CREATE INDEX idx_audit_ts ON audit_log(ts DESC);
 ";
 
 /// 按 `user_version` 逐版迁移；以后加表/加列就在这里追加一项。
-const MIGRATIONS: &[&str] = &[SCHEMA_V1, catalog::SCHEMA_V2, strategy::SCHEMA_V3, bots::SCHEMA_V4, backtests::SCHEMA_V5, live::SCHEMA_V6, users::SCHEMA_V7];
+const MIGRATIONS: &[&str] = &[SCHEMA_V1, catalog::SCHEMA_V2, strategy::SCHEMA_V3, bots::SCHEMA_V4, backtests::SCHEMA_V5, live::SCHEMA_V6, users::SCHEMA_V7, hedge::SCHEMA_V8];
 
 pub struct Store {
     conn: Connection,

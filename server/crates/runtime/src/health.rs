@@ -73,6 +73,19 @@ fn classify(p: &PairSnapshot, risk_disabled: &[u16]) -> Option<(&'static str, St
     None
 }
 
+/// 跨所对冲 Bot 的体检：只看风控停用和行情 / 映射（对冲按全天候处理，不看时段、预热、价差偏离、熔断带）
+pub fn assess_hedge(pairs: &[PairSnapshot], risk_disabled: &[u16]) -> BotHealth {
+    let mut h = BotHealth::default();
+    for p in pairs.iter().filter(|p| p.view.enabled) {
+        h.pairs_total += 1;
+        match classify(p, risk_disabled).filter(|(code, _)| matches!(*code, "risk_disabled" | "data")) {
+            None => h.pairs_ready += 1,
+            Some((code, detail)) => h.issues.push(PairIssue { market_pair_id: p.market_pair_id, symbol: p.view.symbol.clone(), code, detail }),
+        }
+    }
+    h
+}
+
 /// 体检（不含 `idle_since_ms`，那个要靠 actor 记的时间，由调用方填）。`risk_disabled` 是引擎本地序号
 pub fn assess(pairs: &[PairSnapshot], risk_disabled: &[u16]) -> BotHealth {
     let mut h = BotHealth::default();
@@ -163,5 +176,13 @@ mod tests {
         let codes: Vec<_> = h.issues.iter().map(|i| i.code).collect();
         assert_eq!(codes, vec!["data", "closed", "warmup", "gate"]);
         assert_eq!(h.pairs_ready, 0);
+    }
+
+    #[test]
+    fn hedge_bots_ignore_sessions_warmup_and_gates_but_not_broken_data_or_risk() {
+        // 对冲按全天候处理：休市、预热、价差偏离、熔断带都不挡它；行情坏了、被风控停用照样要报
+        let h = assess_hedge(&[pair(1, 0, true, &["SESSION", "WARMUP", "SANITY", "LULD"]), pair(2, 1, true, &["FRESH_B", "SESSION"]), pair(3, 2, true, &[])], &[2]);
+        assert_eq!((h.pairs_total, h.pairs_ready), (3, 1));
+        assert_eq!(h.issues.iter().map(|i| (i.market_pair_id, i.code)).collect::<Vec<_>>(), vec![(2, "data"), (3, "risk_disabled")]);
     }
 }

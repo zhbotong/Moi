@@ -126,8 +126,9 @@ export default function Bots() {
         });
         if (!ok) return;
         try {
-          const r = await api.post<{ outcome: { flat: boolean; open_lots: number } }>(`/api/bots/${b.id}/stop`, { how: flatten ? 'flatten' : 'hold' });
+          const r = await api.post<{ bot: { state: string }; outcome: { flat: boolean; open_lots: number } }>(`/api/bots/${b.id}/stop`, { how: flatten ? 'flatten' : 'hold' });
           if (r.outcome.flat) toast.success(`「${b.name}」已停止`);
+          else if (flatten && r.bot.state === 'running') toast.warning({ title: `「${b.name}」平仓尚未完成`, description: `还有 ${r.outcome.open_lots} 个 lot。Bot 继续运行、守护并尝试平仓；请检查交易所仓位，稍后可重试停止。` });
           else toast.warning({ title: `「${b.name}」已停止`, description: live ? `还有 ${r.outcome.open_lots} 个 lot 没来得及平：真实仓位还在交易所上，需要你去处理` : `还有 ${r.outcome.open_lots} 个模拟 lot 没来得及平（纸面持仓不会保留）` });
         } catch (e) {
           toast.error({ title: '停止失败', description: errorMessage(e) });

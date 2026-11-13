@@ -16,7 +16,7 @@
 
 use anyhow::{anyhow, Result};
 use futures_util::{SinkExt, StreamExt};
-use moi_core::trade::{AlertLevel, ClientId, Command, DoneReason, LaneId, MarginView, OrderEvent, OrderEventKind, OrderReq, PositionUpdate};
+use moi_core::trade::{AlertLevel, ClientId, Command, DoneReason, LaneId, LiqUpdate, MarginView, OrderEvent, OrderEventKind, OrderReq, PositionUpdate};
 use moi_core::{now_wall_ms, Qty, Venue};
 use moi_sim::{LiveSink, SimOut};
 use moi_venue_hl::exchange::{outcome_to_events, parse_cancel_response, parse_order_response, parse_ws_order_updates, parse_ws_user_fills, post_prepared, CancelOutcome, HlExchange, HlFill, HlOrderUpdate, OrderStatus, PlaceOutcome};
@@ -36,6 +36,8 @@ use tokio_tungstenite::tungstenite::Message;
 pub enum GwMsg {
     Order(OrderEvent),
     Position(PositionUpdate),
+    Liq(LiqUpdate),
+    Leverage { lane: LaneId, venue: Venue, pair: u16, leverage: u32, round: u64, ok: bool, reason: String },
     Margin { lane: LaneId, venue: Venue, view: MarginView },
     Alert(AlertLevel, String),
 }
@@ -46,6 +48,8 @@ pub struct PairSpec {
     /// Hyperliquid 币名，如 `io:NVDA`
     pub coin: String,
     pub asset_id: u32,
+    /// 市场目录明确确认这个 HIP-3 标的可用全仓；主 dex 保留原有的逐仓设置路径。
+    pub hl_cross_supported: bool,
     pub lighter: MarketSpec,
     pub fee_a_bp: f64,
     pub fee_b_bp: f64,
@@ -81,6 +85,7 @@ struct OrderLive {
 #[derive(Default, Debug)]
 pub struct StartupSnapshot {
     pub positions: Vec<PositionUpdate>,
+    pub liqs: Vec<LiqUpdate>,
     pub margins: Vec<(LaneId, Venue, MarginView)>,
 }
 
@@ -95,6 +100,10 @@ pub struct GwHealth {
     pub hl_poll_failing: AtomicBool,
     /// Lighter 账户（保证金 / 持仓）轮询正处于“连续失败”；同上
     pub lighter_poll_failing: AtomicBool,
+    /// Lighter 全仓账户上有本 Bot 未管理的持仓，禁止新轮次。
+    pub lighter_external_positions: AtomicBool,
+    /// Hyperliquid 全仓账户在这个 dex 有 Bot 未管理的仓位，禁止开启新对冲轮次。
+    pub hl_external_positions: AtomicBool,
     /// Lighter 私有订单流累计断开次数（出错断开才算，6 小时一次的主动重连不算）。
     /// 运行时靠它发现“告警被 60 秒去重吞掉的短暂断线”，自动恢复的稳定计时要因此重来
     pub lighter_stream_drops: AtomicU64,
@@ -577,11 +586,15 @@ impl LiveGateways {
     pub async fn snapshot(&self) -> Result<StartupSnapshot> {
         let mut out = StartupSnapshot::default();
         for lane in self.lanes.values() {
-            let (ups, m) = fetch_hl_positions(lane, &self.specs, &self.dex).await?;
+            let (ups, m, liqs, external) = fetch_hl_positions(lane, &self.specs, &self.dex).await?;
             out.positions.extend(ups);
+            out.liqs.extend(liqs);
+            self.health.hl_external_positions.store(external, Ordering::Relaxed);
             out.margins.push((lane.id, Venue::Hyperliquid, m));
-            let (ups, m) = fetch_lighter_positions(lane, &self.specs).await?;
+            let (ups, m, liqs, external) = fetch_lighter_positions(lane, &self.specs).await?;
             out.positions.extend(ups);
+            out.liqs.extend(liqs);
+            self.health.lighter_external_positions.store(external, Ordering::Relaxed);
             out.margins.push((lane.id, Venue::Lighter, m));
         }
         Ok(out)
@@ -592,13 +605,18 @@ impl LiveGateways {
         Ok(self.snapshot().await?.positions)
     }
 
-    /// 为每个 (lane, 启用品种) 设置 Hyperliquid 逐仓杠杆。返回失败信息。
+    /// 为每个 (lane, 启用品种) 设置 Hyperliquid 杠杆；HIP-3 只用全仓，不支持的标的直接拒绝。
     pub async fn setup_leverage(&self, leverage: u32) -> Vec<String> {
         let mut errs = Vec::new();
         for lane in self.lanes.values() {
             for s in self.specs.iter().filter(|s| s.enabled) {
+                let hip3 = s.asset_id >= 100_000;
+                if hip3 && !s.hl_cross_supported {
+                    errs.push(format!("lane {} {} 尚未确认支持 Hyperliquid 全仓，不设置逐仓杠杆", lane.id.0, s.coin));
+                    continue;
+                }
                 let mut g = lane.hl.lock().await;
-                match g.update_leverage(s.asset_id, leverage, now_wall_ms()).await {
+                match g.update_leverage(s.asset_id, leverage, hip3, now_wall_ms()).await {
                     Ok(v) if v.get("status").and_then(|x| x.as_str()) == Some("ok") => {}
                     Ok(v) => errs.push(format!("lane {} {} 设置杠杆失败: {v}", lane.id.0, s.coin)),
                     Err(e) => errs.push(format!("lane {} {} 设置杠杆失败: {e:#}", lane.id.0, s.coin)),
@@ -606,6 +624,37 @@ impl LiveGateways {
             }
         }
         errs
+    }
+
+    fn set_leverage(&self, lane_id: LaneId, venue: Venue, pair: u16, leverage: u32, round: u64) {
+        let tx = self.tx.clone();
+        let Some(lane) = self.lanes.get(&lane_id.0).cloned() else {
+            send(&tx, GwMsg::Leverage { lane: lane_id, venue, pair, leverage, round, ok: false, reason: "交易账户不存在".into() });
+            return;
+        };
+        let Some(spec) = self.specs.get(pair as usize).cloned() else {
+            send(&tx, GwMsg::Leverage { lane: lane_id, venue, pair, leverage, round, ok: false, reason: "标的不存在".into() });
+            return;
+        };
+        tokio::spawn(async move {
+            let result: Result<()> = async { match venue {
+                Venue::Hyperliquid => {
+                    if spec.asset_id >= 100_000 && !spec.hl_cross_supported {
+                        return Err(anyhow!("{} 尚未确认支持 Hyperliquid 全仓，拒绝改成逐仓", spec.coin));
+                    }
+                    let mut hl = lane.hl.lock().await;
+                    let v = hl.update_leverage(spec.asset_id, leverage, spec.asset_id >= 100_000, now_wall_ms()).await?;
+                    if v.get("status").and_then(|x| x.as_str()) != Some("ok") { Err(anyhow!("Hyperliquid 拒绝设置杠杆：{v}")) } else { Ok(()) }
+                }
+                Venue::Lighter => {
+                    let mut lt = lane.lt.lock().await;
+                    let v = lt.update_leverage(spec.lighter.market_index, leverage).await?;
+                    if !v.ok() { Err(anyhow!("Lighter 拒绝设置杠杆 {}：{}", v.code, v.message)) } else { Ok(()) }
+                }
+            } }.await;
+            let (ok, reason) = match result { Ok(()) => (true, String::new()), Err(e) => (false, format!("{e:#}")) };
+            send(&tx, GwMsg::Leverage { lane: lane_id, venue, pair, leverage, round, ok, reason });
+        });
     }
 
     /// 处理一条交易命令（`Place` / `Cancel` / `CancelAll` / `Reconcile`；其它命令网关不管）
@@ -616,6 +665,7 @@ impl LiveGateways {
             Command::Cancel { cid } => self.cancel(*cid),
             Command::CancelAll { lane, venue, pair } => self.cancel_all(*lane, *venue, *pair),
             Command::Timer { .. } | Command::Alert { .. } => {}
+            Command::SetLeverage { lane, venue, pair, leverage, round } => self.set_leverage(*lane, *venue, *pair, *leverage, *round),
         }
     }
 }
@@ -645,6 +695,8 @@ impl LiveSink for LiveLink {
             out.push(match m {
                 GwMsg::Order(e) => SimOut::Order(e),
                 GwMsg::Position(p) => SimOut::Position(p),
+                GwMsg::Liq(u) => SimOut::Liq(u),
+                GwMsg::Leverage { lane, venue, pair, leverage, round, ok, reason } => SimOut::Leverage { lane, venue, pair, leverage, round, ok, reason },
                 GwMsg::Margin { lane, venue, view } => SimOut::Margin { lane, venue, view },
                 GwMsg::Alert(l, msg) => SimOut::Alert(l, msg),
             });
@@ -655,7 +707,7 @@ impl LiveSink for LiveLink {
 
 // ---------------------------------------------------------------- 持仓拉取
 
-async fn fetch_hl_positions(lane: &Lane, specs: &[PairSpec], dex: &str) -> Result<(Vec<PositionUpdate>, MarginView)> {
+async fn fetch_hl_positions(lane: &Lane, specs: &[PairSpec], dex: &str) -> Result<(Vec<PositionUpdate>, MarginView, Vec<LiqUpdate>, bool)> {
     // 注意：这里不能只读 perp 侧的 clearinghouseState——统一账户的钱在现货里，会读成权益 0，
     // 风控把“权益未知”当作 100% 占用，Bot 一启动就会进 kill L2。
     let snap = lane.hl.lock().await.account(dex).await?;
@@ -669,11 +721,16 @@ async fn fetch_hl_positions(lane: &Lane, specs: &[PairSpec], dex: &str) -> Resul
             PositionUpdate { ts_ms: ts, lane: lane.id, venue: Venue::Hyperliquid, pair: i as u16, size }
         })
         .collect();
+    let liqs = specs.iter().enumerate().filter(|(_, s)| s.enabled).map(|(i, s)| {
+        let liq_px = snap.positions.iter().find(|p| p.coin == s.coin && p.size != Qty::ZERO).and_then(|p| p.liq_px);
+        LiqUpdate { ts_ms: ts, lane: lane.id, venue: Venue::Hyperliquid, pair: i as u16, liq_px }
+    }).collect();
+    let external = snap.positions.iter().any(|p| p.size != Qty::ZERO && !specs.iter().any(|s| s.enabled && s.coin == p.coin));
     let m = MarginView { equity_usd: snap.equity_usd, margin_used_usd: snap.margin_used_usd, available_usd: (snap.equity_usd - snap.margin_used_usd).max(0.0) };
-    Ok((ups, m))
+    Ok((ups, m, liqs, external))
 }
 
-async fn fetch_lighter_positions(lane: &Lane, specs: &[PairSpec]) -> Result<(Vec<PositionUpdate>, MarginView)> {
+async fn fetch_lighter_positions(lane: &Lane, specs: &[PairSpec]) -> Result<(Vec<PositionUpdate>, MarginView, Vec<LiqUpdate>, bool)> {
     let snap = lane.lt.lock().await.account(lane.lighter_account_index).await?;
     let ts = now_wall_ms();
     let ups = specs
@@ -685,7 +742,12 @@ async fn fetch_lighter_positions(lane: &Lane, specs: &[PairSpec]) -> Result<(Vec
             PositionUpdate { ts_ms: ts, lane: lane.id, venue: Venue::Lighter, pair: i as u16, size }
         })
         .collect();
-    Ok((ups, snap.margin))
+    let liqs = specs.iter().enumerate().filter(|(_, s)| s.enabled).map(|(i, s)| {
+        let liq_px = snap.positions.iter().find(|p| i64::from(p.market_id) == s.lighter.market_index && p.size != Qty::ZERO).and_then(|p| p.liq_px);
+        LiqUpdate { ts_ms: ts, lane: lane.id, venue: Venue::Lighter, pair: i as u16, liq_px }
+    }).collect();
+    let external = snap.positions.iter().any(|p| p.size != Qty::ZERO && !specs.iter().any(|s| s.enabled && s.lighter.market_index == i64::from(p.market_id)));
+    Ok((ups, snap.margin, liqs, external))
 }
 
 /// 成交之后立刻（和稍后一次）重新拉两所的持仓与保证金。
@@ -700,10 +762,11 @@ fn nudge_positions(lane: Arc<Lane>, specs: Arc<Vec<PairSpec>>, tx: UnboundedSend
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
             match fetch_hl_positions(&lane, &specs, &dex).await {
-                Ok((ups, m)) => {
+                Ok((ups, m, liqs, _)) => {
                     for u in ups {
                         send(&tx, GwMsg::Position(u));
                     }
+                    for u in liqs { send(&tx, GwMsg::Liq(u)); }
                     send(&tx, GwMsg::Margin { lane: lane.id, venue: Venue::Hyperliquid, view: m });
                 }
                 Err(e) => tracing::warn!("成交后校验 HL 持仓失败: {e:#}"),
@@ -718,13 +781,14 @@ fn nudge_positions(lane: Arc<Lane>, specs: Arc<Vec<PairSpec>>, tx: UnboundedSend
 /// Lighter 账户 REST 校正的间隔
 const LT_POLL: Duration = Duration::from_secs(5);
 
-async fn poll_lighter_once(lane: &Lane, specs: &[PairSpec], tx: &UnboundedSender<GwMsg>) -> Result<()> {
-    let (ups, m) = fetch_lighter_positions(lane, specs).await?;
+async fn poll_lighter_once(lane: &Lane, specs: &[PairSpec], tx: &UnboundedSender<GwMsg>) -> Result<bool> {
+    let (ups, m, liqs, external) = fetch_lighter_positions(lane, specs).await?;
     for u in ups {
         send(tx, GwMsg::Position(u));
     }
+    for u in liqs { send(tx, GwMsg::Liq(u)); }
     send(tx, GwMsg::Margin { lane: lane.id, venue: Venue::Lighter, view: m });
-    Ok(())
+    Ok(external)
 }
 
 /// 轮询连续失败的计数：连续 5 次 = 对持仓“看不见”，要告警（运行时据此自动暂停）；之后每 30 次再提醒一次。成功一次就清零
@@ -746,12 +810,15 @@ async fn hl_poll_loop(lane: Arc<Lane>, specs: Arc<Vec<PairSpec>>, tx: UnboundedS
     let mut fails = PollFails::default();
     loop {
         match fetch_hl_positions(&lane, &specs, &dex).await {
-            Ok((ups, m)) => {
+            Ok((ups, m, liqs, external)) => {
                 fails.ok();
                 health.hl_poll_failing.store(false, Ordering::Relaxed);
+                let old = health.hl_external_positions.swap(external, Ordering::Relaxed);
+                if external && !old { send(&tx, GwMsg::Alert(AlertLevel::P2, "Hyperliquid 全仓账户出现不属于这个 Bot 的持仓，暂停开启新轮次".into())); }
                 for u in ups {
                     send(&tx, GwMsg::Position(u));
                 }
+                for u in liqs { send(&tx, GwMsg::Liq(u)); }
                 send(&tx, GwMsg::Margin { lane: lane.id, venue: Venue::Hyperliquid, view: m });
             }
             Err(e) => {
@@ -812,9 +879,11 @@ async fn lighter_poll_loop(lane: Arc<Lane>, specs: Arc<Vec<PairSpec>>, tx: Unbou
     let mut fails = PollFails::default();
     loop {
         match poll_lighter_once(&lane, &specs, &tx).await {
-            Ok(()) => {
+            Ok(external) => {
                 fails.ok();
                 health.lighter_poll_failing.store(false, Ordering::Relaxed);
+                let old = health.lighter_external_positions.swap(external, Ordering::Relaxed);
+                if external && !old { send(&tx, GwMsg::Alert(AlertLevel::P2, "Lighter 全仓账户出现不属于这个 Bot 的持仓，暂停开启新轮次".into())); }
             }
             Err(e) => {
                 tracing::warn!("lane {} Lighter 账户轮询失败（第 {} 次）: {e:#}", lane.id.0, fails.0 + 1);
@@ -932,7 +1001,7 @@ pub struct GatewayBuild {
     pub lt_ws: String,
     pub specs: Vec<PairSpec>,
     pub lane: LaneBuild,
-    /// `Some(n)` = 启动时替 Hyperliquid 把启用的品种设成逐仓 n 倍杠杆（会改交易所上的账户设置，所以默认不设）
+    /// `Some(n)` = 启动时设置 Hyperliquid 杠杆；HIP-3 用全仓，主 dex 沿用逐仓设置。
     pub leverage: Option<u32>,
     pub hl_poll: Duration,
 }
@@ -957,10 +1026,17 @@ pub async fn build(cfg: GatewayBuild) -> Result<BuiltGateway> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let gw = LiveGateways::new(tx, cfg.specs, vec![lane], &cfg.hl_dex);
     let snapshot = gw.snapshot().await.map_err(|e| anyhow!("读取两所的启动持仓失败：{e:#}"))?;
+    for u in &snapshot.liqs { send(&gw.tx, GwMsg::Liq(u.clone())); }
+    if gw.health.lighter_external_positions.load(Ordering::Relaxed) {
+        send(&gw.tx, GwMsg::Alert(AlertLevel::P2, "Lighter 全仓账户有不属于这个 Bot 的持仓，暂停开启新轮次".into()));
+    }
     let leverage_errors = match cfg.leverage {
         Some(n) => gw.setup_leverage(n).await,
         None => vec![],
     };
+    if gw.specs.iter().any(|s| s.enabled && s.asset_id >= 100_000) && !leverage_errors.is_empty() {
+        return Err(anyhow!("HIP-3 全仓杠杆设置失败，拒绝启动：{}", leverage_errors.join("；")));
+    }
     let health = gw.health.clone();
     let tasks = gw.spawn_private(cfg.hl_poll, &cfg.lt_ws, &cfg.hl_ws);
     Ok(BuiltGateway { link: LiveLink::new(gw, rx, tasks), snapshot, leverage_errors, health })

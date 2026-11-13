@@ -40,6 +40,9 @@ impl LighterSigner for SharedLighterSigner {
     fn sign_cancel_order(&mut self, key: KeyRef, market_index: i64, order_index: i64, nonce: i64) -> anyhow::Result<SignedTx> {
         self.0.lock().sign_cancel_order(key, market_index, order_index, nonce)
     }
+    fn sign_update_leverage(&mut self, key: KeyRef, market_index: i64, fraction: i32, margin_mode: i32, nonce: i64) -> anyhow::Result<SignedTx> {
+        self.0.lock().sign_update_leverage(key, market_index, fraction, margin_mode, nonce)
+    }
     fn auth_token(&mut self, key: KeyRef, deadline_unix: i64) -> anyhow::Result<String> {
         self.0.lock().auth_token(key, deadline_unix)
     }

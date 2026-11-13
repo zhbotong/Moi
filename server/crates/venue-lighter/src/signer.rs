@@ -46,12 +46,14 @@ pub struct SignedTx {
 /// 交易类型编号（与官方 `signer_client.py` 一致）
 pub const TX_CREATE_ORDER: u8 = 14;
 pub const TX_CANCEL_ORDER: u8 = 15;
+pub const TX_UPDATE_LEVERAGE: u8 = 20;
 
 pub trait LighterSigner: Send + Sync {
     /// 注册一个 API key（私钥只在这里进入签名器）
     fn register_key(&mut self, url: &str, chain_id: u32, key: KeyRef, private_key: &str) -> Result<()>;
     fn sign_create_order(&mut self, key: KeyRef, o: &CreateOrder, nonce: i64) -> Result<SignedTx>;
     fn sign_cancel_order(&mut self, key: KeyRef, market_index: i64, order_index: i64, nonce: i64) -> Result<SignedTx>;
+    fn sign_update_leverage(&mut self, key: KeyRef, market_index: i64, fraction: i32, margin_mode: i32, nonce: i64) -> Result<SignedTx>;
     /// 鉴权令牌（WS 私有频道与 REST 的 `Authorization`），`deadline_unix` 为秒级过期时间
     fn auth_token(&mut self, key: KeyRef, deadline_unix: i64) -> Result<String>;
 }
@@ -100,6 +102,11 @@ impl LighterSigner for MockSigner {
         let info = serde_json::json!({"MarketIndex": market_index, "Index": order_index, "Nonce": nonce, "Sig": "MOCK-NOT-A-REAL-SIGNATURE"});
         Ok(SignedTx { tx_type: TX_CANCEL_ORDER, tx_info: info.to_string(), tx_hash: format!("mock-c-{}-{}", key.api_key_index, nonce) })
     }
+    fn sign_update_leverage(&mut self, key: KeyRef, market_index: i64, fraction: i32, margin_mode: i32, nonce: i64) -> Result<SignedTx> {
+        self.check(key)?;
+        let info = serde_json::json!({"MarketIndex": market_index, "Fraction": fraction, "MarginMode": margin_mode, "Nonce": nonce, "Sig": "MOCK-NOT-A-REAL-SIGNATURE"});
+        Ok(SignedTx { tx_type: TX_UPDATE_LEVERAGE, tx_info: info.to_string(), tx_hash: format!("mock-l-{}-{nonce}", key.api_key_index) })
+    }
     fn auth_token(&mut self, key: KeyRef, deadline_unix: i64) -> Result<String> {
         self.check(key)?;
         Ok(format!("{deadline_unix}:{}:{}:mock", key.account_index, key.api_key_index))
@@ -128,6 +135,7 @@ type FnSignCreateOrder = unsafe extern "C" fn(
     c_longlong, c_int, c_int, u8, u8, u8, c_longlong, c_int, c_longlong,                     // integrator*3, self-trade*2, skip_nonce, nonce, api_key_index, account_index
 ) -> SignedTxResponse;
 type FnSignCancelOrder = unsafe extern "C" fn(c_longlong, c_longlong, u8, c_longlong, c_int, c_longlong) -> SignedTxResponse;
+type FnSignUpdateLeverage = unsafe extern "C" fn(c_longlong, c_int, c_int, u8, c_longlong, c_int, c_longlong) -> SignedTxResponse;
 type FnCreateAuthToken = unsafe extern "C" fn(c_longlong, c_int, c_longlong) -> StrOrErr;
 #[repr(C)]
 struct ApiKeyResponse {
@@ -143,6 +151,7 @@ pub struct FfiSigner {
     create_client: FnCreateClient,
     sign_create_order: FnSignCreateOrder,
     sign_cancel_order: FnSignCancelOrder,
+    sign_update_leverage: FnSignUpdateLeverage,
     create_auth_token: FnCreateAuthToken,
     generate_api_key: FnGenerateApiKey,
     free: FnFree,
@@ -158,10 +167,11 @@ impl FfiSigner {
         let create_client = *lib.get::<FnCreateClient>(b"CreateClient\0").context("缺少符号 CreateClient")?;
         let sign_create_order = *lib.get::<FnSignCreateOrder>(b"SignCreateOrder\0").context("缺少符号 SignCreateOrder")?;
         let sign_cancel_order = *lib.get::<FnSignCancelOrder>(b"SignCancelOrder\0").context("缺少符号 SignCancelOrder")?;
+        let sign_update_leverage = *lib.get::<FnSignUpdateLeverage>(b"SignUpdateLeverage\0").context("缺少符号 SignUpdateLeverage")?;
         let create_auth_token = *lib.get::<FnCreateAuthToken>(b"CreateAuthToken\0").context("缺少符号 CreateAuthToken")?;
         let generate_api_key = *lib.get::<FnGenerateApiKey>(b"GenerateAPIKey\0").context("缺少符号 GenerateAPIKey")?;
         let free = *lib.get::<FnFree>(b"Free\0").context("缺少符号 Free")?;
-        Ok(Self { _lib: lib, create_client, sign_create_order, sign_cancel_order, create_auth_token, generate_api_key, free })
+        Ok(Self { _lib: lib, create_client, sign_create_order, sign_cancel_order, sign_update_leverage, create_auth_token, generate_api_key, free })
     }
 
     /// 生成一对新的 API 密钥（私钥, 公钥），十六进制。公钥需要用 L1 签名的 `ChangePubKey` 注册到账户上才能下单。
@@ -226,6 +236,9 @@ impl LighterSigner for FfiSigner {
             self.convert(r)
         }
     }
+    fn sign_update_leverage(&mut self, key: KeyRef, market_index: i64, fraction: i32, margin_mode: i32, nonce: i64) -> Result<SignedTx> {
+        unsafe { self.convert((self.sign_update_leverage)(market_index, fraction, margin_mode, 0, nonce, key.api_key_index as c_int, key.account_index)) }
+    }
 
     fn auth_token(&mut self, key: KeyRef, deadline_unix: i64) -> Result<String> {
         unsafe {
@@ -263,6 +276,10 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&a.tx_info).unwrap();
         assert_eq!(v["ClientOrderIndex"], 123);
         assert_eq!(v["Nonce"], 7);
+        let lev = s.sign_update_leverage(key(), 15, 2_000, 0, 8).unwrap();
+        assert_eq!(lev.tx_type, TX_UPDATE_LEVERAGE);
+        let l: serde_json::Value = serde_json::from_str(&lev.tx_info).unwrap();
+        assert_eq!((l["MarketIndex"].as_i64(), l["Fraction"].as_i64(), l["MarginMode"].as_i64()), (Some(15), Some(2_000), Some(0)));
         assert!(s.register_key("u", 1, key(), "").is_err());
         assert!(s.auth_token(key(), 99).unwrap().starts_with("99:42:5:"));
     }

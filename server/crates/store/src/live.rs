@@ -55,7 +55,7 @@ pub struct BotLiveRow {
     pub key_open: i64,
     pub key_guard: i64,
     pub leverage: i64,
-    /// 启动时是否替 Hyperliquid 设置逐仓杠杆（会把主 dex 资产翻成逐仓，所以默认不设）
+    /// 启动时是否替 Hyperliquid 主 dex 设置逐仓杠杆；HIP-3 始终设置全仓。
     pub set_leverage: bool,
     /// 实盘已完成的来回数（试用期计数）
     pub round_trips: i64,
@@ -136,7 +136,7 @@ impl Store {
         Ok(())
     }
 
-    /// 用着这个账户的实盘 Bot：`(bot id, 名称)`。账户独占、删除前检查都用它。
+    /// 配置了这个账户的实盘 Bot：`(bot id, 名称)`。删除账户前检查引用；运行时独占由 Runtime 判断。
     pub fn live_bots_of_account(&self, account_id: i64) -> Result<Vec<(i64, String)>> {
         let mut st = self.conn.prepare(
             "SELECT b.id, b.name FROM bot_live l JOIN bots b ON b.id = l.bot_id WHERE l.hl_account_id=?1 OR l.lt_account_id=?1 ORDER BY b.id",
@@ -237,7 +237,7 @@ mod tests {
         let hl = account(&mut s, "hyperliquid", "hl-1");
         let lt = account(&mut s, "lighter", "lt-1");
         let st = s.create_strategy("t", "", "{}", "o", "", 1).unwrap();
-        let bot = s.create_bot(&NewBot { name: "b".into(), note: String::new(), strategy_id: st.id, mode: "paper".into(), algo: "e1".into(), first_leg: "hyperliquid".into(), paper_cfg_json: "{}".into() }, &[], 1).unwrap();
+        let bot = s.create_bot(&NewBot { name: "b".into(), note: String::new(), strategy_id: st.id, mode: "paper".into(), algo: "e1".into(), first_leg: "hyperliquid".into(), paper_cfg_json: "{}".into(), hedge_cfg_json: String::new() }, &[], 1).unwrap();
         (s, bot.id, hl, lt)
     }
 

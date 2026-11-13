@@ -2,7 +2,7 @@
 //! 订单经过“延迟 → 到达 → 按当时的订单簿保守撮合 → 回报/持仓流延迟送达”。
 //! Hyperliquid（Hyperliquid）吃单端到端约 0.9 秒，Lighter 约 0.4 秒（含 300ms 减速带），可配置。
 
-use moi_core::trade::{ClientId, DoneReason, LaneId, MarginView, OrderEvent, OrderEventKind, OrderReq, PositionUpdate, Side};
+use moi_core::trade::{AlertLevel, ClientId, DoneReason, LaneId, LiqUpdate, MarginView, OrderEvent, OrderEventKind, OrderReq, PositionUpdate, Side};
 use moi_core::{Px, Qty, Venue, SCALE};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
@@ -71,10 +71,28 @@ pub struct SimConfig {
     pub cancel_latency_ms: i64,
     /// 同一个挂单两次成交之间的最小间隔（避免同一份显示流动性被反复消耗）
     pub resting_fill_gap_ms: i64,
+    /// 保证金 / 爆仓模型（跨所对冲用）。`None` = 和以前一样：权益固定为初始权益、没有爆仓价、不会强平
+    pub margin: Option<MarginModel>,
+}
+
+/// 模拟交易所的保证金模型：权益随盈亏变化，按每个品种的杠杆算占用，算出爆仓价，价格穿过爆仓价就强平。
+///
+/// - Hyperliquid 主 dex 可按逐仓；HIP-3 已开放全仓的标的按账户权益模拟；
+/// - Lighter 按**全仓**：账户权益 = 初始 + 已实现 − 手续费 + 全部浮动盈亏，权益跌到全部仓位的维持保证金以下就强平，
+///   某个仓位的爆仓价是“其它仓位价格不动时，这个品种走到哪里会触发”；
+/// - 强平：按当时中间价平掉，再扣 `liq_penalty_frac × 名义额`，发一条 P1 告警。只模拟“交易所替你平掉了一条腿”，
+///   另一条腿留给对冲守护处理——和真实情况一样。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MarginModel {
+    /// 每个品种（引擎下标）的维持保证金率（Hyperliquid, Lighter）
+    pub mmr: Vec<(f64, f64)>,
+    /// Hyperliquid 每个品种是否按全仓模拟；缺项按逐仓。
+    pub hl_cross: Vec<bool>,
+    pub liq_penalty_frac: f64,
 }
 impl Default for SimConfig {
     fn default() -> Self {
-        Self { seed: 42, hl_latency_ms: 900, lighter_latency_ms: 400, jitter_ms: 150, report_delay_ms: 40, pos_delay_ms: 300, depth_haircut: 0.5, init_equity_usd: 5_000.0, leverage: 3.0, margin_period_ms: 1000, maker_latency_ms: 400, cancel_latency_ms: 400, resting_fill_gap_ms: 1000 }
+        Self { seed: 42, hl_latency_ms: 900, lighter_latency_ms: 400, jitter_ms: 150, report_delay_ms: 40, pos_delay_ms: 300, depth_haircut: 0.5, init_equity_usd: 5_000.0, leverage: 3.0, margin_period_ms: 1000, maker_latency_ms: 400, cancel_latency_ms: 400, resting_fill_gap_ms: 1000, margin: None }
     }
 }
 
@@ -83,8 +101,11 @@ pub enum SimOut {
     Order(OrderEvent),
     Position(PositionUpdate),
     Margin { lane: LaneId, venue: Venue, view: MarginView },
-    /// 只有真实网关会发：私有流断开、持仓轮询连续失败、全撤失败……（模拟交易所不会出现）
+    /// 真实网关：私有流断开、持仓轮询连续失败、全撤失败……；模拟交易所只在开了保证金模型、发生强平时发
     Alert(moi_core::trade::AlertLevel, String),
+    /// 某个持仓的爆仓价（模拟交易所保证金模型或实盘网关）
+    Liq(LiqUpdate),
+    Leverage { lane: LaneId, venue: Venue, pair: u16, leverage: u32, round: u64, ok: bool, reason: String },
 }
 
 #[derive(Default, Debug)]
@@ -125,6 +146,37 @@ enum Item {
     Emit(SimOut),
 }
 
+/// 一个仓位的开仓均价（保证金模型用）
+#[derive(Clone, Copy, Debug, Default)]
+struct Entry {
+    /// 带符号的基础币数量（与 `pos` 同步）
+    size: f64,
+    px: f64,
+}
+
+impl Entry {
+    /// 记一笔带符号的成交，返回这笔成交实现的盈亏
+    fn apply(&mut self, dq: f64, px: f64) -> f64 {
+        let mut realized = 0.0;
+        if self.size == 0.0 || self.size.signum() == dq.signum() {
+            let n = self.size.abs() + dq.abs();
+            self.px = if n > 0.0 { (self.size.abs() * self.px + dq.abs() * px) / n } else { 0.0 };
+        } else {
+            let closing = dq.abs().min(self.size.abs());
+            realized = closing * (px - self.px) * self.size.signum();
+            if dq.abs() > self.size.abs() {
+                self.px = px; // 反手：剩下的部分按这笔成交价开
+            }
+        }
+        self.size += dq;
+        if self.size.abs() < 1e-12 {
+            self.size = 0.0;
+            self.px = 0.0;
+        }
+        realized
+    }
+}
+
 pub struct SimExchange {
     pub cfg: SimConfig,
     pub faults: Faults,
@@ -132,6 +184,11 @@ pub struct SimExchange {
     seq: u64,
     queue: BTreeMap<(i64, u64), Item>,
     pos: HashMap<(LaneId, Venue, u16), i64>,
+    entries: HashMap<(LaneId, Venue, u16), Entry>,
+    /// (已实现盈亏, 手续费)，按 (lane, 交易所)
+    pnl: HashMap<(LaneId, Venue), (f64, f64)>,
+    leverage: HashMap<(LaneId, Venue, u16), u32>,
+    pub liquidations: u64,
     orders: HashMap<ClientId, SimOrder>,
     /// 在簿上挂着的 ALO 订单（用 BTreeMap 保证遍历顺序确定）
     resting: BTreeMap<ClientId, Resting>,
@@ -143,7 +200,96 @@ pub struct SimExchange {
 impl SimExchange {
     pub fn new(cfg: SimConfig, lanes: Vec<LaneId>) -> Self {
         let rng = cfg.seed.max(1);
-        Self { cfg, faults: Faults::default(), rng, seq: 0, queue: BTreeMap::new(), pos: HashMap::new(), orders: HashMap::new(), resting: BTreeMap::new(), lanes, last_margin_ms: 0, fills: 0 }
+        Self {
+            cfg,
+            faults: Faults::default(),
+            rng,
+            seq: 0,
+            queue: BTreeMap::new(),
+            pos: HashMap::new(),
+            entries: HashMap::new(),
+            pnl: HashMap::new(),
+            leverage: HashMap::new(),
+            liquidations: 0,
+            orders: HashMap::new(),
+            resting: BTreeMap::new(),
+            lanes,
+            last_margin_ms: 0,
+            fills: 0,
+        }
+    }
+
+    /// 设置某个品种在某所的杠杆（下一次算保证金 / 爆仓价时生效）
+    pub fn set_leverage(&mut self, lane: LaneId, venue: Venue, pair: u16, leverage: u32) {
+        self.leverage.insert((lane, venue, pair), leverage.max(1));
+    }
+    pub fn leverage_of(&self, lane: LaneId, venue: Venue, pair: u16) -> f64 {
+        self.leverage.get(&(lane, venue, pair)).map_or(self.cfg.leverage, |l| *l as f64)
+    }
+
+    /// 记一笔成交到保证金账本（不改 `pos`，`pos` 由调用方改）
+    fn book_fill(&mut self, lane: LaneId, venue: Venue, pair: u16, signed_qty: f64, px: f64, fee_usd: f64) {
+        let realized = self.entries.entry((lane, venue, pair)).or_default().apply(signed_qty, px);
+        let e = self.pnl.entry((lane, venue)).or_insert((0.0, 0.0));
+        e.0 += realized;
+        e.1 += fee_usd;
+    }
+
+    fn mmr_of(&self, venue: Venue, pair: u16) -> f64 {
+        let m = self.cfg.margin.as_ref().and_then(|m| m.mmr.get(pair as usize).copied()).unwrap_or((0.0, 0.0));
+        if venue == Venue::Hyperliquid { m.0 } else { m.1 }
+    }
+
+    /// 某个 (lane, 交易所) 的权益：初始 + 已实现 − 手续费 + 浮动盈亏（按中间价）
+    fn equity(&self, lane: LaneId, venue: Venue, books: &dyn BookAccess) -> f64 {
+        let (realized, fees) = self.pnl.get(&(lane, venue)).copied().unwrap_or((0.0, 0.0));
+        let upnl: f64 = self.entries.iter().filter(|((l, v, _), e)| *l == lane && *v == venue && e.size != 0.0).map(|((_, _, p), e)| books.mid(*p, venue).map_or(0.0, |m| e.size * (m - e.px))).sum();
+        self.cfg.init_equity_usd + realized - fees + upnl
+    }
+
+    /// 一个仓位的爆仓价（见 `MarginModel`）。没有仓位、没开保证金模型、或者算出来 ≤ 0 → None
+    pub fn liq_px(&self, lane: LaneId, venue: Venue, pair: u16, books: &dyn BookAccess) -> Option<f64> {
+        self.cfg.margin.as_ref()?;
+        let e = self.entries.get(&(lane, venue, pair)).copied().filter(|e| e.size != 0.0)?;
+        let mmr = self.mmr_of(venue, pair);
+        let hl_cross = self.cfg.margin.as_ref().and_then(|m| m.hl_cross.get(pair as usize)).copied().unwrap_or(false);
+        let px = if venue == Venue::Hyperliquid && !hl_cross {
+            let inv_l = 1.0 / self.leverage_of(lane, venue, pair);
+            if e.size > 0.0 { e.px * (1.0 - inv_l) / (1.0 - mmr) } else { e.px * (1.0 + inv_l) / (1.0 + mmr) }
+        } else {
+            let mid = books.mid(pair, venue)?;
+            // C = 去掉这个仓位浮盈后的权益，R = 其它仓位的维持保证金
+            let c = self.equity(lane, venue, books) - e.size * (mid - e.px);
+            let r: f64 = self
+                .entries
+                .iter()
+                .filter(|((l, v, p), o)| *l == lane && *v == venue && *p != pair && o.size != 0.0)
+                .map(|((_, _, p), o)| self.mmr_of(venue, *p) * o.size.abs() * books.mid(*p, venue).unwrap_or(0.0))
+                .sum();
+            (r - c + e.size * e.px) / (e.size - mmr * e.size.abs())
+        };
+        (px.is_finite() && px > 0.0).then_some(px)
+    }
+
+    /// 价格穿过爆仓价的仓位：按中间价平掉、扣罚金、发告警（持仓流照常延迟送达）
+    fn run_liquidations(&mut self, now_ms: i64, books: &dyn BookAccess, out: &mut Vec<SimOut>) {
+        let Some(penalty) = self.cfg.margin.as_ref().map(|m| m.liq_penalty_frac) else { return };
+        let mut keys: Vec<(LaneId, Venue, u16)> = self.entries.iter().filter(|(_, e)| e.size != 0.0).map(|(k, _)| *k).collect();
+        keys.sort_by_key(|(l, v, p)| (l.0, v.code(), *p));
+        for (lane, venue, pair) in keys {
+            let (Some(liq), Some(mid)) = (self.liq_px(lane, venue, pair, books), books.mid(pair, venue)) else { continue };
+            let size = self.entries[&(lane, venue, pair)].size;
+            let hit = if size > 0.0 { mid <= liq } else { mid >= liq };
+            if !hit {
+                continue;
+            }
+            let fee = penalty * size.abs() * mid;
+            self.book_fill(lane, venue, pair, -size, mid, fee);
+            self.pos.insert((lane, venue, pair), 0);
+            self.liquidations += 1;
+            self.push(now_ms + self.cfg.pos_delay_ms, Item::Emit(SimOut::Position(PositionUpdate { ts_ms: now_ms, lane, venue, pair, size: Qty::ZERO })));
+            out.push(SimOut::Alert(AlertLevel::P1, format!("模拟强平：{} 品种 {pair} 的{}仓 {:.6} 在 {mid:.4} 被强平（爆仓价 {liq:.4}，罚金 ${fee:.2}）", venue.as_str(), if size > 0.0 { "多" } else { "空" }, size.abs())));
+        }
     }
 
     fn rand(&mut self) -> u64 {
@@ -239,12 +385,20 @@ impl SimExchange {
             }
         }
         self.fill_resting(now_ms, books);
-        // 周期性的保证金视图
+        self.run_liquidations(now_ms, books, &mut out);
+        // 周期性的保证金视图（开了保证金模型的还带每个仓位的爆仓价）
         if now_ms - self.last_margin_ms >= self.cfg.margin_period_ms {
             self.last_margin_ms = now_ms;
             for lane in self.lanes.clone() {
                 for v in [Venue::Hyperliquid, Venue::Lighter] {
                     out.push(SimOut::Margin { lane, venue: v, view: self.margin_view(lane, v, books) });
+                }
+            }
+            if self.cfg.margin.is_some() {
+                let mut keys: Vec<(LaneId, Venue, u16)> = self.entries.keys().copied().filter(|(l, _, _)| self.lanes.contains(l)).collect();
+                keys.sort_by_key(|(l, v, p)| (l.0, v.code(), *p));
+                for (lane, venue, pair) in keys {
+                    out.push(SimOut::Liq(LiqUpdate { ts_ms: now_ms, lane, venue, pair, liq_px: self.liq_px(lane, venue, pair, books) }));
                 }
             }
         }
@@ -262,6 +416,16 @@ impl SimExchange {
     }
 
     fn margin_view(&self, lane: LaneId, venue: Venue, books: &dyn BookAccess) -> MarginView {
+        if self.cfg.margin.is_some() {
+            let equity = self.equity(lane, venue, books);
+            let used: f64 = self
+                .entries
+                .iter()
+                .filter(|((l, v, _), e)| *l == lane && *v == venue && e.size != 0.0)
+                .map(|((_, _, p), e)| e.size.abs() * books.mid(*p, venue).unwrap_or(e.px) / self.leverage_of(lane, venue, *p))
+                .sum();
+            return MarginView { equity_usd: equity, margin_used_usd: used, available_usd: (equity - used).max(0.0) };
+        }
         let mut notional = 0.0;
         for ((l, v, p), q) in &self.pos {
             if *l == lane && *v == venue {
@@ -312,6 +476,7 @@ impl SimExchange {
             let fee = fill * p * books.maker_fee_bp(r.req.pair, r.req.venue) / 1e4;
             let rd = self.cfg.report_delay_ms;
             let lane = LaneId(cid.lane);
+            self.book_fill(lane, r.req.venue, r.req.pair, fq.to_f64() * r.req.side.sign() as f64, p, fee);
             let e = self.pos.entry((lane, r.req.venue, r.req.pair)).or_insert(0);
             *e += fq.0 * r.req.side.sign();
             let size = Qty(*e);
@@ -412,7 +577,9 @@ impl SimExchange {
                 }
                 remaining -= take;
                 filled += take;
-                evs.push(OrderEventKind::Fill { qty: Qty::from_f64(take), px: Px::from_f64(px), fee_usd: take * px * fee_bp / 1e4 });
+                let fee_usd = take * px * fee_bp / 1e4;
+                self.book_fill(LaneId(req.cid.lane), req.venue, req.pair, take * req.side.sign() as f64, px, fee_usd);
+                evs.push(OrderEventKind::Fill { qty: Qty::from_f64(take), px: Px::from_f64(px), fee_usd });
             }
             if filled > 0.0 {
                 self.fills += 1;
@@ -687,5 +854,70 @@ mod tests {
         x.poll(3_000, &Books);
         // 只能平掉 2
         assert_eq!(x.position(LaneId(0), Venue::Lighter, 0), Qty::ZERO);
+    }
+
+    /// 价格可以改的盘口（中间价 ± 1bp，深度充足），保证金模型测试用
+    struct Movable(std::cell::Cell<f64>);
+    impl BookAccess for Movable {
+        fn levels(&self, _: u16, _: Venue, buy: bool, _: usize) -> Vec<(f64, f64)> {
+            let m = self.0.get();
+            if buy { vec![(m * 1.0001, 100.0)] } else { vec![(m * 0.9999, 100.0)] }
+        }
+        fn taker_fee_bp(&self, _: u16, _: Venue) -> f64 {
+            0.0
+        }
+        fn maker_fee_bp(&self, _: u16, _: Venue) -> f64 {
+            0.0
+        }
+        fn mid(&self, _: u16, _: Venue) -> Option<f64> {
+            Some(self.0.get())
+        }
+        fn best(&self, _: u16, _: Venue) -> Option<(f64, f64)> {
+            Some((self.0.get() * 0.9999, self.0.get() * 1.0001))
+        }
+    }
+
+    #[test]
+    fn margin_model_tracks_equity_reports_liquidation_prices_and_force_closes() {
+        let margin = Some(MarginModel { mmr: vec![(1.0 / 30.0, 0.03)], hl_cross: vec![false], liq_penalty_frac: 0.005 });
+        let mut x = SimExchange::new(SimConfig { jitter_ms: 0, init_equity_usd: 1000.0, margin, ..Default::default() }, vec![LaneId(0)]);
+        let bk = Movable(std::cell::Cell::new(100.0));
+        x.set_leverage(LaneId(0), Venue::Hyperliquid, 0, 5);
+        // Hyperliquid 空 2 个、Lighter 多 2 个（成交价 99.99 / 100.01）
+        x.submit(&req(Side::Sell, 2.0, 99.0, Venue::Hyperliquid), 0);
+        x.submit(&req(Side::Buy, 2.0, 101.0, Venue::Lighter), 0);
+        let _ = x.poll(2_000, &bk);
+        // 逐仓空单：entry·(1+1/5)/(1+1/30)
+        let liq_hl = x.liq_px(LaneId(0), Venue::Hyperliquid, 0, &bk).unwrap();
+        assert!((liq_hl - 99.99 * 1.2 / (1.0 + 1.0 / 30.0)).abs() < 1e-6, "{liq_hl}");
+        // 全仓多单：权益 1000、名义额 200 → 爆仓价远低于 0 → 没有（None）
+        assert!(x.liq_px(LaneId(0), Venue::Lighter, 0, &bk).is_none());
+        // 权益随盈亏变：价格涨到 105，HL 空单浮亏约 2 × 5.01
+        bk.0.set(105.0);
+        let evs = x.poll(3_100, &bk);
+        let hl_eq = evs.iter().find_map(|o| if let SimOut::Margin { venue: Venue::Hyperliquid, view, .. } = o { Some(view.equity_usd) } else { None }).unwrap();
+        assert!((hl_eq - (1000.0 - 2.0 * (105.0 - 99.99))).abs() < 1e-6, "{hl_eq}");
+        let used = evs.iter().find_map(|o| if let SimOut::Margin { venue: Venue::Hyperliquid, view, .. } = o { Some(view.margin_used_usd) } else { None }).unwrap();
+        assert!((used - 2.0 * 105.0 / 5.0).abs() < 1e-6, "占用按这个品种的杠杆算：{used}");
+        assert!(evs.iter().any(|o| matches!(o, SimOut::Liq(u) if u.venue == Venue::Hyperliquid && u.liq_px.is_some())), "每个保证金周期带上爆仓价");
+        // 价格穿过爆仓价：强平 Hyperliquid 那条腿，Lighter 的不动，发 P1 告警，持仓流随后送达
+        bk.0.set(liq_hl + 0.01);
+        let evs = x.poll(3_300, &bk);
+        assert!(evs.iter().any(|o| matches!(o, SimOut::Alert(AlertLevel::P1, m) if m.contains("模拟强平"))));
+        assert_eq!(x.liquidations, 1);
+        assert_eq!(x.position(LaneId(0), Venue::Hyperliquid, 0), Qty::ZERO);
+        assert_eq!(x.position(LaneId(0), Venue::Lighter, 0), Qty::from_f64(2.0));
+        let later = x.poll(3_700, &bk);
+        assert!(later.iter().any(|o| matches!(o, SimOut::Position(p) if p.venue == Venue::Hyperliquid && p.size == Qty::ZERO)));
+        // 没开保证金模型：和以前一样，没有爆仓价、不会强平
+        let mut y = SimExchange::new(SimConfig { jitter_ms: 0, ..Default::default() }, vec![LaneId(0)]);
+        y.submit(&req(Side::Sell, 2.0, 99.0, Venue::Hyperliquid), 0);
+        bk.0.set(100.0);
+        let _ = y.poll(2_000, &bk);
+        assert!(y.liq_px(LaneId(0), Venue::Hyperliquid, 0, &bk).is_none());
+        bk.0.set(1000.0);
+        let evs = y.poll(4_000, &bk);
+        assert!(!evs.iter().any(|o| matches!(o, SimOut::Alert(..) | SimOut::Liq(_))));
+        assert_eq!(y.position(LaneId(0), Venue::Hyperliquid, 0), Qty::from_f64(-2.0));
     }
 }

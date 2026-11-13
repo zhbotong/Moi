@@ -5,7 +5,7 @@
 //! 铁律不变：**永远不按名字自动匹配**——能进引擎的只有 `market_pairs` 里存在的对。
 
 use crate::hub::PairSub;
-use moi_catalog::{hl_asset_id, pair_limits};
+use moi_catalog::{hl_asset_id, hl_cross_supported, pair_limits};
 use moi_core::PairCfg;
 use moi_store::PairView;
 use moi_strategy::{PairMeta, SessionKind};
@@ -37,10 +37,16 @@ impl BuiltPair {
     }
 }
 
+/// 交易所没给维持保证金率时的估计：最大杠杆下初始保证金的一半（Hyperliquid 的规则：维持保证金 = 1 / (2 × 最大杠杆)）
+fn half_initial(max_leverage: Option<f64>) -> Option<f64> {
+    max_leverage.filter(|l| *l > 0.0).map(|l| 0.5 / l)
+}
+
 pub fn build_pair(p: &PairView, kind: SessionKind) -> Result<BuiltPair, String> {
     let lt_market: u32 = p.lt.ext_id.parse().map_err(|_| format!("Lighter 市场编号「{}」不是数字", p.lt.ext_id))?;
     let limits = pair_limits(&p.hl, &p.lt, None);
-    let growth = serde_json::from_str::<serde_json::Value>(&p.hl.extra_json).ok().and_then(|v| v.get("growth_mode")?.as_bool()).unwrap_or(false);
+    let hl_extra = serde_json::from_str::<serde_json::Value>(&p.hl.extra_json).unwrap_or_default();
+    let growth = hl_extra.get("growth_mode").and_then(|v| v.as_bool()).unwrap_or(false);
     // 能不能交易：匹配对本身要启用，两边都要是“可交易”。不满足不是错误——页面上看得到原因，引擎的 MAPPING 检查会挡住开仓。
     let mut why: Vec<String> = Vec::new();
     if p.pair.state != "active" {
@@ -65,6 +71,7 @@ pub fn build_pair(p: &PairView, kind: SessionKind) -> Result<BuiltPair, String> 
         hl_sz_decimals: p.hl.size_decimals,
         // LULD 带宽 = ±1/杠杆；0 表示未知（引擎在非交易时段会因此不让开仓，而不是猜一个带宽）
         hl_max_leverage: p.hl.max_leverage.map_or(0, |l| l.round().max(0.0) as u32),
+        hl_cross_supported: hl_cross_supported(&p.hl),
         lighter_size_decimals: p.lt.size_decimals,
         lighter_price_decimals: p.lt.price_decimals.unwrap_or(0),
         lighter_min_base: p.lt.min_base.unwrap_or(0.0),
@@ -72,6 +79,9 @@ pub fn build_pair(p: &PairView, kind: SessionKind) -> Result<BuiltPair, String> 
         mapping_ok: why.is_empty(),
         mapping_note: why.join("；"),
         session_kind: kind,
+        lighter_max_leverage: p.lt.max_leverage.unwrap_or(0.0),
+        hl_mmr: half_initial(p.hl.max_leverage),
+        lighter_mmr: serde_json::from_str::<serde_json::Value>(&p.lt.extra_json).ok().and_then(|v| v.get("maintenance_margin")?.as_f64()).filter(|x| *x > 0.0).or_else(|| half_initial(p.lt.max_leverage)),
     };
     let cfg = PairCfg { symbol: p.pair.symbol.clone(), hl_coin: p.hl.ext_id.clone(), lighter_market_id: lt_market, enabled: true, qty_step: step_text };
     Ok(BuiltPair { market_pair_id: p.pair.id, cfg, meta, hl_rest: p.hl.rest_url.clone(), lt_rest: p.lt.rest_url.clone(), lt_market })

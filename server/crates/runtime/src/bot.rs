@@ -24,12 +24,12 @@ use moi_core::Venue;
 use moi_live::GwHealth;
 use moi_core::FeedCmd;
 use moi_risk::RiskLimits;
-use moi_sim::{Runner, SimConfig, SimExchange};
+use moi_sim::{MarginModel, Runner, SimConfig, SimExchange};
 use moi_store::NewBotEvent;
 use moi_strategy::view::EngineHealth;
 use moi_strategy::{Calendar, Engine, EngineOut};
 use moi_trader::hotparams::{apply_hot, ParamSet};
-use moi_trader::{Control, TradeEvent, TradeParams, TradeSnapshot, Trader};
+use moi_trader::{Control, HedgeCfg, TradeEvent, TradeParams, TradeSnapshot, Trader};
 use serde::{Deserialize, Serialize};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::collections::VecDeque;
@@ -118,6 +118,8 @@ pub struct BotSpec {
     pub calendar: Calendar,
     /// 实盘接入件（`None` = 纸面）。Bot 启动时被取走
     pub live: Option<LiveAttach>,
+    /// 跨所对冲的配置（`None` = 价差套利）
+    pub hedge: Option<HedgeCfg>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -312,7 +314,8 @@ pub(crate) fn to_event(bot_id: i64, ts: i64, ev: &TradeEvent) -> NewBotEvent {
 
 /// 构造“引擎 + 交易核心 + 模拟交易所”：纸面 Bot 和回测用同一份，所以回测里的行为就是纸面里的行为。
 /// 交易核心以暂停状态创建（`Risk::new` 如此），回测会自己恢复。
-pub(crate) fn build_runner(params: &ParamSet, risk: &RiskLimits, algo: Algo, first_leg: FirstLeg, paper: &PaperCfg, pairs: &[BotPairSpec], calendar: &Calendar, live_lane: Option<&LaneAttach>) -> Runner {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_runner(params: &ParamSet, risk: &RiskLimits, algo: Algo, first_leg: FirstLeg, paper: &PaperCfg, pairs: &[BotPairSpec], calendar: &Calendar, live_lane: Option<&LaneAttach>, hedge: Option<&HedgeCfg>) -> Runner {
     let engine = Engine::new(
         pairs
             .iter()
@@ -346,9 +349,44 @@ pub(crate) fn build_runner(params: &ParamSet, risk: &RiskLimits, algo: Algo, fir
     if live_lane.is_some() {
         trader.set_live_truth_only();
     }
+    let mut sim_cfg = paper.sim();
+    if let Some(cfg) = hedge {
+        // 跨所对冲：开轮次状态机；模拟交易所打开保证金模型（权益随盈亏变、按杠杆算占用、有爆仓价、会强平）
+        trader.enable_hedge(cfg.clone(), params.hedge.clone());
+        sim_cfg.margin = Some(MarginModel {
+            mmr: pairs.iter().map(|p| (p.built.meta.hl_mmr.unwrap_or(0.0), p.built.meta.lighter_mmr.unwrap_or(0.0))).collect(),
+            hl_cross: pairs.iter().map(|p| !p.built.meta.hl_main_dex && p.built.meta.hl_cross_supported).collect(),
+            liq_penalty_frac: SIM_LIQ_PENALTY,
+        });
+    }
     // 实盘没有模拟交易所：命令全部走网关（`Runner::live`），`sim` 不挂任何 lane
-    let sim = SimExchange::new(paper.sim(), if live_lane.is_some() { vec![] } else { vec![LaneId(0)] });
+    let sim = SimExchange::new(sim_cfg, if live_lane.is_some() { vec![] } else { vec![LaneId(0)] });
     Runner::new(engine, trader, sim)
+}
+
+/// 模拟强平的罚金（名义额的比例）
+const SIM_LIQ_PENALTY: f64 = 0.005;
+
+/// 跨所对冲每结束一轮，把记录写进 `hedge_rounds`（事件本身照常落进 `bot_events`）
+fn persist_rounds(log: &[TradeEvent], persist: &Persist, bot_id: i64) {
+    for ev in log {
+        let TradeEvent::RoundEnded { record: r } = ev else { continue };
+        let row = moi_store::NewHedgeRound {
+            bot_id,
+            round_no: r.no as i64,
+            symbol: r.symbol.clone(),
+            dir: r.dir.clone(),
+            started_at: r.started_ms,
+            ended_at: r.ended_ms,
+            end_reason: r.end_reason.clone(),
+            volume_usd: r.volume_usd,
+            fees_usd: r.fees_usd,
+            funding_usd: r.funding_usd,
+            net_usd: r.net_usd,
+            json: serde_json::to_string(r).unwrap_or_else(|_| "{}".into()),
+        };
+        persist.write("对冲轮次记录", move |s| s.insert_hedge_round(&row).map(|_| ()));
+    }
 }
 
 /// 实盘 Bot 在 actor 里的运行状态
@@ -361,8 +399,10 @@ struct LiveRun {
     /// 上次写库时的 lot 集合版本（变了才写）
     lots_key: u64,
     hwm_at: i64,
-    rejects_seen: u64,
-    reject_times: VecDeque<i64>,
+    /// 最近 `REJECT_WINDOW_MS` 内的拒单：（时刻，是不是交易所的暂时性限制）
+    reject_times: VecDeque<(i64, bool)>,
+    /// 最近一次拒单的理由（暂停说明里用）
+    last_reject: String,
     closed_seen: u64,
     /// 上次写库的“今天已实现盈亏”（日期, 数值的位表示）：变了才写
     risk_day_written: (i64, u64),
@@ -376,14 +416,22 @@ struct LiveRun {
 const AUTO_RESUME_MAX_PER_HOUR: usize = 3;
 const AUTO_RESUME_WINDOW_MS: i64 = 3_600_000;
 
+/// 交易所的暂时性限制（见 `moi_trader::is_transient_reject`，比如 Hyperliquid 网络升级后几分钟内只收 post-only）造成的自停，
+/// 要等的时间是普通连接问题的这么多倍：连接恢复不代表限制解除了——2026-11-12 就是接口刚恢复 30 秒，自动恢复了，
+/// 马上又被限制期拒了 3 次，转成只能人工恢复，Bot 一直停到第二天。默认 30 秒 × 10 = 5 分钟
+const TRANSIENT_WAIT_FACTOR: i64 = 10;
+
 /// 系统自停之后的自动恢复（只在 `LiveRun::auto_pause` 为 Some 期间有意义）。
 ///
-/// 只有“自停的原因全是连接问题”才可能自动恢复；条件（连接正常、没有冻结 / kill / 守护敞口）要**连续**满足
-/// `LiveLimits::auto_resume_secs` 秒，中途任何一次破坏都重新计时。人工的任何控制操作都会让它不再自动恢复——人接手了就由人决定。
+/// 只有“自停的原因全是连接问题，或交易所的暂时性限制”才可能自动恢复；条件（连接正常、没有冻结 / kill / 守护敞口）要**连续**满足
+/// `wait_ms`（连接问题 = `LiveLimits::auto_resume_secs` 秒，暂时性限制 = 它的 `TRANSIENT_WAIT_FACTOR` 倍），中途任何一次破坏都重新计时。
+/// 人工的任何控制操作都会让它不再自动恢复——人接手了就由人决定。
 #[derive(Default)]
 struct AutoResume {
-    /// 自停的原因全是连接类（`moi_live::is_link_alert`）；有任何别的原因（拒单、全撤失败…）就是 false
+    /// 自停的原因全是“连接类”（`moi_live::is_link_alert`）或“交易所暂时性限制”；有任何别的原因（别的拒单、全撤失败…）就是 false
     eligible: bool,
+    /// 条件要连续满足多久（毫秒）才恢复：取所有原因里要求最长的
+    wait_ms: i64,
     /// 条件连续满足的起点；条件一破就清掉重来
     healthy_since: Option<i64>,
     /// 最近几次自动恢复的时刻（只留 1 小时内的）
@@ -393,14 +441,16 @@ struct AutoResume {
 }
 
 impl AutoResume {
-    /// 一次新的系统自停开始
-    fn arm(&mut self, link_only: bool) {
-        self.eligible = link_only;
+    /// 一次新的系统自停开始。`wait` = 能自动恢复的话条件要连续满足多少毫秒；`None` = 有不能自动恢复的原因
+    fn arm(&mut self, wait: Option<i64>) {
+        self.eligible = wait.is_some();
+        self.wait_ms = wait.unwrap_or(0);
         self.healthy_since = None;
     }
-    /// 已经在系统自停期间，又来了新的原因
-    fn more_reasons(&mut self, link_only: bool) {
-        self.eligible &= link_only;
+    /// 已经在系统自停期间，又来了新的原因：不能自动恢复的原因让它从此不再自动恢复，要求更长的把等待时间拉长，稳定计时都重来
+    fn more_reasons(&mut self, wait: Option<i64>) {
+        self.eligible &= wait.is_some();
+        self.wait_ms = self.wait_ms.max(wait.unwrap_or(0));
         self.healthy_since = None;
     }
 }
@@ -417,6 +467,10 @@ struct RiskDay {
 
 fn risk_day_key(bot_id: i64) -> String {
     format!("risk_day:{bot_id}")
+}
+
+fn hedge_state_key(bot_id: i64) -> String {
+    format!("hedge_round_state:{bot_id}")
 }
 
 /// 读存档：不是今天的、坏掉的、数值不是有限数的都当没有
@@ -481,38 +535,51 @@ fn live_bookkeeping(l: &mut LiveRun, runner: &mut Runner, persist: &Persist, bot
     }
     // 4) 自动暂停：网关告警（私有流断开、持仓轮询连续失败…）和连续拒单
     let gw_reasons: Vec<String> = std::mem::take(&mut runner.gw_alerts).into_iter().filter(|(lv, _)| *lv != AlertLevel::P2).map(|(_, m)| m).collect();
-    // 只有连接问题（连上就好）才可能自动恢复；拒单、全撤失败这类说明“交易所里的状态可能不对”，必须人工
-    let mut link_only = gw_reasons.iter().all(|m| moi_live::is_link_alert(m));
-    let mut reasons = gw_reasons;
-    let rejects = runner.trader.stats.rejects;
-    if rejects > l.rejects_seen {
-        for _ in l.rejects_seen..rejects {
-            l.reject_times.push_back(now);
-        }
-        l.rejects_seen = rejects;
+    // 能不能自动恢复、条件要连续满足多久（毫秒）：`None` = 不能。连接问题（连上就好）等 `auto_resume_secs`；交易所的暂时性限制等它的
+    // `TRANSIENT_WAIT_FACTOR` 倍；别的原因（别的拒单、全撤失败…）说明“交易所里的状态可能不对”，必须人工
+    let link_ms = l.limits.auto_resume_secs.max(0) * 1000;
+    let transient_ms = link_ms * TRANSIENT_WAIT_FACTOR;
+    let mut wait: Option<i64> = Some(link_ms);
+    if !gw_reasons.iter().all(|m| moi_live::is_link_alert(m)) {
+        wait = None;
     }
-    while l.reject_times.front().is_some_and(|t| now - t > REJECT_WINDOW_MS) {
+    let mut reasons = gw_reasons;
+    let notes = runner.trader.take_reject_notes();
+    // 交易所明说“现在不收这种单”：不用攒到 3 次，第一次就停，别再往限制期里送单（那几秒里的单结果还可能是“超时、未知”）
+    let new_transient = notes.iter().any(|n| n.transient);
+    for n in notes {
+        l.reject_times.push_back((now, n.transient));
+        l.last_reject = n.reason;
+    }
+    while l.reject_times.front().is_some_and(|(t, _)| now - t > REJECT_WINDOW_MS) {
         l.reject_times.pop_front();
     }
-    if l.reject_times.len() >= REJECT_PAUSE_COUNT {
+    if l.reject_times.len() >= REJECT_PAUSE_COUNT || new_transient {
+        let (n, all_transient) = (l.reject_times.len(), l.reject_times.iter().all(|(_, tr)| *tr));
         l.reject_times.clear();
-        reasons.push(format!("{} 秒内被拒单 {REJECT_PAUSE_COUNT} 次", REJECT_WINDOW_MS / 1000));
-        link_only = false;
+        if all_transient {
+            reasons.push(format!("交易所暂时性限制导致拒单（{}）", l.last_reject));
+            wait = wait.map(|w| w.max(transient_ms));
+        } else {
+            reasons.push(format!("{} 秒内被拒单 {n} 次", REJECT_WINDOW_MS / 1000));
+            wait = None;
+        }
     }
     if !reasons.is_empty() && !runner.trader.risk.paused() {
         runner.control(Control::Pause, now);
         l.auto_pause = Some(reasons.join("；"));
-        l.auto_resume.arm(link_only);
-        let tail = match (link_only, l.limits.auto_resume_secs) {
-            (true, secs) if secs > 0 => format!("；连接恢复并连续稳定 {secs} 秒后会自动恢复交易"),
+        l.auto_resume.arm(wait);
+        let tail = match (l.limits.auto_resume_secs, wait) {
+            (secs, Some(w)) if secs > 0 && w > link_ms => format!("；约 {} 秒后会自动恢复交易（前提是连接正常、期间没有再被交易所拒）", w / 1000),
+            (secs, Some(w)) if secs > 0 => format!("；连接恢复并连续稳定 {} 秒后会自动恢复交易", w / 1000),
             _ => "；需要人工恢复交易".to_string(),
         };
         runner.log.push(TradeEvent::Alert { level: "P1", msg: format!("已自动暂停开仓（已有仓位照常管理）：{}{tail}", reasons.join("；")) });
         flush_events(runner, persist, bot_id, now);
     } else if !reasons.is_empty() && l.auto_pause.is_some() {
-        // 已经是系统自停：又来了新的原因。连接类的只让稳定计时重来；别的原因并进说明里，并且从此不再自动恢复
-        l.auto_resume.more_reasons(link_only);
-        if !link_only {
+        // 已经是系统自停：又来了新的原因。能自动恢复的只让等待重新计时（要求更长的把等待拉长）；别的原因并进说明里，并且从此不再自动恢复
+        l.auto_resume.more_reasons(wait);
+        if wait.is_none() {
             if let Some(p) = l.auto_pause.as_mut() {
                 p.push_str(&format!("；{}", reasons.join("；")));
             }
@@ -524,12 +591,14 @@ fn live_bookkeeping(l: &mut LiveRun, runner: &mut Runner, persist: &Persist, bot
 
 /// 把 runner 里攒着的事件落库
 fn flush_events(runner: &mut Runner, persist: &Persist, bot_id: i64, now: i64) {
+    persist_rounds(&runner.log, persist, bot_id);
     let events: Vec<NewBotEvent> = std::mem::take(&mut runner.log).iter().map(|e| to_event(bot_id, now, e)).collect();
     persist.bot_events(events);
 }
 
-/// 系统自停（`auto_pause`）之后的自动恢复。条件全部满足并连续保持 `auto_resume_secs` 秒才恢复：
-/// - 自停的原因全是连接类，没有被别的原因（拒单、全撤失败）或人工操作取消资格；
+/// 系统自停（`auto_pause`）之后的自动恢复。条件全部满足并连续保持 `AutoResume::wait_ms`（连接问题 = `auto_resume_secs` 秒，
+/// 交易所暂时性限制 = 它的 `TRANSIENT_WAIT_FACTOR` 倍）才恢复：
+/// - 自停的原因全是连接类或交易所的暂时性限制，没有被别的原因（别的拒单、全撤失败）或人工操作取消资格；
 /// - Lighter 私有订单流连着、自停以来没再断过，Lighter / Hyperliquid 持仓轮询没有处在连续失败里；
 /// - 交易核心没有 kill、没有冻结的 lane、守护没有在处理或冻结敞口、不在平仓停机里（`Trader::auto_resume_blocker`）。
 ///   持仓和 lot 对不上时交易核心会冻结 lane，所以“对账一致”就是靠这一条：重连后的持仓快照和轮询会先进来，稳定期里有足够的轮询次数；
@@ -562,7 +631,7 @@ fn try_auto_resume(l: &mut LiveRun, runner: &mut Runner, persist: &Persist, bot_
         return;
     }
     let since = *l.auto_resume.healthy_since.get_or_insert(now);
-    if now - since < secs * 1000 {
+    if now - since < l.auto_resume.wait_ms.max(secs * 1000) {
         return;
     }
     let ar = &mut l.auto_resume;
@@ -609,10 +678,16 @@ async fn run(spec: BotSpec, live_attach: Option<LiveAttach>, mut sub: Subscripti
 
     let mut running = spec.params.clone();
     let mut risk = spec.risk.clone();
-    let mut runner = build_runner(&running, &risk, spec.algo, spec.first_leg, &spec.paper, &spec.pairs, &spec.calendar, live_attach.as_ref().map(|a| &a.lane));
+    let mut hedge_cfg = spec.hedge.clone();
+    if let (Some(cfg), Some(att)) = (hedge_cfg.as_mut(), live_attach.as_ref()) {
+        if att.limits.probation { cfg.max_leg_usd = cfg.max_leg_usd.min(att.limits.probation_u_usd); }
+    }
+    let mut runner = build_runner(&running, &risk, spec.algo, spec.first_leg, &spec.paper, &spec.pairs, &spec.calendar, live_attach.as_ref().map(|a| &a.lane), hedge_cfg.as_ref());
     runner.collect_engine_outputs();
 
     let now0 = moi_core::now_wall_ms();
+    let mut hedge_state_written = String::new();
+    let mut hedge_recovery_issue: Option<String> = None;
     // 实盘：先接上网关，再恢复 lot、做启动对账。顺序很重要——对账发现不一致会冻结 lane，而冻结必须在任何交易发生之前
     let mut live: Option<LiveRun> = None;
     if let Some(att) = live_attach {
@@ -631,13 +706,34 @@ async fn run(spec: BotSpec, live_attach: Option<LiveAttach>, mut sub: Subscripti
                 runner.log.push(TradeEvent::Control(format!("已恢复 {n} 个 lot：下面的启动对账会核对它们和交易所持仓是否一致")));
             }
         }
+        if spec.hedge.is_some() {
+            match persist.read_setting(&hedge_state_key(spec.bot_id)) {
+                Some(json) => match runner.trader.restore_hedge_json(&json, &runner.engine) {
+                    Ok(()) => {
+                        match runner.trader.validate_hedge_restored_lots() {
+                            Ok(()) => {
+                                hedge_state_written = json;
+                                runner.log.push(TradeEvent::Control("已恢复对冲轮次阶段、计划时间和随机序列；启动后仍需人工恢复".into()));
+                            }
+                            Err(e) => hedge_recovery_issue = Some(e),
+                        }
+                    }
+                    Err(e) => hedge_recovery_issue = Some(e),
+                },
+                None if runner.trader.port.lot_count() > 0 => hedge_recovery_issue = Some("有未平 lot，但没有可恢复的轮次状态".into()),
+                None => {}
+            }
+        }
         for e in &leverage_errors {
             runner.log.push(TradeEvent::Alert { level: "P1", msg: e.clone() });
         }
         for (lane, venue, view) in margins {
             runner.trader.on_margin(lane, venue, view);
         }
-        let issues = runner.trader.reconcile_startup(&positions);
+        let mut issues = runner.trader.reconcile_startup(&positions);
+        if let Some(why) = &hedge_recovery_issue {
+            issues.push(format!("对冲轮次恢复失败：{why}"));
+        }
         for i in &issues {
             runner.log.push(TradeEvent::Alert { level: "P0", msg: format!("启动对账不一致：{i}") });
         }
@@ -651,7 +747,7 @@ async fn run(spec: BotSpec, live_attach: Option<LiveAttach>, mut sub: Subscripti
         if let Some(l) = runner.live.as_mut() {
             l.submit(&Command::CancelAll { lane: LaneId(0), venue: Venue::Hyperliquid, pair: None }, now0);
         }
-        live = Some(LiveRun { limits, health, lt_account_id, clamps, issues, lots_key: lots_key(&runner), hwm_at: now0, rejects_seen: 0, reject_times: VecDeque::new(), closed_seen: 0, risk_day_written: risk_day_restored.map_or((0, 0), |usd| (moi_strategy::et_day_key(now0), usd.to_bits())), auto_pause: None, auto_resume: AutoResume::default() });
+        live = Some(LiveRun { limits, health, lt_account_id, clamps, issues, lots_key: lots_key(&runner), hwm_at: now0, reject_times: VecDeque::new(), last_reject: String::new(), closed_seen: 0, risk_day_written: risk_day_restored.map_or((0, 0), |usd| (moi_strategy::et_day_key(now0), usd.to_bits())), auto_pause: None, auto_resume: AutoResume::default() });
     }
     // 持久化的 kill 和全局停用：重启不能悄悄解除
     if spec.kill_level > 0 {
@@ -670,6 +766,7 @@ async fn run(spec: BotSpec, live_attach: Option<LiveAttach>, mut sub: Subscripti
         }
     }
     let flush_log = |runner: &mut Runner, persist: &Persist, now: i64| {
+        persist_rounds(&runner.log, persist, spec.bot_id);
         let events: Vec<NewBotEvent> = std::mem::take(&mut runner.log).iter().map(|e| to_event(spec.bot_id, now, e)).collect();
         persist.bot_events(events);
         runner.alerts.clear(); // 已经以 TradeEvent::Alert 的形式进了 log
@@ -692,13 +789,15 @@ async fn run(spec: BotSpec, live_attach: Option<LiveAttach>, mut sub: Subscripti
     let snapshot = |runner: &Runner, now: i64, lag: i64, version: i64, pending: &[String], dropped: u64, live: Option<LiveStatus>| {
         let trading = runner.trader.snapshot(&runner.engine, now);
         let pairs: Vec<PairSnapshot> = runner.engine.views(now).into_iter().enumerate().map(|(i, view)| PairSnapshot { market_pair_id: ids[i], view }).collect();
-        let mut hl = health::assess(&pairs, &trading.disabled);
+        let hedge = runner.trader.is_hedge();
+        let mut hl = if hedge { health::assess_hedge(&pairs, &trading.disabled) } else { health::assess(&pairs, &trading.disabled) };
         // 开 / 平过仓就重新计时；刚进入“可开仓”（恢复交易、休市结束、行情恢复）也从现在起算，不拿很久以前的成交去判断“没动静”
         let trades = runner.trader.stats.lots_opened + runner.trader.stats.lots_closed;
         if trades != trades_seen.swap(trades, Ordering::Relaxed) {
             last_trade.store(now, Ordering::Relaxed);
         }
-        if hl.pairs_ready > 0 && runner.trader.risk.allows_open() {
+        // 对冲 Bot 持有 / 等待的时候本来就不开平仓，“多久没成交”对它没有意义（它的状态看 `trading.hedge`）
+        if hl.pairs_ready > 0 && runner.trader.risk.allows_open() && !hedge {
             if ready_since.load(Ordering::Relaxed) == 0 {
                 ready_since.store(now, Ordering::Relaxed);
             }
@@ -743,6 +842,12 @@ async fn run(spec: BotSpec, live_attach: Option<LiveAttach>, mut sub: Subscripti
             }
             Step::Cmd(c) => {
                 match c {
+                    BotCmd::Resume { reply } if hedge_recovery_issue.is_some() => {
+                        let _ = reply.send(Err(format!("恢复被拒：{}；请先核对并处理交易所持仓", hedge_recovery_issue.as_deref().unwrap_or_default())));
+                    }
+                    BotCmd::Resume { reply } if runner.trader.auto_resume_blocker() == Some("正在平仓停机") => {
+                        let _ = reply.send(Err("恢复被拒：正在停止前平仓；待平完后重试停止".into()));
+                    }
                     BotCmd::Resume { reply } if live.as_ref().is_some_and(|l| !l.health.lighter_stream_up.load(std::sync::atomic::Ordering::Relaxed)) => {
                         // Lighter 下单的结果只来自私有订单流：没连上就看不到成交，不能恢复交易
                         let _ = reply.send(Err("恢复被拒：Lighter 私有订单流还没有连上（下单结果会看不见）。等连上再试".into()));
@@ -810,6 +915,7 @@ async fn run(spec: BotSpec, live_attach: Option<LiveAttach>, mut sub: Subscripti
                         }
                         runner.engine.set_params(merged.strategy.clone());
                         runner.trader.set_params(TradeParams { risk: risk.clone(), ..merged.trade.clone() });
+                        runner.trader.set_hedge_params(merged.hedge.clone());
                         running = merged;
                         version = v;
                         pending = pend;
@@ -823,13 +929,13 @@ async fn run(spec: BotSpec, live_attach: Option<LiveAttach>, mut sub: Subscripti
                     }
                     BotCmd::SetExternal(usd) => runner.trader.set_external_notional(usd),
                     BotCmd::Stop { flatten, reply } => {
-                        if flatten && runner.trader.port.lot_count() > 0 {
-                            // 先暂停（不再开新仓），再平掉全部 lot（`Flatten`，不借用 kill 等级，免得全局 kill 的升降把它打断）；等平完或超时
+                        if flatten {
+                            // 在途的 E1 第一腿尚未形成 lot，也必须由守护和停机流程接管，直到订单与两所持仓都归零。
                             runner.control(Control::Pause, now);
                             runner.control(Control::Flatten, now);
                             stop_reply = Some(reply);
                         } else {
-                            finish = Some(StopOutcome { flat: runner.trader.port.lot_count() == 0, open_lots: runner.trader.port.lot_count() });
+                            finish = Some(StopOutcome { flat: runner.trader.stop_flat(&runner.engine, now), open_lots: runner.trader.port.lot_count() });
                             stop_reply = Some(reply);
                         }
                     }
@@ -839,6 +945,10 @@ async fn run(spec: BotSpec, live_attach: Option<LiveAttach>, mut sub: Subscripti
             Step::Tick => {
                 lag = (now - last_tick - TICK.as_millis() as i64).max(0);
                 last_tick = now;
+                if let Some(l) = &live {
+                    runner.trader.set_lighter_external_positions(l.health.lighter_external_positions.load(std::sync::atomic::Ordering::Relaxed));
+                    runner.trader.set_hl_external_positions(l.health.hl_external_positions.load(std::sync::atomic::Ordering::Relaxed));
+                }
                 runner.tick(now);
                 (now - last_publish >= PUBLISH_EVERY_MS).then(|| {
                     last_publish = now;
@@ -864,6 +974,15 @@ async fn run(spec: BotSpec, live_attach: Option<LiveAttach>, mut sub: Subscripti
             }
         }
         flush_log(&mut runner, &persist, now);
+        if live.is_some() && spec.hedge.is_some() && hedge_recovery_issue.is_none() {
+            if let Some(state) = runner.trader.hedge_state_json() {
+                if state != hedge_state_written {
+                    hedge_state_written = state.clone();
+                    let key = hedge_state_key(spec.bot_id);
+                    persist.write("实盘对冲轮次", move |s| s.set_setting(&key, &state));
+                }
+            }
+        }
         if let Some(l) = live.as_mut() {
             live_bookkeeping(l, &mut runner, &persist, spec.bot_id, now);
         }
@@ -890,9 +1009,22 @@ async fn run(spec: BotSpec, live_attach: Option<LiveAttach>, mut sub: Subscripti
             stopping = Some((Instant::now(), r));
         }
         if let Some((since, _)) = &stopping {
-            let open = runner.trader.port.lot_count();
-            if finish.is_none() && (open == 0 || since.elapsed() > FLATTEN_TIMEOUT) {
-                finish = Some(StopOutcome { flat: open == 0, open_lots: open });
+            let streams_ok = live.as_ref().is_none_or(|l| {
+                use std::sync::atomic::Ordering::Relaxed;
+                !l.health.lighter_poll_failing.load(Relaxed)
+                    && !l.health.hl_poll_failing.load(Relaxed)
+            });
+            let flat = streams_ok && runner.trader.stop_flat(&runner.engine, now);
+            let round_done = !runner.trader.hedge_round_active();
+            if finish.is_none() && flat && round_done {
+                finish = Some(StopOutcome { flat: true, open_lots: 0 });
+            } else if finish.is_none() && since.elapsed() > FLATTEN_TIMEOUT {
+                // 平仓未确认时把结果回给调用方，但 actor 留着继续守护和尝试平仓。
+                // 用户可以稍后重试停止；账户占用不能提前释放。
+                if let Some((_, reply)) = stopping.take() {
+                    let _ = reply.send(StopOutcome { flat: false, open_lots: runner.trader.port.lot_count() });
+                }
+                runner.log.push(TradeEvent::Alert { level: "P1", msg: "停止前平仓尚未确认；Bot 保持运行并继续尝试，稍后可重试停止".into() });
             }
         }
         if let Some(out) = finish {
@@ -959,7 +1091,7 @@ mod tests {
         let bot = {
             let mut s = store.lock();
             let st = s.create_strategy("t", "", "{}", "o", "", 1).unwrap();
-            s.create_bot(&moi_store::NewBot { name: "b".into(), note: String::new(), strategy_id: st.id, mode: "live".into(), algo: "e1".into(), first_leg: "hyperliquid".into(), paper_cfg_json: "{}".into() }, &[], 1).unwrap().id
+            s.create_bot(&moi_store::NewBot { name: "b".into(), note: String::new(), strategy_id: st.id, mode: "live".into(), algo: "e1".into(), first_leg: "hyperliquid".into(), paper_cfg_json: "{}".into(), hedge_cfg_json: String::new() }, &[], 1).unwrap().id
         };
         let persist = Persist::spawn(store.clone());
         (store, bot, persist)

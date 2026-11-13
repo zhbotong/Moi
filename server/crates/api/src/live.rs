@@ -22,7 +22,7 @@ use crate::ApiState;
 use axum::extract::{ConnectInfo, Path, State};
 use axum::http::StatusCode;
 use axum::Json;
-use moi_catalog::{choose_prices, hl_asset_id, health, live_mids, pair_limits, HealthCfg};
+use moi_catalog::{choose_prices, hl_asset_id, hl_cross_supported, health, live_mids, pair_limits, HealthCfg};
 use moi_core::trade::{Class, ClientId, OrderReq, Side, Tif};
 use moi_core::{Px, Qty, Venue};
 use moi_live::{build, GatewayBuild, LaneBuild, PairSpec};
@@ -30,6 +30,7 @@ use moi_runtime::{LaneAttach, LiveAttach, LiveLimits, Runtime, PROBATION_HOURS, 
 use moi_store::{AccountRow, BotLiveInput, BotLiveRow, BotPairRow, BotRow, PairView, StrategyRow};
 use moi_strategy::LighterTier;
 use moi_trader::hotparams::ParamSet;
+use moi_trader::HedgeCfg;
 use moi_venue_hl::exchange::{AccountMode, HlExchange, HlInfo};
 use moi_venue_hl::sign::HlSigner;
 use moi_venue_lighter::signer::{CreateOrder, KeyRef};
@@ -161,13 +162,6 @@ pub async fn put_config(State(st): State<ApiState>, ConnectInfo(remote): Remote,
     let lt = lt.ok_or_else(|| ApiError::unprocessable("unknown_account", "Lighter 账户不存在"))?;
     if hl.exchange != "hyperliquid" || lt.exchange != "lighter" {
         return Err(ApiError::unprocessable("wrong_exchange", "第一个账户必须是 Hyperliquid，第二个必须是 Lighter"));
-    }
-    // 别的实盘 Bot 已经用着这两个账户：同一个账户只能有一个实盘 Bot
-    for acc in [hl_id, lt_id] {
-        let users = db(&st, move |s| s.live_bots_of_account(acc)).await?;
-        if let Some((other, name)) = users.into_iter().find(|(b, _)| *b != id) {
-            return Err(ApiError::conflict("account_in_use", format!("账户已被 Bot「{name}」（#{other}）的实盘配置使用：同一个账户只能配给一个实盘 Bot")));
-        }
     }
     let input = BotLiveInput { hl_account_id: hl_id, lt_account_id: lt_id, lt_tier: req.lt_tier, key_open: req.key_open, key_guard: req.key_guard, leverage: req.leverage, set_leverage: req.set_leverage };
     let row = db(&st, move |s| s.put_bot_live(id, &input, now())).await?;
@@ -352,8 +346,15 @@ pub(crate) async fn run_preflight(st: &ApiState, rt: &Arc<Runtime>, id: i64) -> 
     let key = require_key(st)?;
     let c = load_ctx(st, id).await?;
     let cfg = rt.live_cfg();
+    let hedge = if c.strategy.kind == "hedge" { serde_json::from_str::<HedgeCfg>(&c.bot.hedge_cfg_json).ok() } else { None };
+    let requested_lev = hedge.as_ref().map_or(c.live.leverage, |h| h.leverage.floor() as i64).max(1);
     let hash = config_hash(&c);
     let mut out: Vec<Check> = Vec::new();
+    if c.strategy.kind == "hedge" && hedge.is_none() { out.push(check("对冲配置", Status::Fail, "对冲配置无法解析")); }
+    if let Some(h) = &hedge {
+        let global = rt.risk_state().limits.max_leg_leverage;
+        if h.leverage > global { out.push(check("全局杠杆上限", Status::Warn, format!("Bot 设置 {:.1}x，高于全局风控 {:.1}x；实际名义额会被全局风控钳住", h.leverage, global))); }
+    }
     out.push(check("实盘开关", Status::Ok, "配置文件 allow_live = true"));
     out.push(check("保险库", Status::Ok, "已解锁"));
 
@@ -435,12 +436,18 @@ pub(crate) async fn run_preflight(st: &ApiState, rt: &Arc<Runtime>, id: i64) -> 
     // 匹配对
     let hc = HealthCfg { deviation_bp: st.catalog.deviation_bp, stale_ms: st.catalog.stale_ms };
     let (u_usd, notes) = effective_u(&c, rt);
+    let mut cross_eligible = 0usize;
     for bp in c.bot_pairs.iter().filter(|p| p.enabled) {
         let Some(view) = c.pairs.iter().find(|p| p.pair.id == bp.market_pair_id) else {
             out.push(check(format!("匹配对 #{}", bp.market_pair_id), Status::Fail, "匹配对已经不存在"));
             continue;
         };
         let sym = &view.pair.symbol;
+        if !view.hl.dex.is_empty() && !hl_cross_supported(&view.hl) {
+            out.push(check(format!("Hyperliquid 全仓 {sym}"), if hedge.is_some() { Status::Warn } else { Status::Fail }, "该标的仍为逐仓专用，或目录尚未确认全仓；不会用逐仓开仓。先同步市场目录"));
+            continue;
+        }
+        cross_eligible += 1;
         if view.pair.state != "active" {
             out.push(check(format!("匹配对 {sym}"), Status::Fail, format!("状态是「{}」，不是启用", view.pair.state)));
             continue;
@@ -464,6 +471,9 @@ pub(crate) async fn run_preflight(st: &ApiState, rt: &Arc<Runtime>, id: i64) -> 
             out.push(check(format!("最小下单额 {sym}"), Status::Fail, format!("单笔名义额 ${u_usd:.0} 低于两边的最小下单额 ${:.0}", lim.min_notional_usd)));
         }
     }
+    if hedge.is_some() && cross_eligible == 0 {
+        out.push(check("Hyperliquid 全仓", Status::Fail, "没有启用且已确认支持全仓的标的，无法开启对冲轮次"));
+    }
     for n in notes {
         out.push(check("实盘钳制", Status::Ok, n));
     }
@@ -473,7 +483,7 @@ pub(crate) async fn run_preflight(st: &ApiState, rt: &Arc<Runtime>, id: i64) -> 
         let r = rt.risk_state().limits.max_total_notional_usd;
         if cfg.max_total_notional_usd > 0.0 { r.min(cfg.max_total_notional_usd) } else { r }
     };
-    let need_equity = eff_total / (c.live.leverage.max(1) as f64) * EQUITY_SAFETY;
+    let need_equity = eff_total / requested_lev as f64 * EQUITY_SAFETY;
     let dex = hl_p.dex.clone().unwrap_or_default();
     let coins: HashSet<String> = c.bot_pairs.iter().filter(|p| p.enabled).filter_map(|p| c.pairs.iter().find(|v| v.pair.id == p.market_pair_id)).map(|v| v.hl.symbol.clone()).collect();
     let markets: HashSet<u32> = c.bot_pairs.iter().filter(|p| p.enabled).filter_map(|p| c.pairs.iter().find(|v| v.pair.id == p.market_pair_id)).filter_map(|v| v.lt.ext_id.parse().ok()).collect();
@@ -483,14 +493,18 @@ pub(crate) async fn run_preflight(st: &ApiState, rt: &Arc<Runtime>, id: i64) -> 
             if let AccountMode::Other(m) = &s.mode {
                 out.push(check("Hyperliquid 账户模式", Status::Fail, format!("账户模式 `{m}` 还没有适配：权益读数会偏低甚至为 0，风控会把它当成保证金占满。目前只支持标准账户和统一账户，这个模式下先不要实盘")));
             }
-            out.push(equity_check("Hyperliquid 权益", s.equity_usd, need_equity, eff_total, c.live.leverage));
+            out.push(equity_check("Hyperliquid 权益", s.equity_usd, need_equity, eff_total, requested_lev));
             stray.extend(s.positions.iter().filter(|p| coins.contains(&p.coin) && p.size.0 != 0).map(|p| format!("Hyperliquid {} {}", p.coin, p.size)));
         }
         Err(e) => out.push(check("Hyperliquid 权益", Status::Fail, format!("读取账户失败：{e}"))),
     }
     match verify::step(LighterRest::new(st.http.clone(), &lt_rest).account(lt_p.account_index)).await {
         Ok(s) => {
-            out.push(equity_check("Lighter 权益", s.margin.equity_usd, need_equity, eff_total, c.live.leverage));
+            out.push(equity_check("Lighter 权益", s.margin.equity_usd, need_equity, eff_total, requested_lev));
+            if hedge.is_some() {
+                let outside: Vec<_> = s.positions.iter().filter(|p| p.size.0 != 0 && !markets.contains(&p.market_id)).map(|p| format!("市场 {} {}", p.market_id, p.size)).collect();
+                if !outside.is_empty() { out.push(check("Lighter 全仓其他持仓", Status::Warn, format!("{}；运行时会阻止开启新轮次", outside.join("、")))); }
+            }
             stray.extend(s.positions.iter().filter(|p| markets.contains(&p.market_id) && p.size.0 != 0).map(|p| format!("Lighter 市场 {} {}", p.market_id, p.size)));
         }
         Err(e) => out.push(check("Lighter 权益", Status::Fail, format!("读取账户失败：{e}"))),
@@ -542,7 +556,12 @@ fn effective_u(c: &Ctx, rt: &Runtime) -> (f64, Vec<String>) {
     let mut notes = moi_runtime::live::clamp_params(&mut params, &limits);
     let mut risk = rt.risk_state().limits;
     notes.extend(moi_runtime::live::clamp_risk(&mut risk, &limits));
-    (params.strategy.u_usd, notes)
+    if c.strategy.kind == "hedge" {
+        let u = serde_json::from_str::<HedgeCfg>(&c.bot.hedge_cfg_json).map_or(0.0, |h| h.max_leg_usd);
+        let u = if cfg.max_total_notional_usd > 0.0 { u.min(cfg.max_total_notional_usd) } else { u };
+        let u = if limits.probation { u.min(limits.probation_u_usd) } else { u };
+        (u.min(risk.max_pair_notional_usd), notes)
+    } else { (params.strategy.u_usd, notes) }
 }
 
 fn paper_check(c: &Ctx, cfg: &moi_runtime::LiveCfg) -> Check {
@@ -775,6 +794,7 @@ pub(crate) async fn start_live(st: &ApiState, remote: std::net::SocketAddr, bot:
         specs.push(PairSpec {
             coin: view.hl.symbol.clone(),
             asset_id,
+            hl_cross_supported: hl_cross_supported(&view.hl),
             lighter: MarketSpec { market_index, size_decimals: view.lt.size_decimals, price_decimals: view.lt.price_decimals.unwrap_or(0) },
             fee_a_bp: fees.hl(growth, view.hl.dex.is_empty()).taker_bp,
             fee_b_bp: fees.lighter(tier).taker_bp,
@@ -789,7 +809,7 @@ pub(crate) async fn start_live(st: &ApiState, remote: std::net::SocketAddr, bot:
         lt_ws: moi_venue_lighter::ws_url_from_rest(&lt_rest),
         specs,
         lane: LaneBuild { hl_signer, hl_user: hl_p.address.clone(), hl_vault, lighter_signer: Box::new(crate::signers::SharedLighterSigner(shared)), lighter_account_index: lt_p.account_index, key_open: c.live.key_open as u8, key_guard: c.live.key_guard as u8 },
-        leverage: c.live.set_leverage.then_some(c.live.leverage as u32),
+        leverage: (c.strategy.kind != "hedge" && (c.live.set_leverage || !hl_p.dex.as_deref().unwrap_or_default().is_empty())).then_some(c.live.leverage as u32),
         hl_poll: Duration::from_millis(1500),
     })
     .await

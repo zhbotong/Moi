@@ -71,8 +71,13 @@ impl Runner {
                 SimOut::Order(ev) => self.trader.on_order_event(&ev, now_ms, &self.engine, &mut cmds),
                 SimOut::Position(p) => self.trader.on_position(&p),
                 SimOut::Margin { lane, venue, view } => self.trader.on_margin(lane, venue, view),
+                SimOut::Liq(u) => self.trader.on_liq(&u),
+                SimOut::Leverage { venue, pair, leverage, round, ok, reason, .. } => self.trader.on_leverage(venue, pair, leverage, round, ok, &reason),
                 SimOut::Alert(level, msg) => {
-                    self.gw_alerts.push((level, msg.clone()));
+                    // 只有真实网关的告警要交给运行时（据此自动暂停）；纸面的（模拟强平）只进事件，不然没人取会一直攒着
+                    if self.live.is_some() {
+                        self.gw_alerts.push((level, msg.clone()));
+                    }
                     self.log.push(TradeEvent::Alert { level: level_str(level), msg });
                 }
             }
@@ -117,6 +122,10 @@ impl Runner {
                         Command::Cancel { cid } => self.sim.cancel(cid, now_ms),
                         Command::CancelAll { lane, venue, pair } => self.sim.cancel_all(lane, venue, pair, now_ms),
                         Command::Reconcile { cid } => self.sim.reconcile(cid, now_ms),
+                        Command::SetLeverage { lane, venue, pair, leverage, round } => {
+                            self.sim.set_leverage(lane, venue, pair, leverage);
+                            self.trader.on_leverage(venue, pair, leverage, round, true, "模拟交易所已设置");
+                        }
                         Command::Timer { .. } | Command::Alert { .. } => {}
                     }
                 }

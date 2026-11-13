@@ -12,6 +12,7 @@ interface AccountBrief {
   label: string;
   network: string;
   enabled: boolean;
+  params?: { dex?: string | null };
   keys: { slot: string }[];
 }
 
@@ -43,7 +44,7 @@ export function liveBody(t: LiveText) {
 export const liveValid = (t: LiveText) => t.hl !== '' && t.lt !== '' && [t.keyOpen, t.keyGuard, t.leverage].every((v) => /^\d+$/.test(v.trim()));
 
 /** Bot 表单里的“实盘配置”：选 Hyperliquid 账户、Lighter 账户、两把 Lighter API key。密钥不在这里出现——它们在保险库里。 */
-export function LiveConfigForm({ value, onChange }: { value: LiveText; onChange: (v: LiveText) => void }) {
+export function LiveConfigForm({ value, onChange, hedge = false }: { value: LiveText; onChange: (v: LiveText) => void; hedge?: boolean }) {
   const [accounts, setAccounts] = useState<AccountBrief[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
@@ -59,6 +60,7 @@ export function LiveConfigForm({ value, onChange }: { value: LiveText; onChange:
 
   const opts = (ex: 'hyperliquid' | 'lighter') => (accounts ?? []).filter((a) => a.exchange === ex).map((a) => ({ value: String(a.id), label: `${a.label}${a.enabled ? '' : '（已停用）'} · ${a.network}` }));
   const hl = accounts?.find((a) => String(a.id) === value.hl);
+  const hip3 = Boolean(hl?.params?.dex);
   const lt = accounts?.find((a) => String(a.id) === value.lt);
   const lighterKeys = lt?.keys.filter((k) => k.slot.startsWith('api:')).map((k) => k.slot.slice(4)) ?? [];
   const set = (patch: Partial<LiveText>) => onChange({ ...value, ...patch });
@@ -67,7 +69,7 @@ export function LiveConfigForm({ value, onChange }: { value: LiveText; onChange:
     <div className="bf-sec lc">
       <div className="bf-sec-hd">
         <b>实盘配置</b>
-        <span className="muted">一个实盘 Bot = 一条 lane：一个 Hyperliquid 账户 + 一个 Lighter 账户 + 两把 Lighter API key。同一个账户同时只能配给一个实盘 Bot。</span>
+        <span className="muted">一个实盘 Bot = 一条 lane：一个 Hyperliquid 账户 + 一个 Lighter 账户 + 两把 Lighter API key。多个 Bot 可以预先配置同一账户；启动时，同一账户只允许一个实盘 Bot 运行。</span>
       </div>
       {error && <p className="form-err">{error}</p>}
       {accounts && (opts('hyperliquid').length === 0 || opts('lighter').length === 0) && (
@@ -105,17 +107,16 @@ export function LiveConfigForm({ value, onChange }: { value: LiveText; onChange:
             ]}
           />
         </Field>
-        <Field label="杠杆" hint="只用来算“权益够不够”和（可选地）设置 Hyperliquid 逐仓杠杆">
+        {!hedge && <Field label="杠杆" hint="用于权益校验；Entropy 等 HIP-3 在启动时设置全仓杠杆，主 dex 可选择是否设置">
           <Input mono aria-label="杠杆" value={value.leverage} onChange={(v) => set({ leverage: v })} />
-        </Field>
+        </Field>}
       </div>
-      <div className="lc-lev">
-        <Switch aria-label="启动时设置 Hyperliquid 杠杆" checked={value.setLeverage} onChange={(v) => set({ setLeverage: v })} />
-        <span>
-          启动时替 Hyperliquid 设置逐仓杠杆
-          <span className="muted">　默认不设：它会改交易所上的账户设置（把主 dex 的资产翻成逐仓）。不设就沿用交易所上现有的杠杆。</span>
-        </span>
-      </div>
+      {hedge ? <p className="muted">本轮杠杆按上方的对冲配置、每个标的的交易所上限和爆仓距离计算，开仓前分别设置到两所。</p> : <div className="lc-lev">
+        {hip3 ? <span>Entropy 等 HIP-3 标的启动时设置全仓杠杆；未开放全仓的标的不会退回逐仓。</span> : <>
+          <Switch aria-label="启动时设置 Hyperliquid 杠杆" checked={value.setLeverage} onChange={(v) => set({ setLeverage: v })} />
+          <span>启动时替 Hyperliquid 主 dex 设置逐仓杠杆<span className="muted">　默认不设，沿用交易所现有设置。</span></span>
+        </>}
+      </div>}
     </div>
   );
 }

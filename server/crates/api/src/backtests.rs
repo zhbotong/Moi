@@ -72,6 +72,9 @@ pub struct CreateReq {
     algo: Option<String>,
     first_leg: Option<String>,
     paper: Option<PaperCfg>,
+    /// 跨所对冲模板必填（持有 / 等待时间、杠杆、爆仓阈值、每腿名义额）；价差模板不能给
+    #[serde(default)]
+    hedge: Option<moi_trader::HedgeCfg>,
 }
 
 #[derive(Deserialize)]
@@ -100,6 +103,13 @@ pub async fn create(State(st): State<ApiState>, ConnectInfo(remote): Remote, Api
             algo,
             first_leg,
             paper: req.paper.unwrap_or_default(),
+            hedge: req.hedge.map(|mut h| {
+                // 回测要可复现：没给种子就用一个固定的
+                if h.seed == 0 {
+                    h.seed = 1;
+                }
+                h
+            }),
         })
         .await
         .map_err(bot_err)?;

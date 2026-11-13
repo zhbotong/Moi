@@ -36,6 +36,7 @@ use moi_risk::RiskLimits;
 use moi_store::NewBotEvent;
 use moi_strategy::{Calendar, SessionKind};
 use moi_trader::hotparams::ParamSet;
+use moi_trader::HedgeCfg;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
@@ -86,6 +87,8 @@ pub enum BotError {
     NotRunning,
     /// 匹配对已经被别的运行中的 Bot 占用：`(匹配对 id, 占用者的名称)`
     PairClaimed(Vec<(i64, String)>),
+    /// 实盘账户已被另一个运行中的 Bot 占用
+    AccountClaimed { account_id: i64, bot_id: i64 },
     /// 实盘还没有开放
     LiveNotAllowed,
     /// Bot 正在停止（先平仓再停，最多 20 秒）：等它停完
@@ -102,6 +105,7 @@ impl std::fmt::Display for BotError {
             BotError::AlreadyRunning => write!(f, "Bot 已经在运行"),
             BotError::NotRunning => write!(f, "Bot 没有在运行"),
             BotError::PairClaimed(v) => write!(f, "匹配对已被别的运行中的 Bot 占用：{}", v.iter().map(|(p, b)| format!("#{p}（{b}）")).collect::<Vec<_>>().join("、")),
+            BotError::AccountClaimed { account_id, bot_id } => write!(f, "交易所账户 #{account_id} 正被运行中的实盘 Bot #{bot_id} 使用：同一个账户同时只能有一个实盘 Bot"),
             BotError::LiveNotAllowed => write!(f, "实盘还没有开放"),
             BotError::Stopping => write!(f, "Bot 正在停止（先平仓再停，最多 20 秒），等它停完"),
             BotError::Invalid(m) | BotError::Internal(m) => write!(f, "{m}"),
@@ -553,16 +557,35 @@ impl Runtime {
         let mut params: ParamSet = serde_json::from_str(&strategy.params_json).map_err(|_| BotError::Internal("策略模板的参数数据已损坏".into()))?;
         let paper: PaperCfg = serde_json::from_str(&bot.paper_cfg_json).map_err(|_| BotError::Invalid("纸面参数的数据已损坏".into()))?;
         paper.validate().map_err(BotError::Invalid)?;
+        // 跨所对冲：模板类型和 Bot 的对冲配置必须对得上
+        let hedge: Option<HedgeCfg> = match (strategy.kind.as_str(), bot.hedge_cfg_json.trim().is_empty()) {
+            ("hedge", false) => {
+                let h: HedgeCfg = serde_json::from_str(&bot.hedge_cfg_json).map_err(|_| BotError::Invalid("对冲配置的数据已损坏".into()))?;
+                h.validate().map_err(BotError::Invalid)?;
+                Some(h)
+            }
+            ("hedge", true) => return Err(BotError::Invalid(format!("模板「{}」是跨所对冲类型，但这个 Bot 没有对冲配置：编辑 Bot 补上", strategy.name))),
+            (_, false) => return Err(BotError::Invalid(format!("这个 Bot 有对冲配置，但模板「{}」是价差套利类型：换成跨所对冲模板", strategy.name))),
+            _ => None,
+        };
+        if hedge.is_some() && bot.algo != "e1" { return Err(BotError::Invalid("跨所对冲只支持 E1（两所吃单）".into())); }
 
         let mut specs = Vec::new();
         for bp in &bot_pairs {
             let view = pairs.iter().find(|p| p.pair.id == bp.market_pair_id).ok_or_else(|| BotError::Invalid(format!("匹配对 {} 已经不存在", bp.market_pair_id)))?;
-            let kind = SessionKind::parse(&bp.session_kind).unwrap_or_else(|| default_session_kind(view));
+            // 跨所对冲一律按全天候处理（不看美股时段、休市、LULD）
+            let kind = if hedge.is_some() { SessionKind::Continuous } else { SessionKind::parse(&bp.session_kind).unwrap_or_else(|| default_session_kind(view)) };
             let built = build_pair(view, kind).map_err(BotError::Invalid)?;
             specs.push((BotPairSpec { built, enabled: bp.enabled }, view.hl.dex.clone(), view.hl.source_id, view.lt.source_id));
         }
         if !specs.iter().any(|(s, ..)| s.enabled) {
             return Err(BotError::Invalid("没有启用的匹配对：至少启用一个才能运行".into()));
+        }
+        if (live.is_some() || dry_live.is_some()) && specs.iter().any(|(s, dex, ..)| s.enabled && !dex.is_empty() && !s.built.meta.hl_cross_supported) && hedge.is_none() {
+            return Err(BotError::Invalid("启用的 Hyperliquid HIP-3 标的里有未确认支持全仓的市场；不会退回逐仓。先同步市场目录或停用这些标的".into()));
+        }
+        if hedge.is_some() && specs.iter().filter(|(s, ..)| s.enabled).all(|(s, dex, ..)| !dex.is_empty() && !s.built.meta.hl_cross_supported) {
+            return Err(BotError::Invalid("没有启用且已确认支持 Hyperliquid 全仓的标的，无法开启对冲轮次".into()));
         }
         // 一个 Bot 只能来自同一个 Hyperliquid 数据源和同一个 Lighter 数据源（账户保证金是按 dex 的，混着跑会算错）
         let (hl_src, lt_src) = (specs[0].2, specs[0].3);
@@ -606,7 +629,7 @@ impl Runtime {
             accts.retain(|_, b| bots.get(b).is_some_and(|x| !x.is_finished()));
             for acc in [hl_account_id, lt_account_id] {
                 if let Some(other) = accts.get(&acc).filter(|o| **o != id) {
-                    return Err(BotError::Invalid(format!("这个交易所账户正被运行中的实盘 Bot #{other} 使用：同一个账户同时只能有一个实盘 Bot（否则两个 Bot 共用一条 nonce 流和限速桶）")));
+                    return Err(BotError::AccountClaimed { account_id: acc, bot_id: *other });
                 }
             }
             if !dry {
@@ -630,6 +653,7 @@ impl Runtime {
             disabled_pairs: disabled.iter().map(|d| d.market_pair_id).collect(),
             calendar: self.calendar.clone(),
             live,
+            hedge,
         };
         // 认领：全有或全无
         let claim_ids: Vec<i64> = spec.pairs.iter().filter(|p| p.enabled).map(|p| p.built.market_pair_id).collect();
@@ -747,6 +771,11 @@ impl Runtime {
                 StopOutcome { flat: true, open_lots: 0 }
             }
         };
+        let actor_alive = self.bots.lock().get(&id).is_some_and(|b| !b.is_finished());
+        if flatten && !outcome.flat && !dead && actor_alive {
+            self.note(id, "warn", "停止前平仓尚未确认：Bot 保持运行、继续守护和尝试平仓，账户仍由它占用；稍后重试停止");
+            return Ok(outcome);
+        }
         // 到这里才真正摘掉：先摘 Bot，再释放账户占用（加锁顺序固定为 bots → live_accounts）
         if let Some(bot) = self.bots.lock().remove(&id) {
             bot.abort();
@@ -1007,7 +1036,7 @@ mod tests {
         let bot = {
             let mut s = store.lock();
             let st = s.create_strategy("t", "", "{}", "o", "", 1).unwrap();
-            s.create_bot(&moi_store::NewBot { name: "b".into(), note: String::new(), strategy_id: st.id, mode: "live".into(), algo: "e1".into(), first_leg: "hyperliquid".into(), paper_cfg_json: "{}".into() }, &[], 1).unwrap().id
+            s.create_bot(&moi_store::NewBot { name: "b".into(), note: String::new(), strategy_id: st.id, mode: "live".into(), algo: "e1".into(), first_leg: "hyperliquid".into(), paper_cfg_json: "{}".into(), hedge_cfg_json: String::new() }, &[], 1).unwrap().id
         };
         let p = Persist::spawn(store.clone());
         for v in 0..500i64 {

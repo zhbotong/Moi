@@ -5,11 +5,13 @@ pub mod cost;
 pub mod engine;
 pub mod estimator;
 pub mod ewma;
+pub mod micro;
 pub mod params;
 pub mod session;
 pub mod view;
 
 pub use engine::{DirEval, Engine, EngineOut, PairMeta};
+pub use micro::MicroView;
 pub use params::{FeeTable, LighterTier, Params};
 pub use session::{et_day_key, Calendar, CalendarCoverage, CoverageState, SessionInfo, SessionKind, SessionState};
 pub use view::{Bar, PairView};

@@ -280,7 +280,7 @@ fn map_lt(m: &LtMarketDetail) -> NewMarket {
         funding_bp_h: None,
         open_interest: m.open_interest,
         day_ntl_vlm: m.daily_quote_volume,
-        extra_json: json!({ "market_id": m.market_id, "taker_fee": m.taker_fee, "maker_fee": m.maker_fee, "last_trade_px": m.last_trade_px }).to_string(),
+        extra_json: json!({ "market_id": m.market_id, "taker_fee": m.taker_fee, "maker_fee": m.maker_fee, "last_trade_px": m.last_trade_px, "maintenance_margin": m.maintenance_margin }).to_string(),
     }
 }
 
@@ -299,6 +299,13 @@ pub async fn fetch_source(http: &reqwest::Client, s: &SourceRow) -> Result<Vec<N
 /// 从 `extra_json` 里取 Hyperliquid 的资产 ID
 pub fn hl_asset_id(m: &MarketView) -> Option<u32> {
     serde_json::from_str::<serde_json::Value>(&m.extra_json).ok()?.get("asset_id")?.as_u64().map(|v| v as u32)
+}
+
+/// 只有目录明确给出 `onlyIsolated = false`，且没有 `noCross` / `strictIsolated`，才允许向 HIP-3 发全仓设置。
+pub fn hl_cross_supported(m: &MarketView) -> bool {
+    let Ok(extra) = serde_json::from_str::<serde_json::Value>(&m.extra_json) else { return false };
+    extra.get("only_isolated").and_then(|v| v.as_bool()) == Some(false)
+        && !matches!(extra.get("margin_mode").and_then(|v| v.as_str()), Some("strictIsolated" | "noCross"))
 }
 
 #[cfg(test)]
@@ -346,6 +353,20 @@ mod tests {
     }
     fn lt(id: i64, sym: &str, mark: f64) -> MarketView {
         mv(id, "lighter", sym, 4, Some(mark))
+    }
+
+    #[test]
+    fn hip3_cross_requires_explicit_catalog_support() {
+        let mut m = hl(1, "io:SNDK", 100.0);
+        assert!(!hl_cross_supported(&m));
+        m.extra_json = r#"{"only_isolated":true,"margin_mode":"noCross"}"#.into();
+        assert!(!hl_cross_supported(&m));
+        m.extra_json = r#"{"only_isolated":false,"margin_mode":"strictIsolated"}"#.into();
+        assert!(!hl_cross_supported(&m));
+        m.extra_json = r#"{"only_isolated":false}"#.into();
+        assert!(hl_cross_supported(&m));
+        m.extra_json = r#"{"only_isolated":false,"margin_mode":"normal"}"#.into();
+        assert!(hl_cross_supported(&m));
     }
 
     #[test]
@@ -534,6 +555,7 @@ mod tests {
             taker_fee: 0.0,
             maker_fee: 0.0,
             max_leverage: Some(20.0),
+            maintenance_margin: Some(0.03),
             mark_px: Some(187.9),
             index_px: Some(187.94),
             last_trade_px: Some(187.8),
@@ -551,7 +573,7 @@ mod tests {
         HlMarketInfo { coin: "X".into(), meta_index: 0, asset_id: 0, sz_decimals: 0, max_leverage: 0, only_isolated: false, margin_mode: None, growth_mode: false, is_delisted: false, mark_px: None, oracle_px: None, mid_px: None, funding_bp_h: None, open_interest: None, day_ntl_vlm: None }
     }
     fn dummy_lt() -> LtMarketDetail {
-        LtMarketDetail { symbol: "X".into(), market_id: 1, status: "active".into(), is_frozen: false, size_decimals: 0, price_decimals: 0, min_base_amount: 0.0, min_quote_amount: 0.0, taker_fee: 0.0, maker_fee: 0.0, max_leverage: None, mark_px: None, index_px: None, last_trade_px: None, open_interest: None, daily_quote_volume: None }
+        LtMarketDetail { symbol: "X".into(), market_id: 1, status: "active".into(), is_frozen: false, size_decimals: 0, price_decimals: 0, min_base_amount: 0.0, min_quote_amount: 0.0, taker_fee: 0.0, maker_fee: 0.0, max_leverage: None, maintenance_margin: None, mark_px: None, index_px: None, last_trade_px: None, open_interest: None, daily_quote_volume: None }
     }
 
     #[test]

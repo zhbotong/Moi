@@ -19,6 +19,7 @@ struct Mock {
     send_tx_forms: Arc<Mutex<Vec<String>>>,
     hl_down: Arc<AtomicBool>,
     lt_reject: Arc<AtomicBool>,
+    lt_positions: Arc<Mutex<Option<Value>>>,
     cloid_for_fills: Arc<Mutex<String>>,
     /// 撤单响应：success / gone / error
     cancel_mode: Arc<Mutex<&'static str>>,
@@ -40,6 +41,9 @@ async fn exchange(State(m): State<Mock>, Json(b): Json<Value>) -> (axum::http::S
         };
         return (axum::http::StatusCode::OK, Json(json!({"status":"ok","response":{"type":"cancel","data":{"statuses":[st]}}})));
     }
+    if b["action"]["type"] == "updateLeverage" {
+        return (axum::http::StatusCode::OK, Json(json!({"status":"ok","response":{"type":"default"}})));
+    }
     if b["action"]["orders"][0]["t"]["limit"]["tif"] == "Alo" {
         let st = match *m.alo_mode.lock() {
             "resting" => json!({"resting":{"oid":88}}),
@@ -53,7 +57,7 @@ async fn exchange(State(m): State<Mock>, Json(b): Json<Value>) -> (axum::http::S
 
 async fn info(State(m): State<Mock>, Json(b): Json<Value>) -> Json<Value> {
     Json(match b["type"].as_str().unwrap_or("") {
-        "clearinghouseState" => json!({"marginSummary":{"accountValue":"5000","totalMarginUsed":"250"},"assetPositions":[{"type":"oneWay","position":{"coin":"io:NVDA","szi":"-2.666"}}],"time":1794029129448i64}),
+        "clearinghouseState" => json!({"marginSummary":{"accountValue":"5000","totalMarginUsed":"250"},"assetPositions":[{"type":"oneWay","position":{"coin":"io:NVDA","szi":"-2.666","liquidationPx":"222.5"}}],"time":1794029129448i64}),
         "userFills" => json!([{"coin":"io:NVDA","px":"187.50","sz":"2.666","fee":"0.045","tid":4242,"time":1794029000000i64,"oid":9,"cloid": *m.cloid_for_fills.lock()}]),
         "userAbstraction" => json!("default"),
         "orderStatus" => json!({"status":"order","order":{"status":"filled"}}),
@@ -71,8 +75,9 @@ async fn send_tx(State(m): State<Mock>, body: String) -> Json<Value> {
     }
 }
 
-async fn account() -> Json<Value> {
-    Json(json!({"code":200,"accounts":[{"index":7,"total_asset_value":"5010.25","available_balance":"4000","cross_initial_margin_requirement":"600","positions":[{"market_id":15,"sign":1,"position":"2.6660"}]}]}))
+async fn account(State(m): State<Mock>) -> Json<Value> {
+    let positions = m.lt_positions.lock().clone().unwrap_or_else(|| json!([{"market_id":15,"sign":1,"position":"2.6660","liquidation_price":"150.5"}]));
+    Json(json!({"code":200,"accounts":[{"index":7,"total_asset_value":"5010.25","available_balance":"4000","cross_initial_margin_requirement":"600","positions":positions}]}))
 }
 
 async fn start_mock() -> (String, Mock) {
@@ -100,7 +105,7 @@ fn gateways(base: &str) -> (LiveGateways, UnboundedReceiver<GwMsg>) {
     s.register_key(base, 466324, guard, "k5").unwrap();
     let lt = LighterGateway::new(http, base, Box::new(s), open, guard);
     let lane = Lane { id: LaneId(0), hl: tokio::sync::Mutex::new(hl), lt: tokio::sync::Mutex::new(lt), lighter_account_index: 7, key_guard: guard };
-    let specs = vec![PairSpec { coin: "io:NVDA".into(), asset_id: 200014, lighter: MarketSpec { market_index: 15, size_decimals: 4, price_decimals: 2 }, fee_a_bp: 0.9, fee_b_bp: 0.0, enabled: true }];
+    let specs = vec![PairSpec { coin: "io:NVDA".into(), asset_id: 200014, hl_cross_supported: true, lighter: MarketSpec { market_index: 15, size_decimals: 4, price_decimals: 2 }, fee_a_bp: 0.9, fee_b_bp: 0.0, enabled: true }];
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     (LiveGateways::new(tx, specs, vec![lane], "io"), rx)
 }
@@ -212,6 +217,51 @@ async fn startup_snapshot_reads_both_venues() {
     assert_eq!((p[1].venue, p[1].size), (Venue::Lighter, Qty::parse("2.666").unwrap()));
 }
 
+#[tokio::test]
+async fn hedge_leverage_is_confirmed_by_both_gateways_and_liq_prices_are_loaded() {
+    let (base, mock) = start_mock().await;
+    let (mut gw, mut rx) = gateways(&base);
+    let snap = gw.snapshot().await.unwrap();
+    assert!(snap.liqs.iter().any(|u| u.venue == Venue::Hyperliquid && u.liq_px == Some(222.5)));
+    assert!(snap.liqs.iter().any(|u| u.venue == Venue::Lighter && u.liq_px == Some(150.5)));
+    for venue in [Venue::Hyperliquid, Venue::Lighter] {
+        gw.handle(&Command::SetLeverage { lane: LaneId(0), venue, pair: 0, leverage: 5, round: 7 }, 0);
+    }
+    let mut got = HashSet::new();
+    for _ in 0..2 {
+        match recv(&mut rx).await {
+            GwMsg::Leverage { venue, pair: 0, leverage: 5, round: 7, ok: true, .. } => { got.insert(venue); }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(got.len(), 2);
+    assert!(mock.exchange_bodies.lock().iter().any(|v| v["action"]["type"] == "updateLeverage" && v["action"]["isCross"] == true));
+    assert!(mock.send_tx_forms.lock().iter().any(|v| v.contains("tx_type=20")));
+}
+
+#[tokio::test]
+async fn hip3_without_cross_support_refuses_leverage_instead_of_using_isolated() {
+    let (base, mock) = start_mock().await;
+    let (mut gw, mut rx) = gateways(&base);
+    Arc::make_mut(&mut gw.specs)[0].hl_cross_supported = false;
+    gw.handle(&Command::SetLeverage { lane: LaneId(0), venue: Venue::Hyperliquid, pair: 0, leverage: 5, round: 9 }, 0);
+    match recv(&mut rx).await {
+        GwMsg::Leverage { ok: false, reason, .. } => assert!(reason.contains("全仓"), "{reason}"),
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(gw.setup_leverage(5).await.iter().any(|e| e.contains("全仓")));
+    assert!(mock.exchange_bodies.lock().is_empty(), "不允许发送逐仓杠杆请求");
+}
+
+#[tokio::test]
+async fn lighter_cross_account_positions_outside_the_bot_are_detected() {
+    let (base, mock) = start_mock().await;
+    *mock.lt_positions.lock() = Some(json!([{"market_id":15,"sign":1,"position":"2.6660"},{"market_id":99,"sign":1,"position":"0.25"}]));
+    let (gw, _rx) = gateways(&base);
+    gw.snapshot().await.unwrap();
+    assert!(gw.health.lighter_external_positions.load(Ordering::Relaxed));
+}
+
 fn cloid_of(mock: &Mock, nth: usize) -> String {
     mock.exchange_bodies.lock().iter().filter(|b| b["action"]["type"] == "order").nth(nth).unwrap()["action"]["orders"][0]["c"].as_str().unwrap().to_string()
 }
@@ -230,7 +280,7 @@ async fn drain(rx: &mut UnboundedReceiver<GwMsg>, n: usize) -> Vec<OrderEventKin
     while v.len() < n {
         match recv(rx).await {
             GwMsg::Order(e) => v.push(e.kind),
-            GwMsg::Position(_) | GwMsg::Margin { .. } => {}
+            GwMsg::Position(_) | GwMsg::Margin { .. } | GwMsg::Liq(_) => {}
             o => panic!("{o:?}"),
         }
     }
@@ -241,7 +291,7 @@ async fn drain(rx: &mut UnboundedReceiver<GwMsg>, n: usize) -> Vec<OrderEventKin
 fn no_more_orders(rx: &mut UnboundedReceiver<GwMsg>) -> bool {
     loop {
         match rx.try_recv() {
-            Ok(GwMsg::Position(_) | GwMsg::Margin { .. }) => {}
+            Ok(GwMsg::Position(_) | GwMsg::Margin { .. } | GwMsg::Liq(_)) => {}
             Ok(_) => return false,
             Err(_) => return true,
         }
