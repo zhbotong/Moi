@@ -26,6 +26,9 @@ pub struct Estimator {
     pub mu_close: Option<f64>,
     pub off_ewma: Ewma,
     pub in_off: bool,
+    /// 当前非交易时段累计有效采样秒数（用于衰减收盘价锚定权重 w_close）
+    #[serde(default)]
+    pub off_secs: f64,
     pub samples: u64,
     pub rth_secs: f64,
     /// 最近一次正常交易时段内观测到的 Hyperliquid 预言机价（≈收盘预言机价）：非交易时段 LULD 带的基准。随估计器一起落库
@@ -69,6 +72,7 @@ impl Estimator {
             mu_close: None,
             off_ewma: Ewma::new(p.hl_off_s),
             in_off: false,
+            off_secs: 0.0,
             samples: 0,
             rth_secs: 0.0,
             close_ref: None,
@@ -121,6 +125,7 @@ impl Estimator {
         let sig = self.sigma_x(p);
         if s.rth {
             self.in_off = false;
+            self.off_secs = 0.0;
             let a = bp_ln(s.oracle_a, s.index_b);
             let pi = bp_ln(s.mid_a, s.oracle_a) - bp_ln(s.mid_b, s.index_b);
             let clip = |v: f64, c: &Ewma| if c.init { v.clamp(c.v - p.clip_sigma * sig, c.v + p.clip_sigma * sig) } else { v };
@@ -134,24 +139,30 @@ impl Estimator {
         } else {
             if !self.in_off {
                 self.in_off = true;
+                self.off_secs = 0.0;
                 self.mu_close = if self.samples > 0 { Some(self.mu) } else { None };
                 self.off_ewma = Ewma::new(p.hl_off_s);
                 if let Some(c) = self.mu_close {
                     self.off_ewma = Ewma::seeded(p.hl_off_s, c);
                 }
             }
-            self.off_ewma.update(x, dt);
+            let cx = if self.off_ewma.init { x.clamp(self.off_ewma.v - p.clip_sigma * sig, self.off_ewma.v + p.clip_sigma * sig) } else { x };
+            self.off_ewma.update(cx, dt);
+            self.off_secs += dt;
+            // 收盘锚定权重按盘外半衰期指数衰减，避免盘后/周末发生结构性偏移时 μ 永久卡在一半
+            let w = p.w_close * 0.5_f64.powf(self.off_secs / p.hl_off_s.max(1.0));
             self.mu = match self.mu_close {
-                Some(c) => p.w_close * c + (1.0 - p.w_close) * self.off_ewma.v,
+                Some(c) => w * c + (1.0 - w) * self.off_ewma.v,
                 None => self.off_ewma.v,
             };
         }
 
-        // σ_x：每分钟取一次 (x − μ)²
+        // σ_x：每分钟取一次截断后的 (x − μ)²，避免单次极端插针把 σ_x 与止损线瞬间拉爆
         let due = self.last_sigma_ms.map_or(true, |t| s.now_ms - t >= 60_000);
         if due {
-            let d = x - self.mu;
-            self.var_x.update(d * d, 60.0);
+            let cap = p.clip_sigma * sig;
+            let dc = (x - self.mu).clamp(-cap, cap);
+            self.var_x.update(dc * dc, 60.0);
             self.last_sigma_ms = Some(s.now_ms);
         }
     }
@@ -194,20 +205,38 @@ mod tests {
     }
 
     #[test]
-    fn off_hours_blends_close_and_ewma() {
+    fn off_hours_blends_close_and_ewma_and_decays_anchor() {
         let p = Params::default();
         let mut e = Estimator::new(&p);
         for i in 0..2000 {
             e.sample(s(i * 1000, 100.0, 100.0, 100.0, 100.0, true), &p);
         }
         assert!(e.mu.abs() < 1e-6);
-        // 进入盘后：x 稳定在 +20bp，μ 应在 0（μ_close）与 20 之间，向 10 收敛（w=0.5）
-        let mid_a = 100.0 * (20.0f64 / 1e4).exp();
-        for i in 0..(4 * 3600 * 6) {
+        // 进入盘后：x 稳定在 +15bp；前期受收盘权重牵引，经过多个半衰期后锚定衰减，μ 最终收敛接近新结构均值 +15bp
+        let mid_a = 100.0 * (15.0f64 / 1e4).exp();
+        for i in 0..3600 {
             e.sample(s(3_000_000 + i * 1000, mid_a, 100.0, 100.0, 100.0, false), &p);
         }
-        assert!((e.mu - 10.0).abs() < 0.2, "mu={}", e.mu);
+        assert!(e.mu > 0.5 && e.mu < 10.0, "盘后初期仍平滑过渡: mu={}", e.mu);
+        for i in 3600..(4 * 3600 * 6) {
+            e.sample(s(3_000_000 + i * 1000, mid_a, 100.0, 100.0, 100.0, false), &p);
+        }
+        assert!(e.mu > 14.0 && e.mu <= 15.1, "长时间盘后偏移应充分跟踪，不再卡在一半: mu={}", e.mu);
         assert!(e.mu_close.unwrap().abs() < 1e-6);
+    }
+
+    #[test]
+    fn var_x_clips_single_flash_spike() {
+        let p = Params::default();
+        let mut e = Estimator::new(&p);
+        for i in 0..3600 {
+            e.sample(s(i * 1000, 100.0, 100.0, 100.0, 100.0, true), &p);
+        }
+        let before = e.sigma_x(&p);
+        // 单次 +500bp 极端插针不应把 σ_x 瞬间拉爆
+        e.sample(s(3_660_000, 105.0, 100.0, 100.0, 100.0, true), &p);
+        let after = e.sigma_x(&p);
+        assert!(after < before * 2.5, "before={before}, after={after}");
     }
 
     #[test]

@@ -773,7 +773,6 @@ impl Trader {
 
     fn decide_closes(&mut self, now_ms: i64, eng: &Engine, out: &mut Vec<Command>) {
         let ids: Vec<u64> = self.port.lots().filter(|l| !l.closing).map(|l| l.id).collect();
-        let mut stop_dirs: Vec<(u16, Dir)> = Vec::new();
         let mut closes: Vec<(u64, &'static str)> = Vec::new();
         for id in ids {
             let l = self.port.lot(id).unwrap().clone();
@@ -783,20 +782,10 @@ impl Trader {
                 decide::decide_close(&self.p, &self.risk.limits, &l, eng, now_ms, eng.session_info_of(l.pair as usize, now_ms))
             };
             if let Some(r) = reason {
-                if r == "stop" {
-                    stop_dirs.push((l.pair, l.dir));
-                }
                 closes.push((id, r));
             }
         }
-        // 基差止损：平掉该方向全部 lot（2.4）
-        for (pair, dir) in stop_dirs {
-            for l in self.port.lots_of(pair, dir).filter(|l| !l.closing).map(|l| l.id).collect::<Vec<_>>() {
-                if !closes.iter().any(|(i, _)| *i == l) {
-                    closes.push((l, "stop"));
-                }
-            }
-        }
+        // 单 lot 独立止损：不再因为早开的低层 lot 触发止损而强平同方向刚在更优位置加仓的健康 lot（冷却期仍会阻止继续加仓）
         for (id, reason) in closes {
             self.start_close(id, reason, now_ms, eng, out);
         }
@@ -822,7 +811,7 @@ impl Trader {
             return false;
         }
         let Some(lane) = self.lane(l.lane).cloned() else { return false };
-        let first = decide::pick_first(&lane, eng, l.pair);
+        let first = decide::pick_first(&lane, eng, l.pair, l.dir, true, &self.p);
         let second = other(first);
         let step = eng.qty_step(l.pair as usize);
         let want = qty.map_or(l.qty.0, |q| q.0.min(l.qty.0));
@@ -989,7 +978,7 @@ impl Trader {
     fn open_from_choice(&mut self, pair: u16, dir: Dir, ch: decide::OpenChoice, now_ms: i64, eng: &Engine, out: &mut Vec<Command>) {
         let lane_id = ch.lane.unwrap();
         let Some(lane) = self.lane(lane_id).cloned() else { return };
-        let first = decide::pick_first(&lane, eng, pair);
+        let first = decide::pick_first(&lane, eng, pair, dir, false, &self.p);
         let second = other(first);
         let (sa, sb) = dir.open_sides();
         let (sf, ss) = if first == Venue::Hyperliquid { (sa, sb) } else { (sb, sa) };

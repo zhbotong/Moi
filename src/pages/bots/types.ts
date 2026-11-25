@@ -499,6 +499,6 @@ export interface Pnl {
 }
 
 export const ALGO_LABEL: Record<BotAlgo, string> = { e1: 'E1 吃单对冲' };
-export const FIRST_LEG_LABEL: Record<BotFirstLeg, string> = { hyperliquid: 'Hyperliquid 先', lighter: 'Lighter 先', auto: '自动' };
+export const FIRST_LEG_LABEL: Record<BotFirstLeg, string> = { hyperliquid: 'Hyperliquid 先', lighter: 'Lighter 先', auto: '自动（动态选薄腿/慢腿）' };
 
 export const DEFAULT_PAPER: PaperCfg = { init_equity_usd: 5000, hl_latency_ms: 900, lighter_latency_ms: 400, jitter_ms: 150, depth_haircut: 0.5, seed: 42 };

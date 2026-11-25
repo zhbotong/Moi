@@ -2,8 +2,8 @@
 
 use crate::params::TradeParams;
 use moi_accounts::{FirstLeg, LaneCfg};
-use moi_core::trade::{Dir, LaneId};
-use moi_core::{Qty, Venue};
+use moi_core::trade::{Dir, LaneId, Side};
+use moi_core::{bp_ln, Qty, Venue};
 use moi_portfolio::Lot;
 use moi_risk::{Reject, RiskLimits};
 use moi_strategy::{Engine, SessionInfo};
@@ -37,7 +37,7 @@ pub(crate) fn capped_qty(p: &TradeParams, eng: &Engine, pair: u16, q: Qty, room:
     Qty(q.0.min(cap))
 }
 
-/// 在候选数量 `q ∈ {U, 2U, …}`（按时段仓位倍数缩放）上取使 `q·(M(q) − E_k)` 最大者；
+/// 在候选数量（含模板网格与按盘口深度自动缩量后的候选）上取使 `q·(M(q) − E_k)` 最大者；
 /// 每个候选都要过深度容量、最小数量和风控额度。
 #[allow(clippy::too_many_arguments)]
 pub fn best_open(
@@ -56,10 +56,35 @@ pub fn best_open(
     let step = eng.qty_step(i).0.max(1);
     let meta = eng.pair_meta(i);
     let min_notional = eng.params().min_notional_usd;
-    let mut best: Option<OpenChoice> = None;
+    let max_order_usd = p.sizing.as_ref().map_or(f64::INFINITY, |s| s.max_order_usd);
+    let mut candidates: Vec<Qty> = Vec::with_capacity(p.size_grid_max + 5);
     for m in 1..=p.size_grid_max {
         let raw = (u.0 as f64 * m as f64 * size_mult) as i64;
-        let q = capped_qty(p, eng, pair, Qty((raw / step) * step), p.sizing.as_ref().map_or(f64::INFINITY, |s| s.max_order_usd));
+        candidates.push(capped_qty(p, eng, pair, Qty((raw / step) * step), max_order_usd));
+    }
+    // 盘口深度或剩余额度小于单笔上限时自动向下缩量，避免因固定规模超深度而直接错失机会
+    let (sa, sb) = dir.open_sides();
+    let slip = eng.params().depth_slip_bp;
+    let da = eng.depth_usd(i, Venue::Hyperliquid, sa == Side::Sell, slip);
+    let db = eng.depth_usd(i, Venue::Lighter, sb == Side::Sell, slip);
+    let cap_usd = (eng.params().depth_frac * da.min(db) * 0.99).min(max_order_usd);
+    if let (Some(ma), Some(mb)) = (eng.mid(i, Venue::Hyperliquid), eng.mid(i, Venue::Lighter)) {
+        let mid_ref = (ma + mb) / 2.0;
+        if mid_ref > 0.0 && cap_usd.is_finite() && cap_usd >= min_notional {
+            let cap_q = Qty(((cap_usd / mid_ref * moi_core::SCALE as f64).floor() as i64 / step) * step);
+            candidates.push(capped_qty(p, eng, pair, cap_q, max_order_usd));
+        }
+    }
+    if p.sizing.is_some() {
+        for frac in [0.75, 0.5, 0.25] {
+            let raw = (u.0 as f64 * size_mult * frac) as i64;
+            candidates.push(capped_qty(p, eng, pair, Qty((raw / step) * step), max_order_usd));
+        }
+    }
+    candidates.sort_by_key(|q| std::cmp::Reverse(q.0));
+    candidates.dedup();
+    let mut best: Option<OpenChoice> = None;
+    for q in candidates {
         if q.0 < step || q.to_f64() < meta.lighter_min_base {
             continue;
         }
@@ -82,15 +107,37 @@ pub fn best_open(
     best
 }
 
-/// 第一腿（慢腿）：由 lane 配置决定；`Auto` 在没有在线延迟统计前按设计默认先打 Hyperliquid。
-pub fn pick_first(lane: &LaneCfg, _eng: &Engine, _pair: u16) -> Venue {
+/// 第一腿（慢腿 / 薄腿）：`Auto` 根据当次执行方向的两所深度、配置往返延迟与点差动态选择。
+/// 优先先打深度明显更薄的一侧（未成交零敞口，成交后去更深一侧对冲），深度接近时先打延迟更高或点差更宽的一侧。
+pub fn pick_first(lane: &LaneCfg, eng: &Engine, pair: u16, dir: Dir, is_close: bool, p: &TradeParams) -> Venue {
     match lane.first_leg {
-        FirstLeg::Hyperliquid | FirstLeg::Auto => Venue::Hyperliquid,
+        FirstLeg::Hyperliquid => Venue::Hyperliquid,
         FirstLeg::Lighter => Venue::Lighter,
+        FirstLeg::Auto => {
+            let i = pair as usize;
+            let (sa, sb) = if is_close { dir.close_sides() } else { dir.open_sides() };
+            let slip = eng.params().depth_slip_bp;
+            let da = eng.depth_usd(i, Venue::Hyperliquid, sa == Side::Sell, slip);
+            let db = eng.depth_usd(i, Venue::Lighter, sb == Side::Sell, slip);
+            if da > 0.0 && db > 0.0 {
+                if da < db * 0.5 {
+                    return Venue::Hyperliquid;
+                }
+                if db < da * 0.5 {
+                    return Venue::Lighter;
+                }
+            }
+            if p.latency_hl_ms != p.latency_lighter_ms {
+                return if p.latency_hl_ms > p.latency_lighter_ms { Venue::Hyperliquid } else { Venue::Lighter };
+            }
+            let sp_a = eng.spread_bp(i, Venue::Hyperliquid).unwrap_or(0.0);
+            let sp_b = eng.spread_bp(i, Venue::Lighter).unwrap_or(0.0);
+            if sp_b > sp_a { Venue::Lighter } else { Venue::Hyperliquid }
+        }
     }
 }
 
-/// lot 的平仓决策：止损 > 时间止损 > 止盈（目标利润随持有时间衰减，资金费有利时在整点前推迟）。
+/// lot 的平仓决策：止损 > 时间止损 > 止盈（结合 x−μ 均值回归程度与时间衰减，资金费有利时在整点前推迟）。
 pub fn decide_close(p: &TradeParams, limits: &RiskLimits, l: &Lot, eng: &Engine, now_ms: i64, info: SessionInfo) -> Option<&'static str> {
     let i = l.pair as usize;
     let eps = eng.close_cost_bp(i, l.dir, l.qty)?;
@@ -115,8 +162,27 @@ pub fn decide_close(p: &TradeParams, limits: &RiskLimits, l: &Lot, eng: &Engine,
         return Some("time-stop");
     }
     let age_min = age_ms as f64 / 60_000.0;
-    let target = p.p_floor_bp.max(p.p0_bp * (-age_min / p.tau_decay_min).exp());
+    let decayed_target = p.p_floor_bp.max(p.p0_bp * (-age_min / p.tau_decay_min).exp());
+    // 价差相对中枢 μ 的剩余偏离：<= 0 表示已回归穿过 μ
+    let rem_dev = eng.mid(i, Venue::Hyperliquid).zip(eng.mid(i, Venue::Lighter)).map(|(ma, mb)| {
+        let x = bp_ln(ma, mb);
+        let mu = eng.mu(i);
+        match l.dir {
+            Dir::Plus => x - mu,
+            Dir::Minus => mu - x,
+        }
+    });
+    let reverted = rem_dev.is_some_and(|d| d <= 0.0);
+    let target = if reverted { p.p_floor_bp } else { decayed_target };
     if pnl >= target {
+        // 尚未回归到 μ 且此刻同方向仍高于 L0 开仓阈值：继续持有等回归，避免刚止盈下个 tick 又立刻重开白交手续费
+        if !reverted && age_min < p.tau_decay_min {
+            if let Some(ev) = eng.eval_dir(i, l.dir, l.qty, now_ms) {
+                if ev.thresholds_bp.first().is_some_and(|t0| ev.margin_bp >= *t0) {
+                    return None;
+                }
+            }
+        }
         // 资金费感知：下一个整点资金费对该 lot 有利，且离整点不远 → 推迟到整点之后（不得违反止损）
         let (fa_r, fb_r) = eng.funding_bp_h(i);
         let rate = match l.dir {

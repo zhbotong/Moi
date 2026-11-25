@@ -221,7 +221,7 @@ export function BotForm({ open, bot, preset = null, bots, strategies, pairs, run
           </div>
         )}
         <div className="bf-grid">
-          <Field label="先打哪一腿">
+          <Field label="先打哪一腿" hint="自动模式会按当前方向的两所盘口深度、往返延迟与点差动态优先打更薄或更慢的一侧">
             <Segmented<BotFirstLeg> aria-label="先打哪一腿" value={firstLeg} onChange={setFirstLeg} options={(Object.keys(FIRST_LEG_LABEL) as BotFirstLeg[]).map((a) => ({ value: a, label: FIRST_LEG_LABEL[a] }))} />
           </Field>
         </div>

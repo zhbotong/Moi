@@ -14,7 +14,7 @@ use moi_core::trade::Dir;
 use moi_core::{bp_ln, BookTrace, CtxUpdate, Event, FeedCmd, LinkState, PairCfg, Payload, Qty, Venue, SCALE};
 
 /// HL 的整本快照在线上约每 12 秒一次；超过此年龄就不再确认深度完整。
-/// 开仓报价只使用更新的 BBO 顶档及其数量，不使用旧快照的深档流动性。
+/// 较新的 BBO 会叠加到最近一次整本快照上刷新顶档并保留一致的深档，但整本快照超龄仍拦截交易。
 const HL_DEPTH_STALE_MS: i64 = 15_000;
 
 /// 启动引导阶段从两所元数据得到的静态信息
@@ -85,7 +85,7 @@ impl PairRt {
         self.a_bbo.is_some() && self.bbo_exch_a >= self.book_exch_a
     }
 
-    /// 较新的 BBO 只含顶档，交易计算不会借用旧整本快照的深档数量。
+    /// 较新的 BBO 叠加在最近整本快照之上：顶档实时更新，同时保留未被击穿的深档流动性。
     fn a_quote(&self) -> &Book {
         if self.use_bbo() { self.a_bbo.as_ref().unwrap() } else { &self.a }
     }
@@ -125,8 +125,6 @@ struct Quote {
     notional: f64,
     e_plus: Option<f64>,
     e_minus: Option<f64>,
-    spread_a: f64,
-    spread_b: f64,
 }
 
 impl Engine {
@@ -257,9 +255,7 @@ impl Engine {
                     }
                     (Payload::Bbo { bid, ask }, Venue::Hyperliquid) => {
                         if ev.ts_exch_ms.zip(pr.bbo_exch_a).is_some_and(|(new, old)| new < old) { return; }
-                        let mut book = Book::new();
-                        book.replace(&bid.iter().copied().collect::<Vec<_>>(), &ask.iter().copied().collect::<Vec<_>>());
-                        pr.a_bbo = Some(book);
+                        pr.a_bbo = Some(pr.a.overlay_bbo(*bid, *ask));
                         pr.bbo_recv_a = Some(ev.ts_wall_ms);
                         pr.bbo_exch_a = ev.ts_exch_ms;
                         ev.ts_exch_ms.map_or(true, |t| pr.book_exch_a.is_none_or(|b| t >= b))
@@ -409,8 +405,6 @@ impl Engine {
             notional: q.to_f64() * mid_ref,
             e_plus,
             e_minus,
-            spread_a: pr.a_quote().spread_bp()?,
-            spread_b: pr.b.book.spread_bp()?,
         })
     }
 
@@ -669,8 +663,12 @@ impl Engine {
             }
         };
         let (fees_a, fees_b) = (p.fees.hl(pr.meta.hl_growth, pr.meta.hl_main_dex), p.fees.lighter(p.lighter_tier));
-        let half_spreads = (q.spread_a + q.spread_b) / 2.0;
-        let s_exit = phi_close + half_spreads;
+        // phi_close 已包含两所平仓半点差与冲击成本；与估计器平滑值取较大者，避免瞬时假窄点差，且不再重复加半点差。
+        let est_phi = match dir {
+            Dir::Plus => pr.est.phi_close_plus.get_or(phi_close),
+            Dir::Minus => pr.est.phi_close_minus.get_or(phi_close),
+        };
+        let s_exit = phi_close.max(est_phi).max(0.0);
         let sigma_x = pr.est.sigma_x(p);
         let sigma_1s = pr.est.sigma_1s();
         let c = cost::cost(p, &CostInputs { fees_a, fees_b, s_exit, sigma_1s, carry_rate_bp_h: carry_rate });
@@ -933,15 +931,18 @@ mod tests {
     }
 
     #[test]
-    fn fresh_bbo_uses_only_top_level_and_old_full_depth_still_blocks_trading() {
+    fn fresh_bbo_overlays_top_level_onto_fresh_full_depth_and_old_full_depth_still_blocks_trading() {
         let mut e = engine(); let mut out = vec![];
         feed_books(&mut e, T0, &mut out);
+        // 整本盘口有 100.10 买 50；较新的 BBO 抬高买一到 101（量 0.5），叠加后既能吃到新顶档也能用到下方深档
         let bbo = |ts| ev(Venue::Hyperliquid, ts, Payload::Bbo { bid: Some(lv("101", "0.5")), ask: Some(lv("102", "0.6")) });
         e.on_event(&bbo(T0 + 8_000), &mut out);
         assert!(fresh_gate(&e, Venue::Hyperliquid, T0 + 8_000));
         assert_eq!(e.best_bid_ask(0, Venue::Hyperliquid), Some((101.0, 102.0)));
-        assert_eq!(e.levels(0, Venue::Hyperliquid, false, 20).len(), 1);
-        assert!(e.vwap(0, Venue::Hyperliquid, false, Qty::parse("0.6").unwrap()).is_none(), "不能借用旧整本快照的深档数量");
+        assert_eq!(e.levels(0, Venue::Hyperliquid, false, 20), vec![(101.0, 0.5), (100.10, 50.0)]);
+        // 卖 1.0：0.5@101 + 0.5@100.10 = 100.55
+        let vwap = e.vwap(0, Venue::Hyperliquid, false, Qty::parse("1.0").unwrap()).unwrap();
+        assert!((vwap - 100.55).abs() < 1e-6, "vwap={vwap}");
         assert!(e.pair_gates(0, T0 + 8_000).iter().find(|c| c.code == "DEPTH_A_FRESH").unwrap().ok);
         let newer_full = ev(Venue::Hyperliquid, T0 + 9_000, Payload::BookSnapshot {
             bids: vec![lv("103", "2"), lv("102", "2"), lv("101", "2")],
@@ -954,6 +955,8 @@ mod tests {
         e.on_event(&bbo(T0 + 16_000), &mut out);
         assert!(fresh_gate(&e, Venue::Hyperliquid, T0 + 16_000));
         assert!(e.pair_gates(0, T0 + 16_000).iter().find(|c| c.code == "DEPTH_A_FRESH").unwrap().ok);
+        // 新 BBO 把买一降到 101 时，旧快照里高于 101 的 103/102 档被裁掉，不产生交叉
+        assert_eq!(e.levels(0, Venue::Hyperliquid, false, 20), vec![(101.0, 0.5)]);
         e.on_event(&bbo(T0 + 25_000), &mut out);
         assert!(!e.pair_gates(0, T0 + 25_000).iter().find(|c| c.code == "DEPTH_A_FRESH").unwrap().ok);
         assert!(!e.venue_ok(0, Venue::Hyperliquid, T0 + 25_000));
@@ -1151,14 +1154,12 @@ mod tests {
         let e_minus = 1e4 * (b_bid / a_ask).ln();
         assert!((v.plus.e_bp.unwrap() - e_plus).abs() < 1e-6);
         assert!((v.minus.e_bp.unwrap() - e_minus).abs() < 1e-6);
-        // 恒等式：ε⁺ = −e⁻，所以 φ_close⁺ = −e⁻ − x ≥ 0
+        // 恒等式：ε⁺ = −e⁻，所以 φ_close⁺ = −e⁻ − x ≥ 0（已含两所半点差与冲击成本，不再重复加半点差）
         let x = 1e4 * (100.11f64 / 100.01f64).ln();
         assert!((v.x_mid_bp.unwrap() - x).abs() < 1e-6);
         let phi_plus = -e_minus - x;
         assert!(phi_plus > 0.0);
-        // s_exit = φ + 半价差之和
-        let half = (1e4 * (100.12f64 / 100.10f64).ln() + 1e4 * (100.02f64 / 100.00f64).ln()) / 2.0;
-        assert!((v.plus.s_exit_bp.unwrap() - (phi_plus + half)).abs() < 1e-6);
+        assert!((v.plus.s_exit_bp.unwrap() - phi_plus).abs() < 1e-6);
         // 资金费：方向 +（空 A 多 B）净收入 fa − fb = 0.4bp/h，η=0.5，H=2 → carry=0.4
         assert!((v.plus.cost.unwrap().carry - 0.4).abs() < 1e-9);
         assert!(v.minus.cost.unwrap().carry < 0.0);

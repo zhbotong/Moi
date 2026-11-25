@@ -1250,7 +1250,7 @@ impl Trader {
             return;
         }
         let Some(lane) = self.lane(LANE).cloned() else { return };
-        let first = decide::pick_first(&lane, eng, pair);
+        let first = decide::pick_first(&lane, eng, pair, r.dir, false, &self.p);
         let second = other(first);
         let (sa, sb) = r.dir.open_sides();
         let (sf, ss) = if first == Venue::Hyperliquid { (sa, sb) } else { (sb, sa) };

@@ -37,6 +37,30 @@ impl Book {
             set(&mut self.asks, l);
         }
     }
+    /// 把最新 BBO 叠加到当前整本盘口上：用 BBO 刷新顶档并裁掉被击穿的旧挂单，保留更深的档位。
+    pub fn overlay_bbo(&self, bid: Option<Level>, ask: Option<Level>) -> Book {
+        let mut out = self.clone();
+        match bid {
+            Some(b) => {
+                let _ = out.bids.split_off(&b.px.0);
+                if b.qty.0 > 0 {
+                    out.bids.insert(b.px.0, b.qty.0);
+                }
+            }
+            None => out.bids.clear(),
+        }
+        match ask {
+            Some(a) => {
+                out.asks = out.asks.split_off(&a.px.0);
+                out.asks.remove(&a.px.0);
+                if a.qty.0 > 0 {
+                    out.asks.insert(a.px.0, a.qty.0);
+                }
+            }
+            None => out.asks.clear(),
+        }
+        out
+    }
     pub fn best_bid(&self) -> Option<Level> {
         self.bids.iter().next_back().map(|(p, q)| Level { px: Px(*p), qty: Qty(*q) })
     }
@@ -217,6 +241,29 @@ mod tests {
         // 深度不足
         assert!(b.buy_vwap(Qty::parse("5").unwrap()).is_none());
         assert!(b.sell_vwap(Qty::parse("3.01").unwrap()).is_none());
+    }
+
+    #[test]
+    fn overlay_bbo_updates_top_and_preserves_consistent_depth() {
+        let mut b = Book::new();
+        b.replace(
+            &[lv("100", "10"), lv("99", "20"), lv("98", "30")],
+            &[lv("101", "10"), lv("102", "20"), lv("103", "30")],
+        );
+        // 盘口收窄：新顶档插入且保留原有深档
+        let m1 = b.overlay_bbo(Some(lv("100.5", "5")), Some(lv("100.8", "6")));
+        assert_eq!(m1.top(Side::Bid, 5), vec![(100.5, 5.0), (100.0, 10.0), (99.0, 20.0), (98.0, 30.0)]);
+        assert_eq!(m1.top(Side::Ask, 5), vec![(100.8, 6.0), (101.0, 10.0), (102.0, 20.0), (103.0, 30.0)]);
+        assert!(!m1.is_crossed());
+        // 价格下移击穿旧买一：旧 100 档被裁掉，新买一 99 覆盖旧 99 档，98 保留
+        let m2 = b.overlay_bbo(Some(lv("99", "8")), Some(lv("100", "7")));
+        assert_eq!(m2.top(Side::Bid, 5), vec![(99.0, 8.0), (98.0, 30.0)]);
+        assert_eq!(m2.top(Side::Ask, 5), vec![(100.0, 7.0), (101.0, 10.0), (102.0, 20.0), (103.0, 30.0)]);
+        assert!(!m2.is_crossed());
+        // 单边空：清空该侧
+        let m3 = b.overlay_bbo(None, Some(lv("101", "2")));
+        assert!(m3.is_one_sided());
+        assert_eq!(m3.top(Side::Ask, 3), vec![(101.0, 2.0), (102.0, 20.0), (103.0, 30.0)]);
     }
 
     #[test]

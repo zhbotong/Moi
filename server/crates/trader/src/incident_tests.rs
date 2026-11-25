@@ -10,17 +10,34 @@ const T: i64 = 1_794_589_869_558;
 fn setup() -> (Trader, Engine) { setup_steps("0.0001", 4, 4) }
 
 #[test]
-fn take_profit_reserves_both_legs_costs_but_stop_remains_available() {
+fn take_profit_reserves_realistic_hedge_cost_allows_normal_tp_and_keeps_stop_available() {
     let (mut t, e) = setup();
-    let id = lot(&mut t, 1.0);
+    // 只有 ~1.9bp 表观毛利：扣完吃单费与 2bp 常态补腿预留后无法满足 p_floor (1bp)，应暂缓止盈
+    let tiny = t.port.open_lot(OpenFill {
+        lane: LaneId(0), pair: 0, dir: Dir::Minus, layer: 0,
+        qty: Qty::from_f64(1.0), px_a: 849.92, px_b: 850.08, fees_usd: 0.0,
+        ts: T - 60_000, expected_margin_bp: 5.0, mu_bp: 0.0,
+    });
     positions(&mut t, 1.0, -1.0, T);
     let mut out = vec![];
-    assert!(!t.start_close_qty(id, "take-profit", None, 3.0, T, &e, &mut out), "small apparent profit cannot fund a 15bp hedge budget");
+    assert!(!t.start_close_qty(tiny, "take-profit", None, 3.0, T, &e, &mut out), "tiny apparent profit cannot fund fees + tp_hedge_reserve_bp + p_floor");
     assert!(out.is_empty());
-    assert!(!t.start_close_qty(id, "take-profit", None, 3.0, T + 200, &e, &mut out));
+    assert!(!t.start_close_qty(tiny, "take-profit", None, 3.0, T + 200, &e, &mut out));
     assert_eq!(t.drain_events().iter().filter(|e| matches!(e, TradeEvent::Execution(v) if v["stage"] == "close_budget_blocked")).count(), 1);
-    assert!(t.start_close_qty(id, "stop", None, 40.0, T, &e, &mut out));
+    assert!(t.start_close_qty(tiny, "stop", None, 40.0, T, &e, &mut out));
     assert!(out.iter().any(|c| matches!(c, Command::Place(r) if r.reduce_only)));
+
+    // 正常 +15.3bp 毛利（扣完 9bp 非 growth 吃单费后净 ~6bp < 旧版 15bp 极端预留，但 > 2bp 常态预留 + 1bp 底线）：应放行止盈
+    let (mut t2, e2) = setup();
+    let normal = t2.port.open_lot(OpenFill {
+        lane: LaneId(0), pair: 0, dir: Dir::Minus, layer: 0,
+        qty: Qty::from_f64(1.0), px_a: 849.35, px_b: 850.65, fees_usd: 0.0,
+        ts: T - 60_000, expected_margin_bp: 15.0, mu_bp: 0.0,
+    });
+    positions(&mut t2, 1.0, -1.0, T);
+    let mut out2 = vec![];
+    assert!(t2.start_close_qty(normal, "take-profit", None, 3.0, T, &e2, &mut out2), "normal take-profit should not be blocked by 15bp emergency hedge_slip_floor_bp");
+    assert!(out2.iter().any(|c| matches!(c, Command::Place(r) if r.reduce_only)));
 }
 
 #[test]
@@ -459,5 +476,74 @@ fn unknown_second_leg_blocks_guard_even_after_the_cover_window_expires() {
     assert!(!out.iter().any(|c| matches!(c, Command::Place(_))), "未知对冲单不能靠时间到期重下");
     assert!(t.lane_frozen(LaneId(0)));
     assert!(t.exec.intent(id).is_some());
+}
+
+#[test]
+fn auto_first_leg_picks_thinner_book_or_slower_venue() {
+    let (_t, mut e) = setup();
+    let lane = LaneCfg {
+        id: LaneId(0), name: "auto".into(), group: 0, tier: LighterTier::Standard, algo: Algo::E1,
+        first_leg: FirstLeg::Auto, enabled: true, hl_account: "a".into(), hl_signer: "s".into(),
+        lighter_l1: "l".into(), lighter_account_index: 1, bucket_hl: 0, bucket_lighter: 1,
+    };
+    let p = TradeParams::default(); // latency_hl=900 > latency_lighter=400
+    // 两边深度相等（各 100）：优先打延迟更高的 HL
+    assert_eq!(decide::pick_first(&lane, &e, 0, Dir::Plus, false, &p), Venue::Hyperliquid);
+    // Lighter 卖盘深度很薄（10 vs HL 买盘 100）：Plus 开仓卖 HL 买 Lighter → 优先先打薄腿 Lighter
+    e.on_event(&Event { ts_mono_ns: 0, ts_wall_ms: T + 100, ts_exch_ms: Some(T + 100), venue: Venue::Lighter, pair: 0,
+        payload: Payload::BookSnapshot {
+            bids: vec![Level { px: Px::from_f64(849.99), qty: Qty::from_f64(100.0) }],
+            asks: vec![Level { px: Px::from_f64(850.01), qty: Qty::from_f64(10.0) }], nonce: Some(2),
+        } }, &mut vec![]);
+    assert_eq!(decide::pick_first(&lane, &e, 0, Dir::Plus, false, &p), Venue::Lighter);
+    // Minus 开仓买 HL 卖 Lighter：Lighter 买盘深度 100 与 HL 卖盘 100 相当 → 回到延迟更高的 HL
+    assert_eq!(decide::pick_first(&lane, &e, 0, Dir::Minus, false, &p), Venue::Hyperliquid);
+}
+
+#[test]
+fn best_open_scales_down_to_available_depth_under_bot_sizing() {
+    let cfg = PairCfg { symbol: "NVDA".into(), hl_coin: "io:NVDA".into(), lighter_market_id: 15, enabled: true, qty_step: "0.01".into() };
+    let meta = PairMeta { hl_growth: true, qty_step: 0.01, lighter_min_base: 0.05, mapping_ok: true, ..Default::default() };
+    let mut sp = Params::default();
+    sp.u_usd = 500.0;
+    let mut e = Engine::new(vec![(cfg, meta)], sp, Calendar::nyse_default());
+    // HL 买盘深度 = 100.30 * 8 = $802.4，按 depth_frac = 0.30 容量约 $240（小于 max_order_usd = $500）
+    e.on_event(&Event { ts_mono_ns: 0, ts_wall_ms: T, ts_exch_ms: Some(T), venue: Venue::Hyperliquid, pair: 0, payload: Payload::Link(LinkState::Up) }, &mut vec![]);
+    e.on_event(&Event { ts_mono_ns: 0, ts_wall_ms: T, ts_exch_ms: Some(T), venue: Venue::Lighter, pair: 0, payload: Payload::Link(LinkState::Up) }, &mut vec![]);
+    e.on_event(&Event { ts_mono_ns: 0, ts_wall_ms: T, ts_exch_ms: Some(T), venue: Venue::Hyperliquid, pair: 0,
+        payload: Payload::BookSnapshot { bids: vec![Level { px: Px::from_f64(100.30), qty: Qty::from_f64(8.0) }], asks: vec![Level { px: Px::from_f64(100.32), qty: Qty::from_f64(50.0) }], nonce: None } }, &mut vec![]);
+    e.on_event(&Event { ts_mono_ns: 0, ts_wall_ms: T, ts_exch_ms: Some(T), venue: Venue::Lighter, pair: 0,
+        payload: Payload::BookSnapshot { bids: vec![Level { px: Px::from_f64(100.00), qty: Qty::from_f64(50.0) }], asks: vec![Level { px: Px::from_f64(100.02), qty: Qty::from_f64(50.0) }], nonce: Some(1) } }, &mut vec![]);
+    let mut tp = TradeParams::default();
+    tp.size_grid_max = 1;
+    tp.sizing = Some(BotSizing { leverage: 3, max_order_usd: 500.0, max_position_usd: 2000.0 });
+    let ch = decide::best_open(&tp, &e, 0, Dir::Plus, 0, 1.0, 1.0, T, |_| Ok(())).expect("深度不足 $500 时应自动缩量到 ~$240");
+    let notional = ch.qty.to_f64() * 100.16;
+    assert!(notional > 150.0 && notional <= 245.0, "notional={notional}");
+}
+
+#[test]
+fn decide_close_exits_at_floor_after_mu_reversion_and_stop_is_per_lot() {
+    let (mut t, e) = setup();
+    // 1) 价差已回归穿过 μ=0（当前 mid_a == mid_b == 850），即便刚开仓 1 分钟（p0=8bp 尚未衰减），净利 ~6bp < p0(8bp) 但 >= p_floor(1bp) 就直接止盈
+    let reverted_lot = t.port.open_lot(OpenFill {
+        lane: LaneId(0), pair: 0, dir: Dir::Minus, layer: 0,
+        qty: Qty::from_f64(1.0), px_a: 849.35, px_b: 850.65, fees_usd: 0.0,
+        ts: T - 60_000, expected_margin_bp: 15.0, mu_bp: 0.0,
+    });
+    assert_eq!(decide::decide_close(&t.p, &t.risk.limits, t.port.lot(reverted_lot).unwrap(), &e, T, e.session_info_of(0, T)), Some("take-profit"));
+
+    // 2) 单 lot 独立止损：同一方向两个 lot，早开的 l_bad 触发 -stop，后开的 l_ok 仍健康 → 只平 l_bad，不连坐 l_ok
+    let (mut t2, mut e2) = setup();
+    // 把盘口拉宽到 Plus 亏 30bp 的位置（HL 涨到 853，Lighter 在 850）
+    e2.on_event(&Event { ts_mono_ns: 0, ts_wall_ms: T + 100, ts_exch_ms: Some(T + 100), venue: Venue::Hyperliquid, pair: 0,
+        payload: Payload::BookSnapshot { bids: vec![Level { px: Px::from_f64(853.0), qty: Qty::from_f64(100.0) }], asks: vec![Level { px: Px::from_f64(853.02), qty: Qty::from_f64(100.0) }], nonce: None } }, &mut vec![]);
+    let l_bad = t2.port.open_lot(OpenFill { lane: LaneId(0), pair: 0, dir: Dir::Plus, layer: 0, qty: Qty::from_f64(1.0), px_a: 850.0, px_b: 850.0, fees_usd: 0.0, ts: T - 60_000, expected_margin_bp: 10.0, mu_bp: 0.0 });
+    let l_ok = t2.port.open_lot(OpenFill { lane: LaneId(0), pair: 0, dir: Dir::Plus, layer: 1, qty: Qty::from_f64(1.0), px_a: 852.5, px_b: 850.0, fees_usd: 0.0, ts: T - 10_000, expected_margin_bp: 25.0, mu_bp: 0.0 });
+    positions(&mut t2, -2.0, 2.0, T + 100);
+    let mut out = vec![];
+    t2.decide_closes(T + 100, &e2, &mut out);
+    assert!(t2.port.lot(l_bad).unwrap().closing, "触发止损的 lot 应被平仓");
+    assert!(!t2.port.lot(l_ok).unwrap().closing, "同方向未触及止损的健康 lot 不应被连坐强平");
 }
 

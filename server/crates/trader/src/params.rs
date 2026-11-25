@@ -48,6 +48,8 @@ pub struct TradeParams {
     /// 平仓：第一腿限价允许比当前成本更差的 bp（普通 / 止损与强平）
     pub close_tol_bp: f64,
     pub close_tol_urgent_bp: f64,
+    /// 止盈预算为第二腿预留的常态滑点（bp）；与极端保护限价 `exec.hedge_slip_floor_bp` 分离
+    pub tp_hedge_reserve_bp: f64,
     /// 层数 K
     pub layers: usize,
     /// 平仓目标利润：`max(P_floor, P0·exp(−age/τ))`
@@ -82,9 +84,10 @@ impl Default for TradeParams {
     fn default() -> Self {
         Self {
             sizing: None,
-            first_leg_tol_bp: 1.0,
+            first_leg_tol_bp: 2.5,
             close_tol_bp: 3.0,
             close_tol_urgent_bp: 40.0,
+            tp_hedge_reserve_bp: 2.0,
             layers: 4,
             p0_bp: 8.0,
             tau_decay_min: 60.0,

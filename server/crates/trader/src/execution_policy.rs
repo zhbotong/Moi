@@ -21,7 +21,8 @@ pub(super) fn profit_limit(p: &TradeParams, l: &Lot, eng: &Engine, first: Venue,
     let current_first = eng.vwap(l.pair as usize, first, first_side == Side::Buy, qty)?;
     let current_second = eng.vwap(l.pair as usize, second, second_side == Side::Buy, qty)?;
     let sigma = eng.sigma_1s(l.pair as usize).max(0.0);
-    let hedge_slip = p.exec.hedge_slip_floor_bp.max(p.exec.hedge_slip_sigma_mult * sigma);
+    // 止盈预算使用常态补腿滑点预留（tp_hedge_reserve_bp）+ 延迟波动缓冲，不再扣除极端保护限价 hedge_slip_floor_bp
+    let hedge_slip = p.tp_hedge_reserve_bp.max(0.0);
     let latency_buffer = sigma * ((p.latency_hl_ms + p.latency_lighter_ms).max(0) as f64 / 1000.0).sqrt();
     let reserve = hedge_slip + latency_buffer;
     let second_bound = current_second * (1.0 + if second_side == Side::Buy { reserve } else { -reserve } / 1e4);
