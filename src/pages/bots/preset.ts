@@ -1,5 +1,5 @@
 import type { SessionKind } from '../strategies/types';
-import type { BotAlgo, HedgeCfg, PaperCfg } from './types';
+import type { HedgeCfg, PaperCfg } from './types';
 
 /** 从别处（回测报告）带过来的「新建 Bot」初始值 */
 export interface BotPreset {
@@ -8,7 +8,6 @@ export interface BotPreset {
   strategy_id: number;
   /** 回测用的是模板的哪个版本（Bot 启动时用的是模板的当前版本，两者不同要提醒） */
   version: number;
-  algo: BotAlgo;
   pairs: { pair_id: number; kind: SessionKind }[];
   paper: PaperCfg;
   /** 跨所对冲的回测：带上它的对冲配置 */
@@ -31,7 +30,8 @@ export function takePreset(): BotPreset | null {
   try {
     const raw = sessionStorage.getItem(KEY);
     sessionStorage.removeItem(KEY);
-    const p = raw ? (JSON.parse(raw) as BotPreset) : null;
+    const p = raw ? (JSON.parse(raw) as BotPreset & { algo?: string }) : null;
+    if (p?.algo != null && p.algo !== 'e1') return null;
     return p && typeof p.strategy_id === 'number' && Array.isArray(p.pairs) ? p : null;
   } catch {
     return null;

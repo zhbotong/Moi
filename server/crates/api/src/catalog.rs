@@ -133,7 +133,22 @@ pub(crate) async fn sync_source_inner(st: &ApiState, id: i64, trigger: Trigger) 
         let _ = db(st, move |s| s.record_sync_failure(id, now(), &m)).await;
         Err::<SyncDiff, ApiError>(ApiError::bad_gateway("sync_failed", msg))
     };
-    let markets = match tokio::time::timeout(SYNC_TIMEOUT, moi_catalog::fetch_source(&st.http, &source)).await {
+    let fetch = async {
+        for attempt in 0..3 {
+            match moi_catalog::fetch_source(&st.http, &source).await {
+                Ok(markets) => return Ok(markets),
+                Err(e) => {
+                    let retryable = e.chain().filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
+                        .any(|e| e.is_timeout() || e.is_connect() || e.status().is_some_and(|s| s.is_server_error()));
+                    if !retryable || attempt == 2 { return Err(e); }
+                    let jitter = (now().unsigned_abs() % 251) as u64;
+                    tokio::time::sleep(Duration::from_millis(500 * (1 << attempt) + jitter)).await;
+                }
+            }
+        }
+        unreachable!()
+    };
+    let markets = match tokio::time::timeout(SYNC_TIMEOUT, fetch).await {
         Err(_) => return fail(format!("同步超时（{} 秒）", SYNC_TIMEOUT.as_secs())).await,
         Ok(Err(e)) => return fail(format!("{e:#}")).await,
         Ok(Ok(m)) if m.is_empty() => return fail("交易所返回了 0 个市场，已忽略这次结果（保留原有数据）".into()).await,

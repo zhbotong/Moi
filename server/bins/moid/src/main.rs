@@ -125,12 +125,6 @@ struct StrategyToml {
     allow_live: bool,
     /// 实盘 Bot 的总名义额上限（美元），压在界面里设的风控限额之上；0 = 不额外限制
     live_max_total_notional_usd: f64,
-    /// 是否启用试用期（默认 true）。false = 实盘 Bot 一开始就按模板的层数和单笔额跑，不再钳到 1 层 / 小额
-    require_probation: bool,
-    /// 试用期内单笔名义额上限（美元）。试用期 = 实盘完成 20 个来回或 72 小时之前，层数也钳到 1
-    probation_u_usd: f64,
-    /// 实盘前至少要有多少天的纸面记录（0 = 不要求，不推荐）
-    require_paper_days: i64,
     /// “进入实盘”口令的哈希（用 `moid hash-secret` 生成）。配了就必须输入口令——这是唯一能挡住本机其它进程启动实盘的东西
     live_start_secret_hash: String,
     /// 实盘 Bot 被系统自停（Lighter 私有流断开、持仓轮询连续失败）之后，连接恢复并连续稳定这么多秒就自动恢复交易；
@@ -140,7 +134,7 @@ struct StrategyToml {
 
 impl Default for StrategyToml {
     fn default() -> Self {
-        Self { enabled: true, extra_holidays: vec![], extra_early_close: vec![], holidays_through_year: 0, rec_dir: "../data/rec".into(), rec_retention_days: 7, rec_max_gb: 5.0, allow_live: false, live_max_total_notional_usd: 1000.0, require_probation: true, probation_u_usd: 25.0, require_paper_days: 14, live_start_secret_hash: String::new(), live_auto_resume_secs: moi_runtime::DEFAULT_AUTO_RESUME_SECS }
+        Self { enabled: true, extra_holidays: vec![], extra_early_close: vec![], holidays_through_year: 0, rec_dir: "../data/rec".into(), rec_retention_days: 7, rec_max_gb: 5.0, allow_live: false, live_max_total_notional_usd: 1000.0, live_start_secret_hash: String::new(), live_auto_resume_secs: moi_runtime::DEFAULT_AUTO_RESUME_SECS }
     }
 }
 
@@ -334,8 +328,8 @@ async fn main() -> Result<()> {
             if !hash.is_empty() && !hash.starts_with("argon2id$") {
                 bail!("[strategy] live_start_secret_hash 的格式不对：请用 `moid hash-secret` 生成");
             }
-            if cfg.strategy.live_max_total_notional_usd < 0.0 || cfg.strategy.probation_u_usd <= 0.0 || cfg.strategy.require_paper_days < 0 {
-                bail!("[strategy] live_max_total_notional_usd / probation_u_usd / require_paper_days 不合法");
+            if cfg.strategy.live_max_total_notional_usd < 0.0 {
+                bail!("[strategy] live_max_total_notional_usd 不合法");
             }
             if cfg.strategy.live_auto_resume_secs != 0 && !(10..=3600).contains(&cfg.strategy.live_auto_resume_secs) {
                 bail!("[strategy] live_auto_resume_secs 必须是 0（关闭）或 10–3600 之间的秒数");
@@ -343,9 +337,6 @@ async fn main() -> Result<()> {
             rt.configure_live(moi_runtime::LiveCfg {
                 allow: cfg.strategy.allow_live,
                 max_total_notional_usd: cfg.strategy.live_max_total_notional_usd,
-                require_probation: cfg.strategy.require_probation,
-                probation_u_usd: cfg.strategy.probation_u_usd,
-                require_paper_days: cfg.strategy.require_paper_days,
                 start_secret_hash: (!hash.is_empty()).then(|| hash.to_string()),
                 auto_resume_secs: cfg.strategy.live_auto_resume_secs,
             });
@@ -353,10 +344,7 @@ async fn main() -> Result<()> {
                 tracing::warn!("⚠ {w}");
             }
             if cfg.strategy.allow_live {
-                tracing::warn!(
-                    "⚠ 实盘已开放（allow_live = true）。实盘路径从未在真实交易所上跑过；预检、确认语、kill 都在{}，请用你输得起的小额",
-                    if cfg.strategy.require_probation { "，试用期钳制也在" } else { "；但试用期已关闭（require_probation = false）：Bot 第一天就按模板的层数和单笔额跑" }
-                );
+                tracing::warn!("⚠ 实盘已开放（allow_live = true）。实盘路径从未在真实交易所上跑过；预检、确认语、kill 都在，请用你输得起的小额");
             }
             // 对外告警要在 `start_all` 之前接上：恢复 Bot 时产生的告警才不会漏
             match telegram.clone() {

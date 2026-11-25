@@ -68,7 +68,7 @@ pub struct CreateReq {
     pairs: Vec<CreatePair>,
     from_ms: i64,
     to_ms: i64,
-    /// `e1`（默认）/ `e3`。回测可以用 E3（做市）——实盘不行
+    /// `e1`（默认）
     algo: Option<String>,
     first_leg: Option<String>,
     paper: Option<PaperCfg>,
@@ -87,8 +87,8 @@ pub struct CreatePair {
 pub async fn create(State(st): State<ApiState>, ConnectInfo(remote): Remote, ApiJson(req): ApiJson<CreateReq>) -> ApiResult<(StatusCode, Json<Value>)> {
     let rt = runtime(&st)?;
     let algo = req.algo.unwrap_or_else(|| "e1".into());
-    if !matches!(algo.as_str(), "e1" | "e3") {
-        return Err(ApiError::unprocessable("invalid_backtest", "算法只能是 e1 或 e3"));
+    if algo != "e1" {
+        return Err(ApiError::unprocessable("invalid_backtest", "仅支持 E1 吃单对冲回测"));
     }
     let first_leg = req.first_leg.unwrap_or_else(|| "hyperliquid".into());
     if !matches!(first_leg.as_str(), "hyperliquid" | "lighter" | "auto") {
@@ -120,9 +120,13 @@ pub async fn create(State(st): State<ApiState>, ConnectInfo(remote): Remote, Api
 /// 单个作业：带报告、当时的参数快照
 pub async fn get_one(State(st): State<ApiState>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
     let job = db(&st, move |s| s.get_backtest_job(id)).await?.ok_or_else(|| ApiError::not_found("回测作业不存在"))?;
-    let report: Value = job.report_json.as_deref().and_then(|r| serde_json::from_str(r).ok()).unwrap_or(Value::Null);
-    let params: Value = serde_json::from_str(&job.params_json).unwrap_or(Value::Null);
-    let mut out = serde_json::to_value(job_out(st.runtime.as_ref(), job)).map_err(|e| ApiError::internal(e.to_string()))?;
+    let row = job_out(st.runtime.as_ref(), job);
+    if row.config.get("algo").is_some_and(|algo| !algo.is_null() && algo != "e1") {
+        return Err(ApiError::not_found("回测作业不存在"));
+    }
+    let report: Value = row.job.report_json.as_deref().and_then(|r| serde_json::from_str(r).ok()).unwrap_or(Value::Null);
+    let params: Value = serde_json::from_str(&row.job.params_json).unwrap_or(Value::Null);
+    let mut out = serde_json::to_value(row).map_err(|e| ApiError::internal(e.to_string()))?;
     out["report"] = report;
     out["params"] = params;
     Ok(Json(out))

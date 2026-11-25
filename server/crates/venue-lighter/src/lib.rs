@@ -6,7 +6,7 @@
 pub mod signer;
 pub mod trade;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use moi_core::{CtxUpdate, FeedCmd, Level, LinkState, Payload, Px, Qty, PAIR_NONE};
 use moi_venue_api::{backoff, FeedCtl};
 use futures_util::{SinkExt, StreamExt};
@@ -239,7 +239,7 @@ pub async fn run_feed(cfg: LtFeedCfg, ctl: FeedCtl, mut cmds: mpsc::UnboundedRec
         let started = std::time::Instant::now();
         match session(&cfg, &ctl, &mut cmds).await {
             Ok(()) => tracing::warn!("Lighter WS 正常结束，准备重连"),
-            Err(e) => tracing::warn!("Lighter WS 断开: {e:#}"),
+            Err(e) => tracing::warn!(attempt, session_ms = started.elapsed().as_millis() as u64, "Lighter WS 断开: {e:#}"),
         }
         ctl.stats.connected.store(false, Ordering::Relaxed);
         ctl.stats.reconnects.fetch_add(1, Ordering::Relaxed);
@@ -257,9 +257,7 @@ fn sub_msg(kind: &str, channel: &str) -> Message {
 }
 
 async fn session(cfg: &LtFeedCfg, ctl: &FeedCtl, cmds: &mut mpsc::UnboundedReceiver<FeedCmd>) -> Result<()> {
-    let ws = tokio::time::timeout(Duration::from_secs(10), moi_venue_api::ws_connect(&cfg.ws_url))
-        .await
-        .context("连接超时")??;
+    let ws = moi_venue_api::ws_connect(&cfg.ws_url).await?;
     let (mut tx, mut rx) = ws.split();
     let by_market: HashMap<u32, u16> = cfg.markets.iter().copied().collect();
     let by_pair: HashMap<u16, u32> = cfg.markets.iter().map(|(m, p)| (*p, *m)).collect();

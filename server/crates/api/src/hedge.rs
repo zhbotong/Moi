@@ -106,8 +106,6 @@ pub struct PreviewReq {
     paper: Option<PaperCfg>,
     #[serde(default)]
     live: Option<PreviewLive>,
-    #[serde(default)]
-    bot_id: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -178,12 +176,6 @@ pub async fn preview(State(st): State<ApiState>, ApiJson(req): ApiJson<PreviewRe
     };
     let mut limits = st.runtime.as_ref().map_or_else(Default::default, |rt| rt.risk_state().limits);
     let live_cfg = st.runtime.as_ref().map(|rt| rt.live_cfg());
-    let probation = if is_live && live_cfg.as_ref().is_some_and(|c| c.require_probation) {
-        match req.bot_id {
-            Some(id) => db(&st, move |s| s.get_bot_live(id)).await?.is_none_or(|r| r.probation_cleared_at.is_none()),
-            None => true,
-        }
-    } else { false };
     if is_live {
         if let Some(c) = &live_cfg {
             if c.max_total_notional_usd > 0.0 { limits.max_total_notional_usd = limits.max_total_notional_usd.min(c.max_total_notional_usd); }
@@ -191,8 +183,7 @@ pub async fn preview(State(st): State<ApiState>, ApiJson(req): ApiJson<PreviewRe
     }
     let risk = Risk::new(limits);
     let hp = &params.hedge;
-    let mut sizing_cfg = req.hedge.clone();
-    if probation { if let Some(c) = &live_cfg { sizing_cfg.max_leg_usd = sizing_cfg.max_leg_usd.min(c.probation_u_usd); } }
+    let sizing_cfg = req.hedge.clone();
     let (margin_hl, margin_lt, basis) = if let Some(live) = req.live {
         let (hl, lt) = db(&st, move |s| Ok((s.get_account(live.hl_account_id)?, s.get_account(live.lt_account_id)?))).await?;
         let hl = hl.ok_or_else(|| ApiError::unprocessable("unknown_account", "Hyperliquid 账户不存在"))?;
@@ -289,7 +280,7 @@ pub async fn preview(State(st): State<ApiState>, ApiJson(req): ApiJson<PreviewRe
         }
         rows.push(row);
     }
-    Ok(Json(json!({ "cfg_error": cfg_error, "equity_usd": eq, "equity_hl": margin_hl.equity_usd, "equity_lt": margin_lt.equity_usd, "basis": basis, "probation": probation, "global_max_leg_leverage": risk.limits.max_leg_leverage, "rows": rows })))
+    Ok(Json(json!({ "cfg_error": cfg_error, "equity_usd": eq, "equity_hl": margin_hl.equity_usd, "equity_lt": margin_lt.equity_usd, "basis": basis, "global_max_leg_leverage": risk.limits.max_leg_leverage, "rows": rows })))
 }
 
 #[cfg(test)]

@@ -16,23 +16,30 @@ pub use moi_core::LighterTier;
 /// 这张表同时喂给成本模型（开仓阈值）、平仓盈亏估计、纸面 / 回测的成交手续费和实盘网关的手续费记账，
 /// 所以改了它，信号、纸面盈亏和回测结果都会跟着变。实盘网关在启动时读一次，因此这些参数需要重启 Bot 才生效。
 /// 缺的字段（旧模板、旧回测快照）取默认值，行为和以前硬编码的完全一样。
+/// 旧模板中的 maker 费率仍可读入供通用撮合模型使用，模板只输出可配置的吃单费率。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FeeTable {
     /// Hyperliquid HIP-3 dex、growth mode 市场
+    #[serde(skip_serializing)]
     pub hl_growth_maker_bp: f64,
     pub hl_growth_taker_bp: f64,
     /// Hyperliquid HIP-3 dex、非 growth 市场
+    #[serde(skip_serializing)]
     pub hl_hip3_maker_bp: f64,
     pub hl_hip3_taker_bp: f64,
     /// Hyperliquid 主 dex（原生永续，BTC / ETH…）。没有 growth 模式
+    #[serde(skip_serializing)]
     pub hl_main_maker_bp: f64,
     pub hl_main_taker_bp: f64,
     /// Lighter 三个账户档位
+    #[serde(skip_serializing)]
     pub lt_standard_maker_bp: f64,
     pub lt_standard_taker_bp: f64,
+    #[serde(skip_serializing)]
     pub lt_plus_maker_bp: f64,
     pub lt_plus_taker_bp: f64,
+    #[serde(skip_serializing)]
     pub lt_premium_maker_bp: f64,
     pub lt_premium_taker_bp: f64,
 }
@@ -115,8 +122,6 @@ pub struct Params {
     /// 对冲失败概率与损失（bp）
     pub p_fail: f64,
     pub l_fail_bp: f64,
-    /// 挂单逆向选择起步值（bp，仅 E3/E3b）
-    pub a_sel_bp: f64,
     /// 资金费折扣：净收入为正 / 为负
     pub eta_pos: f64,
     pub eta_neg: f64,
@@ -169,7 +174,6 @@ impl Default for Params {
             tau_s: 1.5,
             p_fail: 0.005,
             l_fail_bp: 30.0,
-            a_sel_bp: 1.5,
             eta_pos: 0.5,
             eta_neg: 1.0,
             h_hold: 2.0,

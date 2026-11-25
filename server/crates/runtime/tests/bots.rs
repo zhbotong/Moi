@@ -266,3 +266,33 @@ async fn a_pair_marked_unhealthy_in_the_catalog_is_disabled_for_running_bots() {
     assert!(rt.disable_unhealthy_pairs().await.is_empty());
     rt.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bot_sizing_survives_template_and_global_risk_updates_and_restart() {
+    let (store, rt, _mock, base) = env().await;
+    let (sid, bid) = {
+        let mut s = store.lock();
+        let pair = make_pair(&mut s, &base, "io:NVDA", 15);
+        let sid = fast_strategy(&mut s, "template");
+        let bid = make_bot(&mut s, "sized", sid, &[pair]);
+        s.update_bot(bid, &moi_store::BotPatch { sizing_json: Some(r#"{"leverage":5,"max_order_usd":100,"max_position_usd":300}"#.into()), ..Default::default() }, 1).unwrap();
+        (sid, bid)
+    };
+    rt.start_bot(bid).await.unwrap();
+    let s = bot_when(&rt, bid, "Bot 独立金额", 15, |s| s.pairs.first().is_some_and(|p| p.view.notional_usd > 90.0)).await;
+    assert!(s.pairs[0].view.notional_usd <= 100.01);
+    let mut params = moi_trader::hotparams::ParamSet::template();
+    params.strategy.u_usd = 5000.0;
+    params.trade.size_grid_max = 8;
+    rt.on_params_applied(sid, 2, params);
+    let s = bot_when(&rt, bid, "模板更新", 15, |s| s.version == 2).await;
+    assert!(s.pairs[0].view.notional_usd <= 100.01, "模板不能覆盖 Bot 金额");
+    let mut risk = rt.risk_state().limits;
+    risk.max_total_notional_usd = 100_000.0;
+    rt.on_risk_applied(risk, 2);
+    rt.stop_bot(bid, false).await.unwrap();
+    rt.start_bot(bid).await.unwrap();
+    let s = bot_when(&rt, bid, "重启仍用 Bot 金额", 15, |s| s.pairs.first().is_some_and(|p| p.view.notional_usd > 90.0)).await;
+    assert!(s.pairs[0].view.notional_usd <= 100.01);
+    rt.shutdown();
+}

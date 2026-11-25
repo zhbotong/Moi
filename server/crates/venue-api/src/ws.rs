@@ -9,18 +9,31 @@
 use anyhow::{bail, Context, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use std::time::Duration;
+use tokio::time::{timeout_at, Instant};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 /// 连接 WebSocket。TLS 握手、升级请求都和 `connect_async` 一样，只是底层 TCP 可能先经过代理隧道。
 pub async fn ws_connect(url: &str) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
+    ws_connect_before(url, Instant::now() + Duration::from_secs(10)).await
+}
+
+async fn ws_connect_before(url: &str, deadline: Instant) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
     let (tls, host, port) = split_url(url)?;
     let proxy = proxy_for(tls, &host, &|k| std::env::var(k).ok());
     let tcp = match proxy {
-        Some(p) => tunnel(&p, &host, port).await.with_context(|| format!("经代理 {p} 连接 {host}:{port} 失败"))?,
-        None => TcpStream::connect((host.as_str(), port)).await.with_context(|| format!("连接 {host}:{port} 失败"))?,
+        Some(p) => timeout_at(deadline, tunnel(&p, &host, port)).await.context("代理隧道建连超时")?
+            .with_context(|| format!("经代理 {p} 连接 {host}:{port} 失败"))?,
+        None => {
+            let addresses = timeout_at(deadline, tokio::net::lookup_host((host.as_str(), port))).await
+                .context("WebSocket DNS 查询超时")?.context("WebSocket DNS 查询失败")?.collect::<Vec<_>>();
+            timeout_at(deadline, TcpStream::connect(addresses.as_slice())).await
+                .context("WebSocket TCP 建连超时")?.with_context(|| format!("WebSocket TCP 连接 {host}:{port} 失败"))?
+        },
     };
     let _ = tcp.set_nodelay(true);
-    let (ws, _) = tokio_tungstenite::client_async_tls_with_config(url, tcp, None, None).await?;
+    let (ws, _) = timeout_at(deadline, tokio_tungstenite::client_async_tls_with_config(url, tcp, None, None)).await
+        .context("WebSocket TLS/升级握手超时")?.context("WebSocket TLS/升级握手失败")?;
     Ok(ws)
 }
 
@@ -118,6 +131,19 @@ mod tests {
         assert_eq!(split_url("wss://[::1]:9/ws").unwrap(), (true, "::1".into(), 9));
         assert!(split_url("https://x/ws").is_err());
         assert!(split_url("wss:///ws").is_err());
+    }
+
+    #[tokio::test]
+    async fn stalled_upgrade_reports_the_stage_within_the_shared_deadline() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+        let peer = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let err = ws_connect_before(&url, Instant::now() + Duration::from_millis(100)).await.unwrap_err();
+        peer.abort();
+        assert!(err.to_string().contains("TLS/升级握手超时"), "{err:#}");
     }
 
     #[test]

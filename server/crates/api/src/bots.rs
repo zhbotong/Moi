@@ -117,6 +117,7 @@ pub struct BotOut {
     #[serde(flatten)]
     row: BotRow,
     paper: Value,
+    sizing: Option<moi_trader::BotSizing>,
     /// 策略类型：`spread` 价差套利 / `hedge` 跨所对冲（跟着模板走）
     kind: String,
     /// 跨所对冲的配置（价差套利为 None）
@@ -136,9 +137,6 @@ pub struct BotOut {
 #[derive(Serialize)]
 pub struct LiveInfo {
     config: moi_store::BotLiveRow,
-    probation: crate::live::Probation,
-    /// 第一次纸面启动距今多少天（实盘预检要看）
-    paper_days: Option<f64>,
     /// 运行中的实盘状态（流是否连着、启动对账结果、做过的钳制）
     status: Option<moi_runtime::LiveStatus>,
     /// 库里保存的未平 lot 个数（> 0 = 交易所上有对应的真实持仓，这时不能改匹配对、不能删、不能切回纸面）
@@ -180,12 +178,11 @@ struct Loaded {
     pairs: Vec<PairView>,
     strategies: Vec<moi_store::StrategyRow>,
     lives: Vec<moi_store::BotLiveRow>,
-    paper_starts: Vec<(String, String)>,
     lot_counts: Vec<(i64, usize)>,
 }
 
 async fn load_all(st: &ApiState) -> ApiResult<Loaded> {
-    db(st, |s| Ok(Loaded { bots: s.list_bots()?, bot_pairs: s.all_bot_pairs()?, pairs: s.list_pairs()?, strategies: s.list_strategies(true)?, lives: s.list_bot_lives()?, paper_starts: s.settings_with_prefix("paper_first_start:")?, lot_counts: s.bot_lot_counts()? })).await
+    db(st, |s| Ok(Loaded { bots: s.list_bots()?, bot_pairs: s.all_bot_pairs()?, pairs: s.list_pairs()?, strategies: s.list_strategies(true)?, lives: s.list_bot_lives()?, lot_counts: s.bot_lot_counts()? })).await
 }
 
 fn bot_out(st: &ApiState, l: &Loaded, row: BotRow) -> BotOut {
@@ -216,6 +213,7 @@ fn bot_out(st: &ApiState, l: &Loaded, row: BotRow) -> BotOut {
     };
     let strat = l.strategies.iter().find(|s| s.id == row.strategy_id);
     BotOut {
+        sizing: serde_json::from_str(&row.sizing_json).ok(),
         paper: serde_json::from_str(&row.paper_cfg_json).unwrap_or(Value::Null),
         kind: if row.hedge_cfg_json.trim().is_empty() { "spread".into() } else { "hedge".into() },
         hedge: (!row.hedge_cfg_json.trim().is_empty()).then(|| serde_json::from_str(&row.hedge_cfg_json).unwrap_or(Value::Null)),
@@ -226,9 +224,7 @@ fn bot_out(st: &ApiState, l: &Loaded, row: BotRow) -> BotOut {
         stopping: st.runtime.as_ref().is_some_and(|rt| rt.bot_stopping(row.id)),
         summary: snap.as_deref().filter(|s| s.state != "stopped").map(summary_of),
         live: l.lives.iter().find(|x| x.bot_id == row.id).map(|cfg| LiveInfo {
-            probation: crate::live::probation_of(&st.runtime.as_ref().map_or_else(Default::default, |rt| rt.live_cfg()), cfg, now()),
             config: cfg.clone(),
-            paper_days: l.paper_starts.iter().find(|(k, _)| *k == format!("paper_first_start:{}", row.id)).and_then(|(_, v)| v.parse::<i64>().ok()).map(|t| (now() - t).max(0) as f64 / 86_400_000.0),
             status: snap.as_deref().and_then(|s| s.live.clone()),
             open_lots: l.lot_counts.iter().find(|(b, _)| *b == row.id).map_or(0, |(_, n)| *n),
         }),
@@ -281,6 +277,8 @@ pub struct CreateReq {
     pairs: Vec<PairReq>,
     #[serde(default)]
     paper: Option<PaperCfg>,
+    #[serde(default)]
+    sizing: Option<moi_trader::BotSizing>,
     /// 跨所对冲的配置：模板是对冲类型时必填，价差模板不能给
     #[serde(default)]
     hedge: Option<HedgeCfg>,
@@ -296,10 +294,10 @@ fn hl() -> String {
 }
 
 fn check_algo(a: &str) -> ApiResult<()> {
-    if matches!(a, "e1" | "e3") {
+    if a == "e1" {
         Ok(())
     } else {
-        Err(ApiError::bad_request("invalid_algo", "算法只能是 e1（吃单对冲）或 e3（HL 挂单 + Lighter 吃单）"))
+        Err(ApiError::bad_request("invalid_algo", "仅支持 E1 吃单对冲"))
     }
 }
 fn check_first_leg(a: &str) -> ApiResult<()> {
@@ -351,17 +349,14 @@ fn check_hedge_order_min(h: &HedgeCfg, pairs: &[BotPairInput], all: &[PairView])
     Ok(())
 }
 
-/// 模式：`live` 要过配置闸门，并且只允许 E1
-fn check_mode(st: &ApiState, mode: &str, algo: &str) -> ApiResult<()> {
+/// 模式：`live` 要过配置闸门
+fn check_mode(st: &ApiState, mode: &str) -> ApiResult<()> {
     match mode {
         "paper" => Ok(()),
         "live" => {
             let allowed = st.runtime.as_ref().is_some_and(|rt| rt.live_cfg().allow);
             if !allowed {
                 return Err(bot_err(BotError::LiveNotAllowed));
-            }
-            if algo != "e1" {
-                return Err(ApiError::unprocessable("live_algo_not_allowed", "实盘只允许 E1（吃单）：E3（做市）只能在纸面和回测里用"));
             }
             Ok(())
         }
@@ -413,10 +408,15 @@ fn check_paper(p: &PaperCfg) -> ApiResult<String> {
     serde_json::to_string(p).map_err(|_| ApiError::internal("序列化纸面参数失败"))
 }
 
-pub async fn create(State(st): State<ApiState>, ConnectInfo(remote): Remote, ApiJson(req): ApiJson<CreateReq>) -> ApiResult<Json<BotOut>> {
+pub async fn create(State(st): State<ApiState>, ConnectInfo(remote): Remote, ApiJson(mut req): ApiJson<CreateReq>) -> ApiResult<Json<BotOut>> {
+    if let Some(h) = &req.hedge { h.validate().map_err(|e| ApiError::unprocessable("invalid_hedge", e))?; }
+    let sizing = req.sizing.clone().unwrap_or_else(|| req.hedge.as_ref().map_or_else(Default::default, |h| moi_trader::BotSizing {
+        leverage: h.leverage.floor() as u32, max_order_usd: 500.0_f64.min(h.max_leg_usd), max_position_usd: h.max_leg_usd,
+    }));
+    sizing.validate().map_err(|e| ApiError::unprocessable("invalid_sizing", e))?;
     let name = model::check_label(&req.name)?;
     let note = model::check_notes(&req.note)?;
-    check_mode(&st, &req.mode, &req.algo)?;
+    check_mode(&st, &req.mode)?;
     check_algo(&req.algo)?;
     check_first_leg(&req.first_leg)?;
     let paper_json = check_paper(&req.paper.clone().unwrap_or_default())?;
@@ -425,9 +425,8 @@ pub async fn create(State(st): State<ApiState>, ConnectInfo(remote): Remote, Api
     if strategy.archived {
         return Err(ApiError::unprocessable("strategy_archived", format!("策略模板「{}」已归档，先取消归档", strategy.name)));
     }
-    if strategy.kind == "hedge" && req.algo != "e1" {
-        return Err(ApiError::unprocessable("hedge_algo", "跨所对冲的每一片固定用 E1（两所吃单）"));
-    }
+    check_hedge(&strategy.kind, &req.mode, req.hedge.as_ref())?;
+    if let Some(h) = &mut req.hedge { h.leverage = sizing.leverage as f64; h.max_leg_usd = sizing.max_position_usd; }
     let hedge_json = check_hedge(&strategy.kind, &req.mode, req.hedge.as_ref())?;
     let all = db(&st, |s| s.list_pairs()).await?;
     let mut pairs = check_pairs(&req.pairs, &all)?;
@@ -435,7 +434,8 @@ pub async fn create(State(st): State<ApiState>, ConnectInfo(remote): Remote, Api
         force_continuous(&mut pairs);
         if let Some(h) = &req.hedge { check_hedge_order_min(h, &pairs, &all)?; }
     }
-    let nb = NewBot { name: name.clone(), note, strategy_id: sid, mode: req.mode, algo: req.algo, first_leg: req.first_leg, paper_cfg_json: paper_json, hedge_cfg_json: hedge_json };
+    let sizing_json = serde_json::to_string(&sizing).map_err(|_| ApiError::internal("仓位配置序列化失败"))?;
+    let nb = NewBot { name: name.clone(), note, strategy_id: sid, mode: req.mode, algo: req.algo, first_leg: req.first_leg, paper_cfg_json: paper_json, hedge_cfg_json: hedge_json, sizing_json };
     let row = db(&st, move |s| s.create_bot(&nb, &pairs, now())).await?;
     audit(&st, remote, "bot.create", &name, &format!("id={} {}", row.id, if row.mode == "live" { "实盘" } else { "纸面" })).await;
     Ok(Json(load_one(&st, row.id).await?))
@@ -451,18 +451,36 @@ pub struct PatchReq {
     algo: Option<String>,
     first_leg: Option<String>,
     paper: Option<PaperCfg>,
+    sizing: Option<moi_trader::BotSizing>,
     pairs: Option<Vec<PairReq>>,
     /// 跨所对冲的配置（只有对冲 Bot 能改）
     hedge: Option<HedgeCfg>,
 }
 
-pub async fn patch(State(st): State<ApiState>, ConnectInfo(remote): Remote, Path(id): Path<i64>, ApiJson(req): ApiJson<PatchReq>) -> ApiResult<Json<BotOut>> {
+pub async fn patch(State(st): State<ApiState>, ConnectInfo(remote): Remote, Path(id): Path<i64>, ApiJson(mut req): ApiJson<PatchReq>) -> ApiResult<Json<BotOut>> {
     let before = load_one(&st, id).await?;
     if st.runtime.as_ref().is_some_and(|rt| rt.bot_running(id)) {
         return Err(ApiError::conflict("bot_running", "Bot 正在运行，先停止再改配置"));
     }
+    // 兼容旧客户端：对冲配置里的仓位字段写入新的 Bot 配置，保持一个生效来源。
+    if req.sizing.is_none() && before.kind == "hedge" {
+        if let Some(h) = &req.hedge {
+            h.validate().map_err(|e| ApiError::unprocessable("invalid_hedge", e))?;
+            req.sizing = Some(moi_trader::BotSizing {
+                leverage: h.leverage.floor() as u32,
+                max_order_usd: before.sizing.as_ref().map_or(500.0, |s| s.max_order_usd).min(h.max_leg_usd),
+                max_position_usd: h.max_leg_usd,
+            });
+        }
+    }
     let mut changed = Vec::new();
     let mut patch = BotPatch::default();
+    if let Some(sizing) = &req.sizing {
+        sizing.validate().map_err(|e| ApiError::unprocessable("invalid_sizing", e))?;
+        if before.sizing.as_ref() != Some(sizing) { require_no_open_lots(&st, id, "改仓位配置").await?; }
+        patch.sizing_json = Some(serde_json::to_string(sizing).map_err(|_| ApiError::internal("仓位配置序列化失败"))?);
+        changed.push("sizing");
+    }
     if let Some(n) = &req.name {
         patch.name = Some(model::check_label(n)?);
         changed.push("name");
@@ -471,6 +489,13 @@ pub async fn patch(State(st): State<ApiState>, ConnectInfo(remote): Remote, Path
         patch.note = Some(model::check_notes(n)?);
     }
     let is_hedge = before.kind == "hedge";
+    if is_hedge {
+        if req.sizing.is_some() && req.hedge.is_none() { req.hedge = before.hedge.as_ref().and_then(|h| serde_json::from_value(h.clone()).ok()); }
+        if let Some(h) = &mut req.hedge {
+            h.validate().map_err(|e| ApiError::unprocessable("invalid_hedge", e))?;
+            if let Some(s) = req.sizing.as_ref().or(before.sizing.as_ref()) { h.leverage = s.leverage as f64; h.max_leg_usd = s.max_position_usd; }
+        }
+    }
     if let Some(sid) = req.strategy_id {
         let strategy = db(&st, move |s| s.get_strategy(sid)).await?.ok_or_else(|| ApiError::unprocessable("unknown_strategy", "策略模板不存在"))?;
         if strategy.archived {
@@ -496,11 +521,6 @@ pub async fn patch(State(st): State<ApiState>, ConnectInfo(remote): Remote, Path
     }
     if let Some(a) = &req.algo {
         check_algo(a)?;
-        if is_hedge && a != "e1" { return Err(ApiError::unprocessable("hedge_algo", "跨所对冲的每一片固定用 E1（两所吃单）")); }
-        // 实盘 Bot 不能改成 E3
-        if before.row.mode == "live" && a != "e1" && req.mode.as_deref() != Some("paper") {
-            return Err(ApiError::unprocessable("live_algo_not_allowed", "实盘只允许 E1（吃单）：先把模式切回纸面，再改成 E3"));
-        }
         patch.algo = Some(a.clone());
         changed.push("algo");
     }
@@ -512,8 +532,7 @@ pub async fn patch(State(st): State<ApiState>, ConnectInfo(remote): Remote, Path
         require_no_open_lots(&st, id, "切回纸面").await?;
     }
     if let Some(m) = &new_mode {
-        let algo = req.algo.clone().unwrap_or_else(|| before.row.algo.clone());
-        check_mode(&st, m, &algo)?;
+        check_mode(&st, m)?;
         changed.push("mode");
     }
     if let Some(a) = &req.first_leg {

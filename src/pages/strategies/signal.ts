@@ -1,9 +1,10 @@
 import type { Check, PairSignal } from './types';
 
-/** 检查项的中文名。前十项是“硬性准入”（任何一项不过就不会开仓），后四项是按方向的“有没有机会” */
+/** 检查项的中文名。方向性检查只有末尾的四项。 */
 export const CHECK_LABEL: Record<string, string> = {
   LINK: '行情连接',
   FRESH_A: 'Hyperliquid 行情新鲜度',
+  DEPTH_A_FRESH: 'Hyperliquid 整本盘口新鲜度',
   FRESH_B: 'Lighter 行情新鲜度',
   BOOK: '订单簿',
   ORACLE: '预言机 / 指数价',
@@ -19,7 +20,7 @@ export const CHECK_LABEL: Record<string, string> = {
   'EDGE−': '边际（买 HL 卖 Lighter）',
 };
 
-export const isDirectional = (c: Check) => /^(DEPTH|EDGE)/.test(c.code);
+export const isDirectional = (c: Check) => /^(DEPTH|EDGE)[+−]$/.test(c.code);
 
 export type ChipTone = 'good' | 'warn' | 'bad' | 'neutral';
 

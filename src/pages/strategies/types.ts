@@ -127,7 +127,6 @@ export interface CostBreakdown {
   s_exit: number;
   l_lat: number;
   r_fail: number;
-  a_sel: number;
   carry: number;
   m_min: number;
   total: number;
@@ -138,7 +137,6 @@ export interface DirView {
   margin_bp: number | null;
   s_exit_bp: number | null;
   cost: CostBreakdown | null;
-  cost_e3_total_bp: number | null;
   /** 分层阈值 E_0 … E_{K-1}（已含时段倍数） */
   thresholds_bp: number[];
   layers_open: number;
@@ -265,14 +263,8 @@ export interface AlertChannel {
 export interface LiveCfg {
   allow: boolean;
   max_total_notional_usd?: number;
-  /** 是否启用试用期（false = 实盘 Bot 不再被钳到 1 层 / 小额） */
-  require_probation?: boolean;
-  probation_u_usd?: number;
-  require_paper_days?: number;
   /** 武装时是否要输入口令 */
   secret_required?: boolean;
-  probation_round_trips?: number;
-  probation_hours?: number;
 }
 
 export interface RecorderStatus {
@@ -308,11 +300,11 @@ export function nestPatch(entries: [string, unknown][]): Record<string, unknown>
 
 export const GROUP_HINT: Record<string, string> = {
   signal: '决定一个价差机会值不值得开：规模、层数、成本项的取值',
-  fees: '两家交易所的手续费（bp，每笔每边，maker 填负数 = 返佣）。要按自己账户的真实费率填：它进开仓阈值、纸面和回测的成交手续费。改了要重启 Bot 才生效',
+  fees: '两家交易所的吃单手续费（bp，每笔每边）。要按自己账户的真实费率填：它进开仓阈值、纸面和回测的成交手续费。改了要重启 Bot 才生效',
   estimator: '价差中枢 μ 与波动 σ 的估计器。改了要重建状态，所以只在重启后生效',
   gates: '行情是否可信、能不能开仓的准入条件',
   exit: '什么时候平仓：止盈目标、时间止损、资金费推迟',
-  exec: '怎么下单、怎么对冲：超时、滑点、E3 挂单',
+  exec: '怎么下单、怎么对冲：超时和滑点',
   guard: '对冲守护：净敞口超过零头并持续一段时间后介入补腿或回滚',
   risk: '对所有 Bot 合计生效：名义额、净 Delta、保证金线、止损、亏损熔断',
 };

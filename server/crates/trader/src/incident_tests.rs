@@ -1,0 +1,463 @@
+//! 2026-11-13 实盘事故：已成交后的滞后持仓、外部交易、尾仓及无成交依据的平账。
+use super::*;
+use moi_accounts::FirstLeg;
+use moi_core::trade::{ClientId, OrderEventKind};
+use moi_core::{Event, Level, LinkState, PairCfg, Payload, Px};
+use moi_strategy::{Calendar, LighterTier, PairMeta, Params};
+
+const T: i64 = 1_794_589_869_558;
+
+fn setup() -> (Trader, Engine) { setup_steps("0.0001", 4, 4) }
+
+#[test]
+fn take_profit_reserves_both_legs_costs_but_stop_remains_available() {
+    let (mut t, e) = setup();
+    let id = lot(&mut t, 1.0);
+    positions(&mut t, 1.0, -1.0, T);
+    let mut out = vec![];
+    assert!(!t.start_close_qty(id, "take-profit", None, 3.0, T, &e, &mut out), "small apparent profit cannot fund a 15bp hedge budget");
+    assert!(out.is_empty());
+    assert!(!t.start_close_qty(id, "take-profit", None, 3.0, T + 200, &e, &mut out));
+    assert_eq!(t.drain_events().iter().filter(|e| matches!(e, TradeEvent::Execution(v) if v["stage"] == "close_budget_blocked")).count(), 1);
+    assert!(t.start_close_qty(id, "stop", None, 40.0, T, &e, &mut out));
+    assert!(out.iter().any(|c| matches!(c, Command::Place(r) if r.reduce_only)));
+}
+
+#[test]
+fn a_take_profit_lead_fill_is_hedged_even_after_its_budget_is_exhausted() {
+    let (mut t, mut e) = setup();
+    let id = t.port.open_lot(OpenFill { lane:LaneId(0), pair:0, dir:Dir::Minus, layer:0,
+        qty:Qty::from_f64(1.0), px_a:845.0, px_b:855.0, fees_usd:0.1,
+        ts:T-60_000, expected_margin_bp:100.0, mu_bp:0.0 });
+    positions(&mut t, 1.0, -1.0, T);
+    let mut out = vec![];
+    assert!(t.start_close_qty(id, "take-profit", None, 3.0, T, &e, &mut out));
+    let lead = out.iter().find_map(|c| if let Command::Place(r)=c {Some(r.cid)} else {None}).unwrap();
+    e.on_event(&Event { ts_mono_ns:0, ts_wall_ms:T+500, ts_exch_ms:Some(T+500), venue:Venue::Lighter, pair:0,
+        payload:Payload::BookSnapshot { bids:vec![Level {px:Px::from_f64(899.0),qty:Qty::from_f64(100.0)}],
+        asks:vec![Level {px:Px::from_f64(900.0),qty:Qty::from_f64(100.0)}], nonce:Some(2) } }, &mut vec![]);
+    let hedge = fill(&mut t, &e, lead, 1.0, 849.99, 0.1, T+500);
+    let req = hedge.iter().find_map(|c| if let Command::Place(r)=c {Some(r)} else {None}).expect("owned hedge must still be sent");
+    assert_eq!(req.venue, Venue::Lighter);
+    assert_eq!(req.qty, Qty::from_f64(1.0));
+    assert!(req.reduce_only && req.limit_px.to_f64() >= 900.0);
+    fill(&mut t, &e, req.cid, 1.0, 900.0, 0.2, T+1000);
+    assert_eq!(t.port.lot_count(), 0);
+    let closed = t.port.closed().next().unwrap();
+    assert!((closed.net_usd - (849.99 - 845.0 + 855.0 - 900.0 - 0.4)).abs() < 1e-8, "actual adverse fill is accounted, never hidden");
+}
+
+#[test]
+fn take_profit_carries_a_previous_partial_closes_loss_into_the_remaining_budget() {
+    let (_, e) = setup();
+    let mut p = Portfolio::new();
+    let id = p.open_lot(OpenFill { lane:LaneId(0), pair:0, dir:Dir::Minus, layer:0,
+        qty:Qty::from_f64(2.0), px_a:845.0, px_b:855.0, fees_usd:0.2,
+        ts:T-60_000, expected_margin_bp:100.0, mu_bp:0.0 });
+    p.close_fill(id, Qty::from_f64(1.0), 840.0, 851.0, 0.1, T-100, "take-profit");
+    let (bound, trace) = execution_policy::profit_limit(&TradeParams::default(), p.lot(id).unwrap(), &e,
+        Venue::Hyperliquid, Qty::from_f64(1.0), 840.0, T).unwrap();
+    assert!(trace["carried_shortfall_usd"].as_f64().unwrap() > 1.2);
+    let second = trace["second_price_bound"].as_f64().unwrap();
+    let fees = e.pair_fees(0);
+    let close_fee = (bound.to_f64()*fees.0.taker_bp + second*fees.1.taker_bp)/1e4;
+    let closed = p.close_fill(id, Qty::from_f64(1.0), bound.to_f64(), second, close_fee, T, "take-profit").unwrap();
+    assert!(closed.net_usd >= 0.17 - 1e-8, "{closed:?}");
+}
+
+#[test]
+fn take_profit_budget_handles_both_directions_venues_and_partial_closes() {
+    let (_, e) = setup();
+    for dir in [Dir::Plus, Dir::Minus] {
+        for first in [Venue::Hyperliquid, Venue::Lighter] {
+            let mut p = Portfolio::new();
+            let (a,b) = if dir == Dir::Plus { (855.0,845.0) } else { (845.0,855.0) };
+            let id = p.open_lot(OpenFill { lane:LaneId(0), pair:0, dir, layer:0, qty:Qty::from_f64(2.0), px_a:a, px_b:b, fees_usd:0.4, ts:T-60_000, expected_margin_bp:100.0, mu_bp:0.0 });
+            assert!(p.close_fill(id, Qty::from_f64(1.0), 850.0, 850.0, 0.2, T-100, "take-profit").is_none());
+            let l=p.lot_mut(id).unwrap(); l.funding_bp=-1.0;
+            let side=if first==Venue::Hyperliquid { dir.close_sides().0 } else { dir.close_sides().1 };
+            let normal=if side==Side::Buy { 860.0 } else { 840.0 };
+            let (limit,trace)=execution_policy::profit_limit(&TradeParams::default(),l,&e,first,l.qty,normal,T).unwrap();
+            assert!(trace["planned_net_usd"].as_f64().unwrap()+1e-8>=trace["target_usd"].as_f64().unwrap());
+            assert_eq!(trace["qty"],1.0);
+            assert!(if side==Side::Buy { limit.to_f64()<normal } else { limit.to_f64()>normal });
+        }
+    }
+}
+
+#[test]
+fn repeated_no_fill_is_paced_but_unknown_orders_and_emergency_closes_are_distinct() {
+    let (mut t,e)=setup();
+    let spec=IntentSpec { lane:LaneId(0), pair:0, dir:Dir::Minus, kind:IntentKind::Open { layer:0,expected_margin_bp:20.0,mu_bp:0.0 },qty:Qty::from_f64(1.0), first:Venue::Hyperliquid,first_limit:Px::from_f64(850.0),mode:ExecMode::Taker };
+    let mut out=vec![];
+    assert!(t.start_intent(spec.clone(),T,None,None,&mut out));
+    let cid=out.iter().find_map(|c| if let Command::Place(r)=c {Some(r.cid)} else {None}).unwrap();
+    assert!(!t.start_intent(spec.clone(),T+20_000,None,None,&mut vec![]), "unresolved order cannot be retried by elapsed time");
+    t.on_order_event(&OrderEvent { ts_ms:T+100,cid,kind:OrderEventKind::Done {reason:moi_core::trade::DoneReason::Expired} },T+100,&e,&mut vec![]);
+    assert!(!t.start_intent(spec.clone(),T+2000,None,None,&mut vec![]));
+    let retry=t.no_fill_retry.get(&execution_policy::retry_key(&spec).unwrap()).unwrap();
+    assert!(retry.permits(T+3200,&spec));
+    let mut changed=spec.clone();changed.first_limit=Px::from_f64(851.0);
+    assert!(retry.permits(T+2000,&changed));
+    let mut urgent=spec;urgent.kind=IntentKind::Close {lot:1,reason:"stop".into()};
+    assert!(execution_policy::retry_key(&urgent).is_none());
+}
+
+#[test]
+fn stale_books_cannot_submit_a_new_close_even_if_socket_is_up() {
+    let (mut t,e)=setup();
+    let id=lot(&mut t,1.0);positions(&mut t,1.0,-1.0,T);
+    assert!(!t.start_close_qty(id,"stop",None,40.0,T+4000,&e,&mut vec![]));
+    assert!(!t.port.lot(id).unwrap().closing);
+}
+
+fn setup_steps(step: &str, hl_decimals: u32, lt_decimals: u32) -> (Trader, Engine) {
+    let lane = LaneCfg {
+        id: LaneId(0), name: "live".into(), group: 0, tier: LighterTier::Standard, algo: Algo::E1,
+        first_leg: FirstLeg::Hyperliquid, enabled: true, hl_account: "a".into(), hl_signer: "s".into(),
+        lighter_l1: "l".into(), lighter_account_index: 1, bucket_hl: 0, bucket_lighter: 1,
+    };
+    let mut t = Trader::new(TradeParams::default(), vec![lane]);
+    t.set_live_truth_only();
+    let cfg = PairCfg { symbol: "SNDK".into(), hl_coin: "io:SNDK".into(), lighter_market_id: 32, enabled: true, qty_step: step.into() };
+    let mut e = Engine::new(vec![(cfg, PairMeta { qty_step: step.parse().unwrap(), hl_sz_decimals: hl_decimals, lighter_size_decimals: lt_decimals, ..Default::default() })], Params::default(), Calendar::nyse_default());
+    for venue in [Venue::Hyperliquid, Venue::Lighter] {
+        for payload in [Payload::Link(LinkState::Up), Payload::BookSnapshot {
+            bids: vec![Level { px: Px::from_f64(849.99), qty: Qty::from_f64(100.0) }],
+            asks: vec![Level { px: Px::from_f64(850.01), qty: Qty::from_f64(100.0) }], nonce: Some(1),
+        }] {
+            e.on_event(&Event { ts_mono_ns: 0, ts_wall_ms: T, ts_exch_ms: Some(T), venue, pair: 0, payload }, &mut vec![]);
+        }
+    }
+    positions(&mut t, 0.0, 0.0, T);
+    (t, e)
+}
+
+fn positions(t: &mut Trader, a: f64, b: f64, ts: i64) {
+    for (venue, size) in [(Venue::Hyperliquid, a), (Venue::Lighter, b)] {
+        t.on_position(&PositionUpdate { ts_ms: ts, lane: LaneId(0), venue, pair: 0, size: Qty::from_f64(size) });
+    }
+}
+
+fn lot(t: &mut Trader, qty: f64) -> u64 {
+    t.port.open_lot(OpenFill { lane: LaneId(0), pair: 0, dir: Dir::Minus, layer: 0,
+        qty: Qty::from_f64(qty), px_a: 849.77, px_b: 850.23, fees_usd: 0.0,
+        ts: T - 60_000, expected_margin_bp: 12.0, mu_bp: 0.0 })
+}
+
+fn fill(t: &mut Trader, e: &Engine, cid: ClientId, qty: f64, px: f64, fee: f64, ts: i64) -> Vec<Command> {
+    let mut out = vec![];
+    t.on_order_event(&OrderEvent { ts_ms: ts, cid, kind: OrderEventKind::Fill { qty: Qty::from_f64(qty), px: Px::from_f64(px), fee_usd: fee } }, ts, e, &mut out);
+    out
+}
+
+#[test]
+fn completed_lot_waits_for_positions_without_guard_or_duplicate_close() {
+    let (mut t, e) = setup();
+    let id = lot(&mut t, 3.091);
+    positions(&mut t, 3.091, 0.0, T); // Lighter 快照尚未反映已成交的空仓
+    let mut out = vec![];
+    t.run_guard(T, &e, &mut out);
+    t.run_guard(T + 800, &e, &mut out);
+    assert!(!out.iter().any(|c| matches!(c, Command::Place(_))), "{out:?}");
+    assert!(!t.start_close_qty(id, "stop", None, 40.0, T + 800, &e, &mut out));
+    t.check_consistency(T + 800, &e);
+    positions(&mut t, 3.091, -3.091, T + 1000);
+    t.check_consistency(T + 1000, &e);
+    assert!(t.start_close_qty(id, "stop", None, 40.0, T + 1000, &e, &mut out));
+    assert!(!t.lane_frozen(LaneId(0)));
+}
+
+#[test]
+fn manual_position_while_stopping_is_frozen_without_hedging_it() {
+    let (mut t, e) = setup();
+    t.control(Control::Flatten, T, &mut vec![]);
+    positions(&mut t, 0.0, 32.8586, T);
+    let mut out = vec![];
+    for now in [T, T + 800, T + 10_001] {
+        t.run_guard(now, &e, &mut out);
+        t.check_consistency(now, &e);
+    }
+    assert!(!out.iter().any(|c| matches!(c, Command::Place(_))), "{out:?}");
+    assert!(t.lane_frozen(LaneId(0)));
+    assert!(!t.stop_flat(&e, T + 10_001));
+    assert!(t.drain_events().iter().any(|e| matches!(e, TradeEvent::Alert { level: "P0", .. })));
+    // 人工处理完外部仓位后，冻结仍然阻止恢复交易，但不能阻止已经确认空仓的停止。
+    positions(&mut t, 0.0, 0.0, T + 11_000);
+    assert!(t.stop_flat(&e, T + 11_000));
+    assert!(t.auto_resume_blocker().is_some());
+}
+
+#[test]
+fn missing_positions_never_fabricate_a_closed_lot_or_profit() {
+    let (mut t, e) = setup();
+    let id = lot(&mut t, 3.091);
+    for now in [T, T + 10_001, T + 31_000] { t.on_tick(now, 1, &e, &mut vec![]); }
+    assert!(t.port.lot(id).is_some(), "未知平仓价格不能按中间价销账");
+    assert_eq!(t.port.realized_usd_total, 0.0);
+    assert_eq!(t.port.closed().count(), 0);
+    assert!(t.lane_frozen(LaneId(0)));
+}
+
+#[test]
+fn small_remainder_is_kept_closed_by_real_fills_and_required_for_stop() {
+    let (mut t, e) = setup();
+    let id = lot(&mut t, 0.5845);
+    positions(&mut t, 0.5845, -0.5845, T);
+    let mut out = vec![];
+    assert!(t.start_close_qty(id, "stop", Some(Qty::from_f64(0.5821)), 40.0, T, &e, &mut out));
+    let first = out.iter().find_map(|c| if let Command::Place(r) = c { Some(r.cid) } else { None }).unwrap();
+    let second = fill(&mut t, &e, first, 0.5821, 851.50, 0.04, T + 100);
+    let hedge = second.iter().find_map(|c| if let Command::Place(r) = c { Some(r.cid) } else { None }).unwrap();
+    fill(&mut t, &e, hedge, 0.5821, 854.48, 0.0, T + 200);
+    assert_eq!(t.port.lot(id).unwrap().qty, Qty::from_f64(0.0024));
+    assert_eq!(t.port.closed().count(), 0);
+    positions(&mut t, 0.0024, -0.0024, T + 300);
+    assert!(!t.stop_flat(&e, T + 300));
+    out.clear();
+    assert!(t.start_close_qty(id, "kill-flatten", None, 40.0, T + 2000, &e, &mut out));
+    let close = out.iter().find_map(|c| if let Command::Place(r) = c { Some(r.clone()) } else { None }).unwrap();
+    assert!(close.reduce_only);
+    assert_eq!(close.qty, Qty::from_f64(0.0024));
+    let second = fill(&mut t, &e, close.cid, 0.0024, 851.0, 0.0002, T + 2100);
+    let hedge = second.iter().find_map(|c| if let Command::Place(r) = c { Some(r.cid) } else { None }).unwrap();
+    fill(&mut t, &e, hedge, 0.0024, 853.0, 0.0, T + 2200);
+    positions(&mut t, 0.0, 0.0, T + 2300);
+    assert!(t.stop_flat(&e, T + 2300));
+    let closed = t.port.closed().next().unwrap();
+    let expected = (851.5 - 849.77 + 850.23 - 854.48) * 0.5821
+        + (851.0 - 849.77 + 850.23 - 853.0) * 0.0024 - 0.0402;
+    assert!((closed.net_usd - expected).abs() < 1e-8, "{closed:?}");
+}
+
+#[test]
+fn owned_failed_hedge_is_still_completed_by_guard() {
+    let (mut t, e) = setup();
+    let spec = IntentSpec { lane: LaneId(0), pair: 0, dir: Dir::Minus,
+        kind: IntentKind::Open { layer: 0, expected_margin_bp: 1.0, mu_bp: 0.0 }, qty: Qty::from_f64(1.0),
+        first: Venue::Hyperliquid, first_limit: Px::from_f64(850.0), mode: ExecMode::Taker };
+    let id = t.exec.start(spec, T, &mut vec![]);
+    let out = fill(&mut t, &e, ClientId { lane: 0, intent: id, leg: 0, attempt: 0 }, 1.0, 850.0, 0.1, T);
+    let cid = out.iter().find_map(|c| if let Command::Place(r) = c { Some(r.cid) } else { None }).unwrap();
+    t.on_order_event(&OrderEvent { ts_ms: T, cid, kind: OrderEventKind::Rejected { reason: "test".into() } }, T, &e, &mut vec![]);
+    positions(&mut t, 1.0, 0.0, T);
+    let mut out = vec![];
+    t.run_guard(T, &e, &mut out);
+    t.run_guard(T + 800, &e, &mut out);
+    assert!(out.iter().any(|c| matches!(c, Command::Place(r) if r.cid.intent == id && r.venue == Venue::Lighter && r.side == Side::Sell)), "{out:?}");
+}
+
+#[test]
+fn an_unknown_order_is_not_settled_as_zero_after_sixty_seconds() {
+    let (mut t, e) = setup();
+    let spec = IntentSpec { lane: LaneId(0), pair: 0, dir: Dir::Minus,
+        kind: IntentKind::Open { layer: 0, expected_margin_bp: 1.0, mu_bp: 0.0 }, qty: Qty::from_f64(1.0),
+        first: Venue::Hyperliquid, first_limit: Px::from_f64(850.0), mode: ExecMode::Taker };
+    let mut out = vec![];
+    let id = t.exec.start(spec, T, &mut out);
+    let timer = out.iter().find_map(|c| if let Command::Timer { token, .. } = c { Some(*token) } else { None }).unwrap();
+    t.on_timer(timer, T + 3000, &e, &mut vec![]);
+    t.settle_quiescent(T + 61_000, &e);
+    assert!(t.exec.intent(id).is_some(), "没有成交明细不能删除意图");
+    assert!(t.lane_frozen(LaneId(0)));
+    assert!(!t.stop_flat(&e, T + 61_000));
+    assert_eq!(t.port.realized_usd_total, 0.0);
+}
+
+#[test]
+fn a_fully_rolled_back_open_books_actual_fees_as_well_as_price_loss() {
+    let (mut t, e) = setup();
+    let spec = IntentSpec { lane: LaneId(0), pair: 0, dir: Dir::Minus,
+        kind: IntentKind::Open { layer: 0, expected_margin_bp: 1.0, mu_bp: 0.0 }, qty: Qty::from_f64(1.0),
+        first: Venue::Hyperliquid, first_limit: Px::from_f64(850.0), mode: ExecMode::Taker };
+    let id = t.exec.start(spec, T, &mut vec![]);
+    let second = fill(&mut t, &e, ClientId { lane: 0, intent: id, leg: 0, attempt: 0 }, 1.0, 850.0, 0.1, T);
+    let cid = second.iter().find_map(|c| if let Command::Place(r) = c { Some(r.cid) } else { None }).unwrap();
+    t.on_order_event(&OrderEvent { ts_ms: T, cid, kind: OrderEventKind::Rejected { reason: "test".into() } }, T, &e, &mut vec![]);
+    let cid = t.exec.place_guard(GuardOrder { lane: LaneId(0), pair: 0, venue: Venue::Hyperliquid,
+        side: Side::Sell, qty: Qty::from_f64(1.0), limit_px: Px::from_f64(849.0), reduce_only: true, attempt: 1, intent: id }, T, &mut vec![]);
+    fill(&mut t, &e, cid, 1.0, 849.0, 0.2, T + 100);
+    t.apply_settlement(id, T + 100, &e);
+    assert_eq!(t.port.lot_count(), 0);
+    assert!((t.port.realized_usd_total + 1.3).abs() < 1e-9);
+    assert!((t.risk.realized_today_usd + 1.3).abs() < 1e-9);
+}
+
+#[test]
+fn manual_trade_during_handover_must_not_be_hedged_as_bot_inventory() {
+    let (mut t, e) = setup();
+    let spec = IntentSpec { lane: LaneId(0), pair: 0, dir: Dir::Minus,
+        kind: IntentKind::Open { layer: 0, expected_margin_bp: 1.0, mu_bp: 0.0 }, qty: Qty::from_f64(1.0),
+        first: Venue::Hyperliquid, first_limit: Px::from_f64(850.0), mode: ExecMode::Taker };
+    let id = t.exec.start(spec, T, &mut vec![]);
+    let second = fill(&mut t, &e, ClientId { lane: 0, intent: id, leg: 0, attempt: 0 }, 1.0, 850.0, 0.1, T);
+    let cid = second.iter().find_map(|c| if let Command::Place(r) = c { Some(r.cid) } else { None }).unwrap();
+    t.on_order_event(&OrderEvent { ts_ms: T, cid, kind: OrderEventKind::Rejected { reason: "test".into() } }, T, &e, &mut vec![]);
+    // Bot owns 1 HL long; a manual trade adds another 2 HL long.
+    positions(&mut t, 3.0, 0.0, T);
+    let mut out = vec![];
+    t.run_guard(T, &e, &mut out);
+    t.run_guard(T + 800, &e, &mut out);
+    let guard = out.iter().find_map(|c| if let Command::Place(r) = c { Some(r) } else { None });
+    assert!(guard.is_none_or(|r| r.qty.0 <= Qty::from_f64(1.0).0), "guard must never hedge the external 2 units: {guard:?}");
+    assert!(guard.is_none(), "持仓来源不明时不能下单，即使数量不超过自己的敞口");
+    t.check_consistency(T, &e);
+    t.check_consistency(T + 10_001, &e);
+    assert!(t.lane_frozen(LaneId(0)));
+    assert!(t.exec.intent(id).is_some(), "冻结不能丢掉本 Bot 的真实成交");
+}
+
+#[test]
+fn late_fills_after_timeout_freeze_must_still_be_accounted() {
+    let (mut t, e) = setup();
+    let spec = IntentSpec { lane: LaneId(0), pair: 0, dir: Dir::Minus,
+        kind: IntentKind::Open { layer: 0, expected_margin_bp: 1.0, mu_bp: 0.0 }, qty: Qty::from_f64(1.0),
+        first: Venue::Hyperliquid, first_limit: Px::from_f64(850.0), mode: ExecMode::Taker };
+    let id = t.exec.start(spec, T, &mut vec![]);
+    let second = fill(&mut t, &e, ClientId { lane: 0, intent: id, leg: 0, attempt: 0 }, 1.0, 850.0, 0.1, T);
+    let cid = second.iter().find_map(|c| if let Command::Place(r) = c { Some(r.cid) } else { None }).unwrap();
+    let timer = second.iter().find_map(|c| if let Command::Timer { token, .. } = c { Some(*token) } else { None }).unwrap();
+    t.on_timer(timer, T + 3000, &e, &mut vec![]);
+    // Positions confirm the balanced trade, but Lighter fill details are missing.
+    positions(&mut t, 1.0, -1.0, T + 4000);
+    t.settle_quiescent(T + 61_000, &e);
+    assert!(t.lane_frozen(LaneId(0)));
+    fill(&mut t, &e, cid, 1.0, 850.1, 0.2, T + 62_000);
+    t.control(Control::Kill(4), T + 62_000, &mut vec![]);
+    t.on_tick(T + 62_001, 1, &e, &mut vec![]);
+    assert_eq!(t.port.lot_count(), 1, "all actual fills arrived; freezing trading must not prevent accounting");
+    assert!((t.port.lots().next().unwrap().fees_usd - 0.3).abs() < 1e-9);
+    assert!(t.lane_frozen(LaneId(0)), "accounting must not unfreeze trading");
+}
+
+#[test]
+fn confirmed_guard_fill_must_not_be_sent_twice_on_a_stale_position() {
+    let (mut t, e) = setup();
+    t.guard.params.min_attempt_gap_ms = 1200;
+    let spec = IntentSpec { lane: LaneId(0), pair: 0, dir: Dir::Minus,
+        kind: IntentKind::Open { layer: 0, expected_margin_bp: 1.0, mu_bp: 0.0 }, qty: Qty::from_f64(1.0),
+        first: Venue::Hyperliquid, first_limit: Px::from_f64(850.0), mode: ExecMode::Taker };
+    let id = t.exec.start(spec, T, &mut vec![]);
+    let second = fill(&mut t, &e, ClientId { lane: 0, intent: id, leg: 0, attempt: 0 }, 1.0, 850.0, 0.1, T);
+    let cid = second.iter().find_map(|c| if let Command::Place(r) = c { Some(r.cid) } else { None }).unwrap();
+    t.on_order_event(&OrderEvent { ts_ms: T, cid, kind: OrderEventKind::Rejected { reason: "test".into() } }, T, &e, &mut vec![]);
+    positions(&mut t, 1.0, 0.0, T);
+    let mut out = vec![];
+    t.run_guard(T, &e, &mut out);
+    t.run_guard(T + 800, &e, &mut out);
+    let cid = out.iter().find_map(|c| if let Command::Place(r) = c { Some(r.cid) } else { None }).unwrap();
+    fill(&mut t, &e, cid, 1.0, 850.1, 0.1, T + 900);
+    out.clear();
+    t.run_guard(T + 2100, &e, &mut out);
+    assert!(!out.iter().any(|c| matches!(c, Command::Place(_))), "already hedged by a confirmed real fill: {out:?}");
+    t.settle_quiescent(T + 2100, &e);
+    assert_eq!(t.port.lot_count(), 1);
+    assert!(!t.positions_ready(LaneId(0), 0), "记账完成后仍要等快照，才能新开平仓");
+}
+
+#[test]
+fn substep_partial_fill_retains_ownership_and_fees_until_real_rollback() {
+    let (mut t, e) = setup_steps("0.001", 4, 3);
+    let spec = IntentSpec { lane: LaneId(0), pair: 0, dir: Dir::Minus,
+        kind: IntentKind::Open { layer: 0, expected_margin_bp: 1.0, mu_bp: 0.0 }, qty: Qty::from_f64(1.0),
+        first: Venue::Hyperliquid, first_limit: Px::from_f64(850.0), mode: ExecMode::Taker };
+    let id = t.exec.start(spec, T, &mut vec![]);
+    let cid = ClientId { lane: 0, intent: id, leg: 0, attempt: 0 };
+    fill(&mut t, &e, cid, 0.0004, 850.0, 0.0000306, T + 100);
+    t.on_order_event(&OrderEvent { ts_ms: T + 200, cid,
+        kind: OrderEventKind::Done { reason: moi_core::trade::DoneReason::Expired } }, T + 200, &e, &mut vec![]);
+    assert_eq!(t.stats.aborted, 0);
+    let it = t.exec.intent(id).unwrap();
+    assert_eq!(it.state, IntentState::Handover);
+    assert_eq!(it.legs[0].fees_usd, 0.0000306);
+    positions(&mut t, 0.0004, 0.0, T + 200);
+    t.settle_quiescent(T + 200, &e);
+    assert!(t.exec.intent(id).is_some(), "小额真实敞口也不能按 dust 销账");
+    let mut out = vec![];
+    t.run_guard(T + 200, &e, &mut out);
+    t.run_guard(T + 1000, &e, &mut out);
+    let rollback = out.iter().find_map(|c| if let Command::Place(r) = c { Some(r) } else { None }).unwrap();
+    assert_eq!((rollback.venue, rollback.side, rollback.qty, rollback.reduce_only),
+        (Venue::Hyperliquid, Side::Sell, Qty::from_f64(0.0004), true));
+    fill(&mut t, &e, rollback.cid, 0.0004, 849.5, 0.00003058, T + 1100);
+    positions(&mut t, 0.0, 0.0, T + 1200);
+    t.settle_quiescent(T + 1200, &e);
+    let expected = -0.5 * 0.0004 - 0.0000306 - 0.00003058;
+    assert!((t.port.realized_usd_today - expected).abs() < 1e-12);
+    assert!((t.risk.realized_today_usd - expected).abs() < 1e-12);
+    assert!(t.exec.intent(id).is_none());
+    assert_eq!(t.port.lot_count(), 0);
+    t.run_guard(T + 1300, &e, &mut vec![]);
+    t.settle_quiescent(T + 1300, &e);
+    assert!((t.port.realized_usd_today - expected).abs() < 1e-12, "费用不可重复扣");
+    assert!(t.stop_flat(&e, T + 1300));
+}
+
+#[test]
+fn a_completed_hedge_does_not_discard_the_first_legs_rounding_remainder() {
+    let (mut t, mut e) = setup_steps("0.001", 4, 3);
+    let spec = IntentSpec { lane: LaneId(0), pair: 0, dir: Dir::Minus,
+        kind: IntentKind::Open { layer: 0, expected_margin_bp: 1.0, mu_bp: 0.0 }, qty: Qty::from_f64(2.0),
+        first: Venue::Hyperliquid, first_limit: Px::from_f64(850.0), mode: ExecMode::Taker };
+    let id = t.exec.start(spec, T, &mut vec![]);
+    let first = ClientId { lane: 0, intent: id, leg: 0, attempt: 0 };
+    fill(&mut t, &e, first, 1.0004, 850.0, 0.1, T + 100);
+    let mut out = vec![];
+    t.on_order_event(&OrderEvent { ts_ms: T + 200, cid: first,
+        kind: OrderEventKind::Done { reason: moi_core::trade::DoneReason::Expired } }, T + 200, &e, &mut out);
+    let hedge = out.iter().find_map(|c| if let Command::Place(r) = c { Some(r) } else { None }).unwrap();
+    assert_eq!(hedge.qty, Qty::from_f64(1.0));
+    fill(&mut t, &e, hedge.cid, 1.0, 850.1, 0.2, T + 300);
+    assert_eq!(t.port.lot_count(), 0, "第一腿的尾仓尚未处理，不能丢掉它的归属");
+    assert_eq!(t.exec.intent(id).unwrap().state, IntentState::Handover);
+    positions(&mut t, 1.0004, -1.0, T + 300);
+    out.clear();
+    t.run_guard(T + 300, &e, &mut out);
+    t.run_guard(T + 1100, &e, &mut out);
+    let rollback = out.iter().find_map(|c| if let Command::Place(r) = c { Some(r) } else { None }).unwrap();
+    assert_eq!((rollback.venue, rollback.qty), (Venue::Hyperliquid, Qty::from_f64(0.0004)));
+    fill(&mut t, &e, rollback.cid, 0.0004, 849.5, 0.00003058, T + 1200);
+    t.settle_quiescent(T + 1200, &e);
+    let l = t.port.lots().next().unwrap();
+    assert_eq!(l.qty, Qty::from_f64(1.0));
+    assert!((l.fees_usd - 0.30003058).abs() < 1e-12);
+    assert!((t.port.realized_usd_today + 0.0002).abs() < 1e-12);
+    // 最终平仓后总账必须等于每笔真实成交的现金流减全部费用。
+    let lot_id = l.id;
+    positions(&mut t, 1.0, -1.0, T + 1300);
+    t.run_guard(T + 1300, &e, &mut vec![]);
+    out.clear();
+    for venue in [Venue::Hyperliquid, Venue::Lighter] {
+        e.on_event(&Event { ts_mono_ns:0,ts_wall_ms:T+3000,ts_exch_ms:Some(T+3000),venue,pair:0,
+            payload:Payload::BookSnapshot {bids:vec![Level {px:Px::from_f64(849.99),qty:Qty::from_f64(100.0)}],asks:vec![Level {px:Px::from_f64(850.01),qty:Qty::from_f64(100.0)}],nonce:Some(2)} },&mut vec![]);
+    }
+    assert!(t.start_close_qty(lot_id, "stop", None, 40.0, T + 3000, &e, &mut out));
+    let first = out.iter().find_map(|c| if let Command::Place(r) = c { Some(r.cid) } else { None }).unwrap();
+    let second = fill(&mut t, &e, first, 1.0, 851.0, 0.1, T + 3100);
+    let second = second.iter().find_map(|c| if let Command::Place(r) = c { Some(r.cid) } else { None }).unwrap();
+    fill(&mut t, &e, second, 1.0, 850.0, 0.2, T + 3200);
+    let expected = 1.0 + 0.1 - 0.0002 - 0.60003058;
+    assert!((t.port.realized_usd_today - expected).abs() < 1e-9);
+}
+
+#[test]
+fn unknown_second_leg_blocks_guard_even_after_the_cover_window_expires() {
+    let (mut t, e) = setup();
+    let spec = IntentSpec { lane: LaneId(0), pair: 0, dir: Dir::Minus,
+        kind: IntentKind::Open { layer: 0, expected_margin_bp: 1.0, mu_bp: 0.0 }, qty: Qty::from_f64(1.0),
+        first: Venue::Hyperliquid, first_limit: Px::from_f64(850.0), mode: ExecMode::Taker };
+    let id = t.exec.start(spec, T, &mut vec![]);
+    let second = fill(&mut t, &e, ClientId { lane: 0, intent: id, leg: 0, attempt: 0 }, 1.0, 850.0, 0.1, T);
+    let timer = second.iter().find_map(|c| if let Command::Timer { token, .. } = c { Some(*token) } else { None }).unwrap();
+    t.on_timer(timer, T + 3000, &e, &mut vec![]);
+    positions(&mut t, 1.0, 0.0, T + 3000);
+    let mut out = vec![];
+    for now in [T + 4000, T + 5000, T + 61_000] {
+        t.settle_quiescent(now, &e);
+        t.run_guard(now, &e, &mut out);
+    }
+    assert!(!out.iter().any(|c| matches!(c, Command::Place(_))), "未知对冲单不能靠时间到期重下");
+    assert!(t.lane_frozen(LaneId(0)));
+    assert!(t.exec.intent(id).is_some());
+}
+

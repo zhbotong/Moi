@@ -287,7 +287,6 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/bots/{id}/live", axum::routing::put(live::put_config).delete(live::delete_config))
         .route("/api/bots/{id}/live/preflight", post(live::preflight))
         .route("/api/bots/{id}/live/arm", post(live::arm))
-        .route("/api/bots/{id}/live/clear-probation", post(live::clear_probation))
         .route("/api/bots/{id}/live/forget-lots", post(live::forget_lots))
         .route("/api/bots/{id}/start", post(bots::start))
         .route("/api/bots/{id}/stop", post(bots::stop))

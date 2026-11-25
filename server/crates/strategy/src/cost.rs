@@ -10,23 +10,9 @@ pub struct Fees {
     pub taker_bp: f64,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
-pub enum Mode {
-    /// 顺序吃单（先打慢腿）
-    E1,
-    /// Hyperliquid 挂单 + Lighter 吃单对冲
-    E3,
-    /// Lighter 挂单 + Hyperliquid 吃单对冲（Premium）
-    E3b,
-}
-
 /// 开 + 平共四次执行的手续费合计。
-pub fn fee_roundtrip(mode: Mode, a: Fees, b: Fees) -> f64 {
-    match mode {
-        Mode::E1 => 2.0 * (a.taker_bp + b.taker_bp),
-        Mode::E3 => 2.0 * (a.maker_bp + b.taker_bp),
-        Mode::E3b => 2.0 * (a.taker_bp + b.maker_bp),
-    }
+pub fn fee_roundtrip(a: Fees, b: Fees) -> f64 {
+    2.0 * (a.taker_bp + b.taker_bp)
 }
 
 #[derive(Copy, Clone, Debug, Serialize, Default)]
@@ -35,7 +21,6 @@ pub struct CostBreakdown {
     pub s_exit: f64,
     pub l_lat: f64,
     pub r_fail: f64,
-    pub a_sel: f64,
     /// 预期持有期的净资金费（有利为正，在总成本里被减去）
     pub carry: f64,
     pub m_min: f64,
@@ -43,7 +28,6 @@ pub struct CostBreakdown {
 }
 
 pub struct CostInputs {
-    pub mode: Mode,
     pub fees_a: Fees,
     pub fees_b: Fees,
     /// 该方向的预期平仓摩擦 ŝ_exit（bp）
@@ -54,14 +38,13 @@ pub struct CostInputs {
 }
 
 pub fn cost(p: &Params, i: &CostInputs) -> CostBreakdown {
-    let fee = fee_roundtrip(i.mode, i.fees_a, i.fees_b);
+    let fee = fee_roundtrip(i.fees_a, i.fees_b);
     let l_lat = p.z_l * i.sigma_1s * p.tau_s.sqrt();
     let r_fail = p.p_fail * p.l_fail_bp;
-    let a_sel = if matches!(i.mode, Mode::E3 | Mode::E3b) { p.a_sel_bp } else { 0.0 };
     let eta = if i.carry_rate_bp_h > 0.0 { p.eta_pos } else { p.eta_neg };
     let carry = eta * p.h_hold * i.carry_rate_bp_h;
-    let total = fee + i.s_exit + l_lat + r_fail + a_sel - carry + p.m_min;
-    CostBreakdown { fee, s_exit: i.s_exit, l_lat, r_fail, a_sel, carry, m_min: p.m_min, total }
+    let total = fee + i.s_exit + l_lat + r_fail - carry + p.m_min;
+    CostBreakdown { fee, s_exit: i.s_exit, l_lat, r_fail, carry, m_min: p.m_min, total }
 }
 
 /// 层间距 Δ
@@ -91,15 +74,11 @@ mod tests {
     fn fee_table_matches_design() {
         let a = hl(true);
         // 2.3 手续费速查表（默认费率表就是设计文档里的数）
-        assert!((fee_roundtrip(Mode::E1, a, lt(LighterTier::Standard)) - 1.8).abs() < 1e-9);
-        assert!((fee_roundtrip(Mode::E1, a, lt(LighterTier::Plus)) - 4.8).abs() < 1e-9);
-        assert!((fee_roundtrip(Mode::E1, a, lt(LighterTier::Premium)) - 8.8).abs() < 1e-9);
-        assert!((fee_roundtrip(Mode::E3b, a, lt(LighterTier::Premium)) - 4.2).abs() < 1e-9);
-        assert!((fee_roundtrip(Mode::E3, a, lt(LighterTier::Standard)) - 0.6).abs() < 1e-9);
-        assert!((fee_roundtrip(Mode::E3, a, lt(LighterTier::Plus)) - 3.6).abs() < 1e-9);
-        assert!((fee_roundtrip(Mode::E3, a, lt(LighterTier::Premium)) - 7.6).abs() < 1e-9);
+        assert!((fee_roundtrip(a, lt(LighterTier::Standard)) - 1.8).abs() < 1e-9);
+        assert!((fee_roundtrip(a, lt(LighterTier::Plus)) - 4.8).abs() < 1e-9);
+        assert!((fee_roundtrip(a, lt(LighterTier::Premium)) - 8.8).abs() < 1e-9);
         // 非 growth 市场：Hyperliquid 项变为 9×2
-        assert!((fee_roundtrip(Mode::E1, hl(false), lt(LighterTier::Standard)) - 18.0).abs() < 1e-9);
+        assert!((fee_roundtrip(hl(false), lt(LighterTier::Standard)) - 18.0).abs() < 1e-9);
     }
 
     #[test]
@@ -107,7 +86,7 @@ mod tests {
         let p = Params::default();
         let c = cost(
             &p,
-            &CostInputs { mode: Mode::E1, fees_a: hl(true), fees_b: lt(LighterTier::Standard), s_exit: 5.0, sigma_1s: 2.0, carry_rate_bp_h: 0.0 },
+            &CostInputs { fees_a: hl(true), fees_b: lt(LighterTier::Standard), s_exit: 5.0, sigma_1s: 2.0, carry_rate_bp_h: 0.0 },
         );
         // 1.8 + 5 + 2·√1.5 + 0.15 + 0 − 0 + 3
         assert!((c.total - (1.8 + 5.0 + 2.0 * 1.5f64.sqrt() + 0.15 + 3.0)).abs() < 1e-9);
@@ -120,7 +99,7 @@ mod tests {
     #[test]
     fn carry_discount_asymmetry() {
         let p = Params::default();
-        let base = CostInputs { mode: Mode::E1, fees_a: hl(true), fees_b: lt(LighterTier::Standard), s_exit: 0.0, sigma_1s: 0.0, carry_rate_bp_h: 1.0 };
+        let base = CostInputs { fees_a: hl(true), fees_b: lt(LighterTier::Standard), s_exit: 0.0, sigma_1s: 0.0, carry_rate_bp_h: 1.0 };
         let pos = cost(&p, &base);
         let neg = cost(&p, &CostInputs { carry_rate_bp_h: -1.0, ..base });
         assert!((pos.carry - 0.5 * 2.0 * 1.0).abs() < 1e-9); // η=0.5
@@ -172,7 +151,6 @@ mod tests {
     fn rebates_lower_the_cost_and_inverted_tables_are_reported() {
         // 返佣（maker 为负）：往返手续费变小，成本里的 fee 项跟着变小
         let t = FeeTable { hl_growth_maker_bp: -0.5, ..FeeTable::default() };
-        assert!((fee_roundtrip(Mode::E3, t.hl(true, false), t.lighter(LighterTier::Standard)) - (-1.0)).abs() < 1e-9);
         assert!(t.inverted().is_empty(), "负的 maker 低于 taker，是正常的返佣");
         // maker 高于 taker：几乎一定是填反了
         let t = FeeTable { lt_plus_maker_bp: 4.0, hl_main_maker_bp: 5.0, ..t };

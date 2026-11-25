@@ -337,6 +337,11 @@ impl LighterGateway {
 
     /// 签名并发送一笔订单。返回 sendTx 的结果；成交与终态由私有订单流给出。
     pub async fn place(&mut self, req: &OrderReq, m: MarketSpec) -> Result<SendTxResult> {
+        self.place_observed(req, m, || {}).await
+    }
+
+    /// 回调发生在 nonce 同步、签名完成后，HTTP sendTx 之前。
+    pub async fn place_observed(&mut self, req: &OrderReq, m: MarketSpec, on_send: impl FnOnce() + Send) -> Result<SendTxResult> {
         let key = key_for(req.class, self.key_open, self.key_guard);
         if self.needs_resync.remove(&key).unwrap_or(false) || !self.nonces.contains_key(&key) {
             let n = self.next_nonce(key).await?;
@@ -345,6 +350,7 @@ impl LighterGateway {
         let order = to_create_order(req, m)?;
         let nonce = self.nonces.get_mut(&key).unwrap().take();
         let tx = self.signer.sign_create_order(key, &order, nonce)?;
+        on_send();
         let res = self.send_tx(&tx).await?;
         if !res.ok() && res.message.to_lowercase().contains("nonce") {
             // nonce 错误：暂停该 key 的发送，下次先重新同步

@@ -2,6 +2,7 @@
 //!
 //! 价格与数量一律用 `i64`、固定标度 1e-8（`Px`/`Qty`）；`ln/exp` 只出现在 bp 计算与估计器里（`f64`）。
 
+pub mod diagnostics;
 pub mod strat;
 pub mod trade;
 
@@ -157,6 +158,8 @@ pub enum LinkState {
 pub enum Payload {
     /// 整本替换（HL 每次推送；Lighter 订阅后的第一帧）。`nonce` 仅 Lighter 有。
     BookSnapshot { bids: Vec<Level>, asks: Vec<Level>, nonce: Option<u64> },
+    /// Hyperliquid 的最优买卖价与对应数量；`None` 表示该侧为空。
+    Bbo { bid: Option<Level>, ask: Option<Level> },
     /// Lighter 增量。`qty == 0` 表示删除该档。
     BookDelta { bids: Vec<Level>, asks: Vec<Level>, begin_nonce: u64, nonce: u64 },
     Ctx(CtxUpdate),
@@ -178,6 +181,25 @@ pub struct Event {
     pub payload: Payload,
 }
 pub const PAIR_NONE: u16 = u16::MAX;
+
+/// 下单诊断用的本地盘口副本。时间只随成功应用的盘口更新，不随资金费/标记价更新。
+/// 最多保留前 20 档；它描述本机看到的行情，不代表交易所撮合时的盘口。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct BookTrace {
+    pub received_ms: Option<i64>,
+    pub exchange_ms: Option<i64>,
+    pub connected: bool,
+    pub synced: bool,
+    pub stale_after_ms: i64,
+    pub bids: Vec<[f64; 2]>,
+    pub asks: Vec<[f64; 2]>,
+}
+
+impl BookTrace {
+    pub fn age_ms(&self, now_ms: i64) -> Option<i64> {
+        self.received_ms.map(|r| now_ms.saturating_sub(self.exchange_ms.map_or(r, |e| e.min(r))).max(0))
+    }
+}
 
 /// 引擎对行情层发出的命令（引擎本身不做 I/O）。
 #[derive(Clone, Debug, PartialEq, Eq)]

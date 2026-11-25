@@ -18,7 +18,7 @@ pub struct VenueView {
     pub spread_bp: Option<f64>,
     pub depth_bid_usd: f64,
     pub depth_ask_usd: f64,
-    /// 距最近一条消息（任意类型）的毫秒数
+    /// 盘口年龄：接收年龄与交易所源时间年龄中的较大值（毫秒）
     pub age_ms: Option<i64>,
     /// Hyperliquid：预言机价；Lighter：指数价
     pub ref_px: Option<f64>,
@@ -39,8 +39,6 @@ pub struct DirView {
     pub margin_bp: Option<f64>,
     pub s_exit_bp: Option<f64>,
     pub cost: Option<CostBreakdown>,
-    /// E3（Hyperliquid 挂单 + Lighter 吃单）模式的总成本，作对照
-    pub cost_e3_total_bp: Option<f64>,
     /// 分层阈值 E_k（已含时段倍数）
     pub thresholds_bp: Vec<f64>,
     pub layers_open: usize,

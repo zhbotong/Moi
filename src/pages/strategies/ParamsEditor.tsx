@@ -341,7 +341,7 @@ export function ParamsEditor({ target, draftKey, fields, groups, onApplied, foot
             <ChangeList changes={preview.changes} label={label} restart={preview.needs_restart} />
             {preview.needs_restart.length > 0 && <div className="callout callout-warn">标「需重启」的参数会存进模板，但正在运行的监控 / Bot 要重启后才用上它们。</div>}
             <Field label="备注（可选）" hint="写进变更历史，方便以后回头看为什么改">
-              <Input aria-label="备注" value={note} onChange={setNote} placeholder="例如：把单层规模调小，先观察一周" />
+              <Input aria-label="备注" value={note} onChange={setNote} placeholder="例如：调整开仓阈值，观察信号变化" />
             </Field>
           </div>
         )}

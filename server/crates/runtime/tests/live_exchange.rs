@@ -20,7 +20,7 @@ async fn env() -> (Arc<Mutex<Store>>, Arc<Runtime>, Arc<Mock>, String, i64) {
     let rt = Runtime::new(store.clone(), Calendar::nyse_default());
     rt.init_risk().await.unwrap();
     rt.configure_live(LiveCfg { allow: true, ..LiveCfg::default() });
-    // Bot + 实盘配置（试用期计数 / 意图序号都挂在它的账户上）
+    // Bot + 实盘配置（意图序号挂在它的账户上）
     let bot = {
         let mut s = store.lock();
         let p = make_pair(&mut s, &base, "io:NVDA", 15);
@@ -44,7 +44,7 @@ async fn bot_when<F: Fn(&moi_runtime::BotSnapshot) -> bool>(rt: &Runtime, id: i6
 
 /// 启动实盘 Bot，等预热完成和两条私有流连上
 async fn start_and_warm(rt: &Runtime, bot: i64, base: &str, intent_base: u64) -> Arc<moi_live::GwHealth> {
-    let (att, health) = live_attach(base, intent_base, false).await;
+    let (att, health) = live_attach(base, intent_base).await;
     rt.start_bot_live(bot, att).await.unwrap();
     bot_when(rt, bot, "预热完成", 30, |s| s.pairs.first().is_some_and(|p| p.view.warmed && p.view.a.bid.is_some() && p.view.b.bid.is_some())).await;
     let h = health.clone();
@@ -57,7 +57,7 @@ async fn a_live_round_trip_through_the_real_gateways_is_persisted_end_to_end() {
     let (store, rt, mock, base, bot) = env().await;
     start_and_warm(&rt, bot, &base, 5_000_000).await;
     let s = rt.bot_snapshot(bot).unwrap();
-    assert!(s.paused && s.live.as_ref().is_some_and(|l| l.startup_issues.is_empty() && !l.probation), "{:?}", s.live);
+    assert!(s.paused && s.live.as_ref().is_some_and(|l| l.startup_issues.is_empty()), "{:?}", s.live);
 
     // 价差打开 → 恢复交易 → 开一个 lot：卖 HL、买 Lighter，两腿都在交易所成交
     *mock.hl_offset_bp.lock() = 30.0;
@@ -85,8 +85,7 @@ async fn a_live_round_trip_through_the_real_gateways_is_persisted_end_to_end() {
     assert_eq!(s.trading.as_ref().unwrap().stats.lots_closed, 1);
     wait_for("两腿持仓回零", 10, || ((*mock.hl_pos.lock()).abs() < 1e-9 && (*mock.lt_pos.lock()).abs() < 1e-9).then_some(())).await;
     assert!(mock.hl_actions.lock().iter().any(|a| a["action"]["orders"][0]["r"] == true), "平仓必须是 reduce-only");
-    // 试用期计数、lot 清空、意图序号高水位都落了库
-    wait_for("来回数落库", 10, || store.lock().get_bot_live(bot).unwrap().filter(|l| l.round_trips == 1).map(|_| ())).await;
+    // lot 清空、意图序号高水位都落了库
     wait_for("lot 清空落库", 10, || store.lock().get_bot_lots(bot).unwrap().filter(|(_, j)| j.trim() == "[]").map(|_| ())).await;
     // 下一次启动的起点一定在这次用过的序号之上（高水位只升不降）
     wait_for("高水位已记录", 10, || {
@@ -119,7 +118,7 @@ async fn a_live_restart_restores_lots_and_kill_l3_flattens_through_the_gateway()
     assert!((*mock.hl_pos.lock()).abs() > 0.0 && (*mock.lt_pos.lock()).abs() > 0.0);
 
     // 重启：新的网关从交易所拉到真实持仓，库里的 lot 被恢复，启动对账通过（不会被当成“来历不明”冻结）
-    let (att, _h) = live_attach(&base, 7_000_000, false).await;
+    let (att, _h) = live_attach(&base, 7_000_000).await;
     assert_eq!(att.positions.iter().filter(|p| p.size.0 != 0).count(), 2, "启动快照里两所都有持仓");
     rt.start_bot_live(bot, att).await.unwrap();
     let s = bot_when(&rt, bot, "lot 已恢复", 20, |s| lots(s) == 1 && s.live.is_some()).await;

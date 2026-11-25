@@ -44,7 +44,6 @@ export function BacktestPanel({ strategy, pairs }: { strategy: Strategy; pairs: 
   const [day, setDay] = useState<Date | null>(null);
   const [hour, setHour] = useState('0');
   const [hours, setHours] = useState('3');
-  const [algo, setAlgo] = useState<'e1' | 'e3'>('e1');
   const [paper, setPaper] = useState<PaperText>(paperToText());
   const [hedge, setHedge] = useState<HedgeText>(hedgeToText());
   const [busy, setBusy] = useState(false);
@@ -115,7 +114,6 @@ export function BacktestPanel({ strategy, pairs }: { strategy: Strategy; pairs: 
         pairs: pairs.filter((p) => picked.has(p.id)).map((p) => ({ pair_id: p.id, session_kind: strategy.kind === 'hedge' ? '24x7' : picked.get(p.id) })),
         from_ms: fromMs,
         to_ms: toMs,
-        algo: strategy.kind === 'hedge' ? 'e1' : algo,
         paper: paperFromText(paper),
         ...(strategy.kind === 'hedge' ? { hedge: hedgeFromText(hedge) } : {}),
       };
@@ -269,9 +267,6 @@ export function BacktestPanel({ strategy, pairs }: { strategy: Strategy; pairs: 
                 options={['1', '3', '6', '12', '24'].map((h) => ({ value: h, label: `${h} 小时` }))}
               />
             </Field>
-            {strategy.kind !== 'hedge' && <Field label="算法" hint="回测可以用 E3（做市）；实盘目前只允许 E1">
-              <Segmented<'e1' | 'e3'> aria-label="算法" value={algo} onChange={setAlgo} options={[{ value: 'e1', label: 'E1 吃单' }, { value: 'e3', label: 'E3 做市' }]} />
-            </Field>}
           </div>
           {fromMs != null && toMs != null && (
             <p className="muted bt-span">

@@ -23,7 +23,7 @@ async fn a_paper_hedge_bot_opens_a_round_is_healthy_without_warmup_and_its_round
         let st = s.create_strategy_kind("对冲", "", &serde_json::to_string(&params).unwrap(), "hedge", "test", "创建", 1).unwrap();
         let paper = json!({"hl_latency_ms": 50, "lighter_latency_ms": 50, "jitter_ms": 0});
         let hedge = json!({"hold_min_minutes": 30, "hold_max_minutes": 30, "wait_min_minutes": 5, "wait_max_minutes": 5, "leverage": 5, "liq_threshold_pct": 5, "max_leg_usd": 500, "seed": 9});
-        let nb = NewBot { name: "对冲一号".into(), note: String::new(), strategy_id: st.id, mode: "paper".into(), algo: "e1".into(), first_leg: "hyperliquid".into(), paper_cfg_json: paper.to_string(), hedge_cfg_json: hedge.to_string() };
+        let nb = NewBot { name: "对冲一号".into(), note: String::new(), strategy_id: st.id, mode: "paper".into(), algo: "e1".into(), first_leg: "hyperliquid".into(), sizing_json: String::new(), paper_cfg_json: paper.to_string(), hedge_cfg_json: hedge.to_string() };
         // 故意存成 nyse：对冲 Bot 启动时一律按全天候跑
         (s.create_bot(&nb, &[(p, "nyse".into(), true)], 1).unwrap().id, p)
     };

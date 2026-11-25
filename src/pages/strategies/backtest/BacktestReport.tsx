@@ -192,7 +192,7 @@ function Result({ r, job }: { r: Report; job: JobDetail }) {
           <dt>匹配对</dt>
           <dd>{job.config?.pairs.map((p) => `${p.symbol}（${SESSION_KIND_LABEL[p.session_kind]}）`).join('、') || '—'}</dd>
           <dt>算法</dt>
-          <dd>{job.config?.algo === 'e3' ? 'E3 做市' : 'E1 吃单'}</dd>
+          <dd>E1 吃单</dd>
           <dt>纸面交易所</dt>
           <dd className="mono-sm">
             {job.config ? `权益 $${fmt(job.config.paper.init_equity_usd)} · 延迟 HL ${job.config.paper.hl_latency_ms}ms / Lighter ${job.config.paper.lighter_latency_ms}ms · 抖动 ${job.config.paper.jitter_ms}ms · 吃单比例 ${job.config.paper.depth_haircut} · 种子 ${job.config.paper.seed}` : '—'}

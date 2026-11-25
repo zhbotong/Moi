@@ -14,6 +14,8 @@ use crate::{Result, Store, StoreError};
 use rusqlite::{params, OptionalExtension, Row};
 use serde::Serialize;
 
+pub(crate) const SCHEMA_V9: &str = "ALTER TABLE bots ADD COLUMN sizing_json TEXT NOT NULL DEFAULT '';";
+
 pub(crate) const SCHEMA_V4: &str = "
 CREATE TABLE bots (
   id                     INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -89,7 +91,7 @@ pub struct BotRow {
     pub mode: String,
     /// 上次是不是在运行：进程重启后据此恢复（以暂停状态）
     pub desired_running: bool,
-    /// `e1`（taker / taker）/ `e3`（Hyperliquid 挂单 + Lighter 吃单，仅纸面和回测）
+    /// 当前支持 `e1`（taker / taker）。旧库可能含有其他算法。
     pub algo: String,
     pub first_leg: String,
     /// 纸面交易所的参数（JSON）；接口层解析后输出
@@ -100,9 +102,11 @@ pub struct BotRow {
     /// 跨所对冲的配置（JSON）；空串 = 不是对冲 Bot。接口层解析后输出
     #[serde(skip_serializing)]
     pub hedge_cfg_json: String,
+    #[serde(skip_serializing)]
+    pub sizing_json: String,
 }
 
-const BOT_COLS: &str = "id, name, note, strategy_id, mode, desired_running, algo, first_leg, paper_cfg_json, created_at, updated_at, hedge_cfg_json";
+const BOT_COLS: &str = "id, name, note, strategy_id, mode, desired_running, algo, first_leg, paper_cfg_json, created_at, updated_at, hedge_cfg_json, sizing_json";
 
 fn bot_of(r: &Row<'_>) -> rusqlite::Result<BotRow> {
     Ok(BotRow {
@@ -118,6 +122,7 @@ fn bot_of(r: &Row<'_>) -> rusqlite::Result<BotRow> {
         created_at: r.get(9)?,
         updated_at: r.get(10)?,
         hedge_cfg_json: r.get(11)?,
+        sizing_json: r.get(12)?,
     })
 }
 
@@ -132,6 +137,7 @@ pub struct NewBot {
     pub paper_cfg_json: String,
     /// 空串 = 价差套利 Bot
     pub hedge_cfg_json: String,
+    pub sizing_json: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -143,6 +149,7 @@ pub struct BotPatch {
     pub first_leg: Option<String>,
     pub paper_cfg_json: Option<String>,
     pub hedge_cfg_json: Option<String>,
+    pub sizing_json: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -237,8 +244,8 @@ impl Store {
     pub fn create_bot(&mut self, nb: &NewBot, pairs: &[BotPairInput], now_ms: i64) -> Result<BotRow> {
         let tx = self.conn.transaction()?;
         match tx.execute(
-            "INSERT INTO bots (name, note, strategy_id, mode, desired_running, algo, first_leg, paper_cfg_json, created_at, updated_at, hedge_cfg_json) VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8, ?8, ?9)",
-            params![nb.name, nb.note, nb.strategy_id, nb.mode, nb.algo, nb.first_leg, nb.paper_cfg_json, now_ms, nb.hedge_cfg_json],
+            "INSERT INTO bots (name, note, strategy_id, mode, desired_running, algo, first_leg, paper_cfg_json, created_at, updated_at, hedge_cfg_json, sizing_json) VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8, ?8, ?9, ?10)",
+            params![nb.name, nb.note, nb.strategy_id, nb.mode, nb.algo, nb.first_leg, nb.paper_cfg_json, now_ms, nb.hedge_cfg_json, nb.sizing_json],
         ) {
             Ok(_) => {}
             Err(e) if is_name_taken(&e) => return Err(StoreError::LabelTaken(nb.name.clone())),
@@ -252,8 +259,9 @@ impl Store {
         Ok(row)
     }
 
+    /// 旧版实例的配置和历史仍可从数据库读取，只列出当前支持的算法。
     pub fn list_bots(&self) -> Result<Vec<BotRow>> {
-        let mut st = self.conn.prepare(&format!("SELECT {BOT_COLS} FROM bots ORDER BY id"))?;
+        let mut st = self.conn.prepare(&format!("SELECT {BOT_COLS} FROM bots WHERE algo = 'e1' ORDER BY id"))?;
         let rows = st.query_map([], bot_of)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -269,8 +277,8 @@ impl Store {
         match self.conn.execute(
             "UPDATE bots SET name = COALESCE(?2, name), note = COALESCE(?3, note), strategy_id = COALESCE(?4, strategy_id), algo = COALESCE(?5, algo),
                     first_leg = COALESCE(?6, first_leg), paper_cfg_json = COALESCE(?7, paper_cfg_json), updated_at = ?8,
-                    hedge_cfg_json = COALESCE(?9, hedge_cfg_json) WHERE id = ?1",
-            params![id, p.name, p.note, p.strategy_id, p.algo, p.first_leg, p.paper_cfg_json, now_ms, p.hedge_cfg_json],
+                    hedge_cfg_json = COALESCE(?9, hedge_cfg_json), sizing_json = COALESCE(?10, sizing_json) WHERE id = ?1",
+            params![id, p.name, p.note, p.strategy_id, p.algo, p.first_leg, p.paper_cfg_json, now_ms, p.hedge_cfg_json, p.sizing_json],
         ) {
             Ok(_) => {}
             Err(e) if is_name_taken(&e) => return Err(StoreError::LabelTaken(p.name.clone().unwrap_or_default())),
@@ -388,7 +396,8 @@ impl Store {
         let limit = limit.clamp(1, 1000) as i64;
         let (order, cmp) = if after_id.is_some() { ("ASC", ">") } else { ("DESC", ">") };
         let sql = format!(
-            "SELECT id, bot_id, ts, kind, level, json FROM bot_events WHERE bot_id=?1 AND id {cmp} ?2 AND (?3 IS NULL OR kind = ?3) ORDER BY id {order} LIMIT ?4"
+            "SELECT id, bot_id, ts, kind, level, json FROM bot_events WHERE bot_id=?1 AND id {cmp} ?2 \
+             AND kind <> 'Maker' AND (?3 IS NULL OR kind = ?3) ORDER BY id {order} LIMIT ?4"
         );
         let mut st = self.conn.prepare(&sql)?;
         let rows = st
@@ -413,7 +422,7 @@ impl Store {
     pub fn recent_alert_events(&self, limit: usize) -> Result<Vec<AlertEventRow>> {
         let mut st = self.conn.prepare_cached(
             "SELECT e.id, e.bot_id, e.ts, e.kind, e.level, e.json, b.name, b.mode FROM bots b CROSS JOIN bot_events e \
-             WHERE e.bot_id = b.id AND e.kind IN ('Alert', 'GuardFreeze') AND e.level = 'alert' ORDER BY e.id DESC LIMIT ?1",
+             WHERE e.bot_id = b.id AND b.algo = 'e1' AND e.kind IN ('Alert', 'GuardFreeze') AND e.level = 'alert' ORDER BY e.id DESC LIMIT ?1",
         )?;
         let rows = st
             .query_map(params![limit.clamp(1, 500) as i64], |r| {
@@ -544,7 +553,7 @@ mod tests {
     }
 
     fn nb(name: &str, strategy: i64) -> NewBot {
-        NewBot { name: name.into(), note: String::new(), strategy_id: strategy, mode: "paper".into(), algo: "e1".into(), first_leg: "hyperliquid".into(), paper_cfg_json: "{}".into(), hedge_cfg_json: String::new() }
+        NewBot { name: name.into(), note: String::new(), strategy_id: strategy, mode: "paper".into(), algo: "e1".into(), first_leg: "hyperliquid".into(), sizing_json: String::new(), paper_cfg_json: "{}".into(), hedge_cfg_json: String::new() }
     }
 
     #[test]

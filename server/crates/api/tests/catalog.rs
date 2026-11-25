@@ -30,6 +30,9 @@ struct Mock {
     /// 所有请求都返回 500
     fail: bool,
     lt_delay_ms: u64,
+    lt_failures_left: usize,
+    lt_status: Option<u16>,
+    lt_calls: usize,
 }
 type Cfg = Arc<Mutex<Mock>>;
 
@@ -71,7 +74,13 @@ async fn hl_info(State(cfg): State<Cfg>, Json(body): Json<Value>) -> Result<Json
 
 async fn lt_order_book_details(State(cfg): State<Cfg>) -> Result<Json<Value>, StatusCode> {
     let (delay, fail, v) = {
-        let c = cfg.lock();
+        let mut c = cfg.lock();
+        c.lt_calls += 1;
+        if c.lt_failures_left > 0 {
+            c.lt_failures_left -= 1;
+            return Err(StatusCode::BAD_GATEWAY);
+        }
+        if let Some(status) = c.lt_status { return Err(StatusCode::from_u16(status).unwrap()); }
         (c.lt_delay_ms, c.fail, c.lt_details.clone())
     };
     if delay > 0 {
@@ -557,4 +566,22 @@ async fn catalog_routes_are_behind_the_request_guard() {
     assert_eq!(r.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
     let r = e.http.post(format!("{}/api/markets/sync", e.base)).header("origin", "https://evil.example").header("content-type", "application/json").body("{}").send().await.unwrap();
     assert_eq!(r.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn transient_catalog_errors_retry_but_client_errors_do_not() {
+    let e=env().await;
+    let (_,_,lt)=e.synced().await;
+    { let mut m=e.mock.lock(); m.lt_calls=0; m.lt_failures_left=2; }
+    let (s,v)=e.post(&format!("/api/market-sources/{lt}/sync"),json!({})).await;
+    assert_eq!(s,StatusCode::OK,"{v}");
+    assert_eq!(e.mock.lock().lt_calls,3);
+    assert_eq!(v["source"]["last_sync_ok"],true);
+    { let mut m=e.mock.lock(); m.lt_calls=0; m.lt_status=Some(404); }
+    assert_eq!(e.post(&format!("/api/market-sources/{lt}/sync"),json!({})).await.0,StatusCode::BAD_GATEWAY);
+    assert_eq!(e.mock.lock().lt_calls,1);
+    assert_eq!(e.get(&format!("/api/markets?source_ids={lt}&status=tradable")).await.1["total"],5);
+    { let mut m=e.mock.lock(); m.lt_calls=0; m.lt_status=Some(502); }
+    assert_eq!(e.post(&format!("/api/market-sources/{lt}/sync"),json!({})).await.0,StatusCode::BAD_GATEWAY);
+    assert_eq!(e.mock.lock().lt_calls,3);
 }

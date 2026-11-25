@@ -18,9 +18,16 @@ struct Mock {
     exchange_bodies: Arc<Mutex<Vec<Value>>>,
     send_tx_forms: Arc<Mutex<Vec<String>>>,
     hl_down: Arc<AtomicBool>,
+    hl_no_fill: Arc<AtomicBool>,
     lt_reject: Arc<AtomicBool>,
     lt_positions: Arc<Mutex<Option<Value>>>,
     cloid_for_fills: Arc<Mutex<String>>,
+    hl_fills: Arc<Mutex<Vec<Value>>>,
+    hide_hl_fills: Arc<AtomicBool>,
+    hl_partial_qty: Arc<Mutex<Option<String>>>,
+    hl_order_status: Arc<Mutex<Option<String>>>,
+    lt_response_delay_ms: Arc<AtomicU64>,
+    lt_request_started_ms: Arc<AtomicU64>,
     /// 撤单响应：success / gone / error
     cancel_mode: Arc<Mutex<&'static str>>,
     /// 挂单(ALO)下单响应：resting / post_only_reject
@@ -51,16 +58,25 @@ async fn exchange(State(m): State<Mock>, Json(b): Json<Value>) -> (axum::http::S
         };
         return (axum::http::StatusCode::OK, Json(json!({"status":"ok","response":{"type":"order","data":{"statuses":[st]}}})));
     }
-    let sz = b["action"]["orders"][0]["s"].as_str().unwrap_or("0").to_string();
+    if m.hl_no_fill.load(Ordering::SeqCst) {
+        return (axum::http::StatusCode::OK, Json(json!({"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Order could not immediately match against any resting orders."}]}}})));
+    }
+    let sz = m.hl_partial_qty.lock().clone().unwrap_or_else(|| b["action"]["orders"][0]["s"].as_str().unwrap_or("0").to_string());
+    let mut fills = m.hl_fills.lock();
+    let tid = 10_000 + fills.len();
+    fills.push(json!({"coin":"io:NVDA","px":"187.521","sz":sz,"fee":"0.045","tid":tid,
+        "time":now_wall_ms(),"oid":77,"cloid":b["action"]["orders"][0]["c"]}));
     (axum::http::StatusCode::OK, Json(json!({"status":"ok","response":{"type":"order","data":{"statuses":[{"filled":{"totalSz":sz,"avgPx":"187.52","oid":77}}]}}})))
 }
 
 async fn info(State(m): State<Mock>, Json(b): Json<Value>) -> Json<Value> {
     Json(match b["type"].as_str().unwrap_or("") {
         "clearinghouseState" => json!({"marginSummary":{"accountValue":"5000","totalMarginUsed":"250"},"assetPositions":[{"type":"oneWay","position":{"coin":"io:NVDA","szi":"-2.666","liquidationPx":"222.5"}}],"time":1794029129448i64}),
-        "userFills" => json!([{"coin":"io:NVDA","px":"187.50","sz":"2.666","fee":"0.045","tid":4242,"time":1794029000000i64,"oid":9,"cloid": *m.cloid_for_fills.lock()}]),
+        "userFills" if m.hide_hl_fills.load(Ordering::SeqCst) => json!([]),
+        "userFills" if !m.cloid_for_fills.lock().is_empty() => json!([{"coin":"io:NVDA","px":"187.50","sz":"2.666","fee":"0.045","tid":4242,"time":1794029000000i64,"oid":9,"cloid": *m.cloid_for_fills.lock()}]),
+        "userFills" => json!(m.hl_fills.lock().clone()),
         "userAbstraction" => json!("default"),
-        "orderStatus" => json!({"status":"order","order":{"status":"filled"}}),
+        "orderStatus" => json!({"status":"order","order":{"status":m.hl_order_status.lock().as_deref().unwrap_or("filled")}}),
         "openOrders" => m.open_orders.lock().clone(),
         _ => json!({}),
     })
@@ -76,6 +92,8 @@ async fn send_tx(State(m): State<Mock>, body: String) -> Json<Value> {
 }
 
 async fn account(State(m): State<Mock>) -> Json<Value> {
+    m.lt_request_started_ms.store(now_wall_ms() as u64, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(m.lt_response_delay_ms.load(Ordering::SeqCst))).await;
     let positions = m.lt_positions.lock().clone().unwrap_or_else(|| json!([{"market_id":15,"sign":1,"position":"2.6660","liquidation_price":"150.5"}]));
     Json(json!({"code":200,"accounts":[{"index":7,"total_asset_value":"5010.25","available_balance":"4000","cross_initial_margin_requirement":"600","positions":positions}]}))
 }
@@ -149,7 +167,7 @@ async fn hl_order_flow_produces_ordered_events_with_a_signed_request() {
         v
     };
     assert!(matches!(kinds[0], OrderEventKind::Acked));
-    assert!(matches!(&kinds[1], OrderEventKind::Fill { qty, px, .. } if *qty == Qty::parse("2.666").unwrap() && *px == Px::parse("187.52").unwrap()));
+    assert!(matches!(&kinds[1], OrderEventKind::Fill { qty, px, fee_usd } if *qty == Qty::parse("2.666").unwrap() && *px == Px::parse("187.521").unwrap() && *fee_usd == 0.045));
     assert!(matches!(kinds[2], OrderEventKind::Done { reason: DoneReason::Filled }));
     // 服务端收到的是签名过的 order 动作，cloid 能还原
     let b = mock.exchange_bodies.lock()[0].clone();
@@ -198,12 +216,12 @@ async fn lost_http_response_is_recovered_by_reconcile_exactly_once() {
             got.push(e.kind);
         }
     }
-    assert!(matches!(&got[0], OrderEventKind::Fill { qty, .. } if *qty == Qty::parse("2.666").unwrap()));
+    assert!(matches!(&got[1], OrderEventKind::Fill { qty, fee_usd, .. } if *qty == Qty::parse("2.666").unwrap() && *fee_usd == 0.045));
     assert!(matches!(got.last().unwrap(), OrderEventKind::Done { reason: DoneReason::Filled }));
     // 再对账一次：已经报告过，不会重复
     gw.handle(&Command::Reconcile { cid: r.cid }, 0);
     tokio::time::sleep(Duration::from_millis(400)).await;
-    assert!(rx.try_recv().is_err());
+    assert!(no_more_orders(&mut rx));
 }
 
 #[tokio::test]
@@ -327,10 +345,10 @@ async fn maker_order_http_only_acks_and_the_private_stream_drives_fills_and_done
 }
 
 #[tokio::test]
-async fn ws_fills_of_unknown_or_ioc_orders_are_ignored() {
+async fn rest_and_ws_ioc_fills_are_deduplicated_and_foreign_orders_are_ignored() {
     let (base, mock) = start_mock().await;
     let (mut gw, mut rx) = gateways(&base);
-    // IOC 单已经由 HTTP 响应报告了成交；同一笔成交再经 WS 到达不能重复计入
+    // IOC 已由 REST userFills 报告；WS 重复到达不能重复计入
     gw.handle(&Command::Place(req(Venue::Hyperliquid, 1, Side::Sell)), 0);
     assert_eq!(drain(&mut rx, 3).await.len(), 3);
     let cloid = cloid_of(&mock, 0);
@@ -343,6 +361,92 @@ async fn ws_fills_of_unknown_or_ioc_orders_are_ignored() {
     gw.on_hl_ws(&json!({"channel":"userFills","data":{"isSnapshot":true,"user":"0xuser","fills":[{"coin":"io:NVDA","px":"187.5","sz":"1","fee":"0","tid":5,"time":1,"oid":1,"cloid":foreign}]}}));
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(no_more_orders(&mut rx));
+}
+
+#[tokio::test]
+async fn ioc_uses_actual_fees_even_when_the_template_fee_is_zero() {
+    let (base, mock) = start_mock().await;
+    let (mut gw, mut rx) = gateways(&base);
+    Arc::make_mut(&mut gw.specs)[0].fee_a_bp = 0.0;
+    let r = req(Venue::Hyperliquid, 201, Side::Sell);
+    gw.handle(&Command::Place(r.clone()), 0);
+    let events = drain(&mut rx, 3).await;
+    assert!(matches!(&events[1], OrderEventKind::Fill { fee_usd, px, .. }
+        if *fee_usd == 0.045 && *px == Px::from_f64(187.521)));
+    let fills = mock.hl_fills.lock().clone();
+    gw.on_hl_ws(&json!({"channel":"userFills","data":{"fills":fills}}));
+    gw.handle(&Command::Reconcile { cid: r.cid }, 0);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(no_more_orders(&mut rx), "WS + 重复 REST 不能重复费用或成交");
+}
+
+#[tokio::test]
+async fn partial_ioc_waits_for_all_actual_fills_before_emitting_done() {
+    let (base, mock) = start_mock().await;
+    mock.hide_hl_fills.store(true, Ordering::SeqCst);
+    *mock.hl_partial_qty.lock() = Some("0.5".into());
+    let (mut gw, mut rx) = gateways(&base);
+    let r = req(Venue::Hyperliquid, 202, Side::Sell);
+    gw.handle(&Command::Place(r.clone()), 0);
+    assert!(matches!(drain(&mut rx, 1).await[0], OrderEventKind::Acked));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(no_more_orders(&mut rx), "HTTP filled 和较早的 REST 状态不能凭空生成成交/终态");
+    let cloid = cloid_of(&mock, 0);
+    let mut foreign = cloid.clone();
+    foreign.replace_range(foreign.len() - 1.., if cloid.ends_with('0') { "1" } else { "0" });
+    gw.on_hl_ws(&ws_fill(&foreign, 301, "0.1"));
+    gw.on_hl_ws(&ws_status(&foreign, "canceled"));
+    assert!(no_more_orders(&mut rx), "解码 intent 相同但完整 cloid 不同，仍是外部订单");
+    gw.on_hl_ws(&ws_fill(&cloid, 301, "0.1"));
+    assert!(matches!(drain(&mut rx, 1).await[0], OrderEventKind::Fill { .. }));
+    assert!(no_more_orders(&mut rx));
+    gw.on_hl_ws(&ws_fill(&cloid, 302, "0.4"));
+    let events = drain(&mut rx, 2).await;
+    assert!(matches!(events[0], OrderEventKind::Fill { .. }));
+    assert!(matches!(events[1], OrderEventKind::Done { reason: DoneReason::Expired }));
+    gw.on_hl_ws(&ws_fill(&cloid, 302, "0.4"));
+    assert!(no_more_orders(&mut rx));
+}
+
+#[tokio::test]
+async fn canceled_ioc_without_http_total_does_not_drop_late_fills() {
+    let (base, mock) = start_mock().await;
+    mock.hl_down.store(true, Ordering::SeqCst);
+    *mock.hl_order_status.lock() = Some("canceled".into());
+    let (mut gw, mut rx) = gateways(&base);
+    let r = req(Venue::Hyperliquid, 203, Side::Sell);
+    gw.handle(&Command::Place(r.clone()), 0);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let cloid = cloid_of(&mock, 0);
+    gw.on_hl_ws(&ws_fill(&cloid, 401, "0.1"));
+    let events = drain(&mut rx, 2).await;
+    assert!(matches!(events[0], OrderEventKind::Acked));
+    assert!(matches!(events[1], OrderEventKind::Fill { .. }));
+    gw.handle(&Command::Reconcile { cid: r.cid }, 0);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(no_more_orders(&mut rx), "canceled 状态没有累计成交量，不能把第一笔明细当成全部成交");
+    gw.on_hl_ws(&ws_fill(&cloid, 402, "0.4"));
+    assert!(matches!(drain(&mut rx, 1).await[0], OrderEventKind::Fill { .. }));
+    assert!(no_more_orders(&mut rx));
+    // 只有拿到权威累计数量，才能确认迟到明细已齐并结束第一腿。
+    gw.expect_hl_fills(r.cid, Qty::from_f64(0.5), DoneReason::Expired, now_wall_ms());
+    assert!(matches!(drain(&mut rx, 1).await[0], OrderEventKind::Done { reason: DoneReason::Expired }));
+}
+
+#[tokio::test]
+async fn a_slow_lighter_rest_response_cannot_outrank_a_newer_ws_position() {
+    let (base, mock) = start_mock().await;
+    mock.lt_response_delay_ms.store(100, Ordering::SeqCst);
+    let (gw, _) = gateways(&base);
+    let lane = gw.lanes.get(&0).unwrap().clone();
+    let task = tokio::spawn(async move { fetch_lighter_positions(&lane, &gw.specs).await.unwrap() });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while mock.lt_request_started_ms.load(Ordering::SeqCst) == 0 { tokio::time::sleep(Duration::from_millis(1)).await; }
+    }).await.unwrap();
+    let newer_ws_ts = mock.lt_request_started_ms.load(Ordering::SeqCst) as i64 + 1;
+    let (positions, ..) = task.await.unwrap();
+    assert!(!positions.is_empty());
+    assert!(positions.iter().all(|p| p.ts_ms < newer_ws_ts), "旧 REST 必须保留较早的时间，Portfolio 才能拒绝覆盖较新的 WS 持仓");
 }
 
 #[tokio::test]
@@ -403,7 +507,7 @@ async fn cancel_of_an_already_filled_order_is_resolved_by_reconcile_not_guessed(
     assert!(matches!(&k[0], OrderEventKind::Fill { qty, .. } if *qty == Qty::parse("2.666").unwrap()), "{k:?}");
     assert!(matches!(k[1], OrderEventKind::Done { reason: DoneReason::Filled }), "{k:?}");
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(rx.try_recv().is_err());
+    assert!(no_more_orders(&mut rx));
 }
 
 #[tokio::test]
@@ -539,15 +643,19 @@ async fn a_reconnect_does_not_report_the_same_lighter_fill_twice() {
     let coi = ClientId { lane: 0, intent: 5, leg: 1, attempt: 0 }.to_lt() as i64;
     let (url, conns) = start_lt_stream(vec![
         // 第 1 次连接：3 张里成交了 1 张，挂着；然后连接断开
-        vec![lt_order_msg("update", coi, "open", "1.0000", "2.0000")],
+        vec![lt_order_msg("update", coi + 100, "filled", "3.0000", "0.0000"),
+             lt_order_msg("update", coi, "open", "1.0000", "2.0000")],
         // 第 2 次连接：快照里这笔订单的最新状态——余下的被撤了（IOC 没吃完），累计成交仍是 1
         vec![lt_order_msg("subscribed", coi, "canceled-too-much-slippage", "1.0000", "2.0000")],
     ])
     .await;
     let (base, _mock) = start_mock().await;
-    let (gw, mut rx) = gateways(&base);
+    let (mut gw, mut rx) = gateways(&base);
+    let mut order = req(Venue::Lighter, 5, Side::Buy);
+    order.cid.leg = 1;
+    gw.handle(&Command::Place(order), 0);
     let lane = gw.lanes.get(&0).unwrap().clone();
-    let task = tokio::spawn(lighter_private_loop(lane, gw.specs.clone(), gw.tx.clone(), url, gw.health.clone(), "io".into()));
+    let task = tokio::spawn(lighter_private_loop(gw, lane, url));
 
     // 收集订单回报，直到这笔订单的终态
     let (mut fills, mut done) = (vec![], None);
@@ -650,4 +758,69 @@ fn link_alert_texts_are_classified() {
     assert!(!is_link_alert("全撤中一笔失败: 拒绝"));
     assert!(!is_link_alert("全撤中一笔传输错误: x"));
     assert!(!is_link_alert("60 秒内被拒单 3 次"));
+}
+
+#[tokio::test]
+async fn diagnostics_preserve_no_fill_and_capture_books_at_actual_send() {
+    let (base, mock) = start_mock().await;
+    mock.hl_no_fill.store(true, Ordering::SeqCst);
+    let (mut gw, mut rx) = gateways(&base);
+    let now = now_wall_ms();
+    let book = |ask| moi_core::BookTrace {
+        received_ms: Some(now), exchange_ms: Some(now - 10), connected: true, synced: true,
+        stale_after_ms: 3000, bids: vec![[187.4, 10.0]], asks: vec![[ask, 10.0]],
+    };
+    gw.diagnostics.update(0, [book(187.6), book(187.6)]);
+    let lane = gw.lanes[&0].clone();
+    let lock = lane.hl.lock().await;
+    gw.handle(&Command::Place(req(Venue::Hyperliquid, 91, Side::Buy)), now);
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    gw.diagnostics.update(0, [book(188.6), book(187.6)]);
+    drop(lock);
+    assert!(matches!(recv(&mut rx).await, GwMsg::Order(OrderEvent {kind:OrderEventKind::Acked, ..})));
+    assert!(matches!(recv(&mut rx).await, GwMsg::Order(OrderEvent {kind:OrderEventKind::Done {reason:DoneReason::Expired}, ..})));
+    let rows = gw.diagnostics.take();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["stage"], "decision");
+    assert_eq!(rows[0]["touch_px"], 187.6);
+    assert_eq!(rows[1]["stage"], "send");
+    assert_eq!(rows[1]["touch_px"], 188.6, "发送时必须重新读取盘口，不能重复决策快照");
+    assert!(rows[1]["queue_ms"].as_i64().unwrap() >= 20);
+    assert_eq!(rows[1]["qty_at_limit_top20"], 0.0);
+    assert_eq!(rows[2]["outcome"], "no_fill");
+    assert_eq!(rows[2]["order_status"]["error"], "Order could not immediately match against any resting orders.");
+    assert!(rows[2]["http_elapsed_ms"].is_number());
+    let serialized = serde_json::to_string(&rows).unwrap();
+    assert!(!serialized.contains("signature"));
+    assert!(!serialized.contains("0xuser"));
+}
+
+#[tokio::test]
+async fn lighter_diagnostics_capture_send_after_preparation_and_accepted_response() {
+    let (base, _) = start_mock().await;
+    let (mut gw, rx) = gateways(&base);
+    gw.handle(&Command::Place(req(Venue::Lighter, 92, Side::Buy)), now_wall_ms());
+    let mut link = LiveLink::new(gw, rx, PrivateTasks::default());
+    let rows = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut rows = vec![];
+        loop {
+            rows.extend(link.take_diagnostics());
+            if rows.iter().any(|r| r["stage"] == "response") { break rows; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1]["stage"], "send");
+    assert_eq!(rows[2]["outcome"], "accepted");
+    assert_eq!(rows[2]["code"], 200);
+    assert!(link.poll().is_empty(), "sendTx 接受不能冒充成交");
+}
+
+#[tokio::test]
+async fn bot_startup_sets_selected_leverage_on_both_exchanges() {
+    let (base, mock) = start_mock().await;
+    let (gw, _rx) = gateways(&base);
+    assert!(gw.setup_leverage(5).await.is_empty());
+    assert!(mock.exchange_bodies.lock().iter().any(|v| v["action"]["type"] == "updateLeverage" && v["action"]["leverage"] == 5));
+    assert!(mock.send_tx_forms.lock().iter().any(|v| v.contains("tx_type=20")));
 }

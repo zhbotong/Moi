@@ -273,7 +273,6 @@ export interface HedgePreview {
   equity_hl: number;
   equity_lt: number;
   basis: 'paper' | 'live';
-  probation: boolean;
   global_max_leg_leverage: number;
   rows: HedgePreviewRow[];
 }
@@ -299,7 +298,7 @@ export interface PaperCfg {
   seed: number;
 }
 
-export type BotAlgo = 'e1' | 'e3';
+export type BotAlgo = 'e1';
 export type BotFirstLeg = 'hyperliquid' | 'lighter' | 'auto';
 
 /** 实盘配置：账户只以 id 引用，密钥始终在保险库里 */
@@ -312,27 +311,11 @@ export interface LiveConfigRow {
   key_guard: number;
   leverage: number;
   set_leverage: boolean;
-  round_trips: number;
   live_since: number | null;
-  probation_cleared_at: number | null;
   updated_at: number;
 }
 
-/** 试用期：完成 20 个实盘来回（或实盘运行 72 小时）之前，层数钳到 1、单笔额钳到小额 */
-export interface Probation {
-  /** 配置里是否启用试用期；false 时 active 恒为 false */
-  required: boolean;
-  active: boolean;
-  round_trips: number;
-  need_round_trips: number;
-  hours_live: number | null;
-  need_hours: number;
-  can_clear: boolean;
-}
-
 export interface LiveStatus {
-  probation: boolean;
-  probation_u_usd: number;
   clamps: string[];
   lighter_stream_up: boolean;
   hl_stream_up: boolean;
@@ -343,9 +326,6 @@ export interface LiveStatus {
 
 export interface LiveInfo {
   config: LiveConfigRow;
-  probation: Probation;
-  /** 第一次纸面启动距今多少天 */
-  paper_days: number | null;
   status: LiveStatus | null;
   /** 库里保存的未平 lot 个数（> 0 = 交易所上有对应的真实持仓：不能改匹配对 / 删除 / 切回纸面） */
   open_lots: number;
@@ -366,7 +346,16 @@ export interface PreflightResult {
   secret_required: boolean;
 }
 
+export interface BotSizing {
+  leverage: number;
+  max_order_usd: number;
+  max_position_usd: number;
+}
+
+export const DEFAULT_SIZING: BotSizing = { leverage: 3, max_order_usd: 500, max_position_usd: 2000 };
+
 export interface Bot {
+  sizing?: BotSizing | null;
   id: number;
   name: string;
   note: string;
@@ -509,7 +498,7 @@ export interface Pnl {
   total_usd: number;
 }
 
-export const ALGO_LABEL: Record<BotAlgo, string> = { e1: 'E1 吃单对冲', e3: 'E3 HL 挂单' };
+export const ALGO_LABEL: Record<BotAlgo, string> = { e1: 'E1 吃单对冲' };
 export const FIRST_LEG_LABEL: Record<BotFirstLeg, string> = { hyperliquid: 'Hyperliquid 先', lighter: 'Lighter 先', auto: '自动' };
 
 export const DEFAULT_PAPER: PaperCfg = { init_equity_usd: 5000, hl_latency_ms: 900, lighter_latency_ms: 400, jitter_ms: 150, depth_haircut: 0.5, seed: 42 };

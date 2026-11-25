@@ -97,14 +97,6 @@ impl JobCtl {
     }
 }
 
-fn parse_algo(a: &str) -> Algo {
-    if a == "e3" {
-        Algo::E3
-    } else {
-        Algo::E1
-    }
-}
-
 fn parse_first_leg(a: &str) -> FirstLeg {
     match a {
         "lighter" => FirstLeg::Lighter,
@@ -130,7 +122,7 @@ fn execute(cfg: &BacktestConfig, params: &ParamSet, pairs: &[BotPairSpec], hl_di
             c
         })
         .collect();
-    let runner = build_runner(params, &cfg.risk, parse_algo(&cfg.algo), parse_first_leg(&cfg.first_leg), &cfg.paper, pairs, calendar, None, cfg.hedge.as_ref());
+    let runner = build_runner(params, &cfg.risk, Algo::E1, parse_first_leg(&cfg.first_leg), &cfg.paper, pairs, calendar, None, cfg.hedge.as_ref());
     let mut report: Report = run_backtest_with(runner, &pair_cfgs, &frames, cfg.tick_ms, &mut |done, total| {
         ctl.progress.store(((done as f64 / total.max(1) as f64) * 1e6) as u64, Ordering::Relaxed);
         !ctl.cancel.load(Ordering::Relaxed)
@@ -146,6 +138,9 @@ fn execute(cfg: &BacktestConfig, params: &ParamSet, pairs: &[BotPairSpec], hl_di
 impl Runtime {
     /// 创建并排队一个回测作业，立刻返回（作业在后台跑）。
     pub async fn start_backtest(self: &Arc<Self>, req: BacktestRequest) -> Result<BacktestJob, BotError> {
+        if req.algo != "e1" {
+            return Err(BotError::Invalid("仅支持 E1 吃单对冲回测".into()));
+        }
         let rec = self.recorder.lock().clone().ok_or_else(|| BotError::Invalid("行情录制没有配置（[strategy] 里没有可用的录制目录）".into()))?;
         if req.from_ms >= req.to_ms {
             return Err(BotError::Invalid("时间范围不合法：起点必须早于终点".into()));

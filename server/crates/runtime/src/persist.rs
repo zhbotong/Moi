@@ -240,7 +240,7 @@ impl Persist {
         self.store.lock().get_estimator_state(scope, scope_id, pair, hash, now_ms, MAX_AGE_MS).ok().flatten()
     }
 
-    /// 必须写进去的状态（实盘 lot、意图序号高水位、试用期计数）：和 `bar` / `bot_events` 不同，这些**不能丢，也不能乱序**。
+    /// 必须写进去的状态（实盘 lot、意图序号高水位）：和 `bar` / `bot_events` 不同，这些**不能丢，也不能乱序**。
     /// 不走会丢弃的队列；也不能每次都 `spawn_blocking` 一个新任务——两次相邻的写（比如 lot 先后两个版本）会落在不同线程上，
     /// 旧的可能比新的晚拿到数据库锁，把旧数据覆盖到新数据上，重启对账就拿到了过期的 lot。所以全部交给一个专用线程按入队顺序写。
     /// 失败会记 error 日志。不依赖 tokio 运行时。

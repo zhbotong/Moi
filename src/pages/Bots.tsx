@@ -219,7 +219,7 @@ export default function Bots() {
         }}
       />
       <BotDetail bot={detail} focus={focus} staleSince={staleSince} open={detailId != null && detail != null} onClose={() => setDetailId(null)} actions={actions} busy={detail ? busy.has(detail.id) : false} onEdit={(b) => setForm({ bot: b })} onRefresh={refresh} />
-      <LiveGate bot={gate} probationUsd={runtime?.live?.probation_u_usd} probationRequired={runtime?.live?.require_probation !== false} onClose={() => setGate(null)} onStarted={refresh} />
+      <LiveGate bot={gate} onClose={() => setGate(null)} onStarted={refresh} />
     </>
   );
 }

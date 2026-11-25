@@ -4,8 +4,7 @@
 //! - 账户只以 id 引用（密钥在保险库里，这里一个字节的密钥都没有）；账户被实盘配置用着就删不掉；
 //! - `account_seq`：每个 Lighter 账户的**意图序号高水位**。Lighter 的 `client_order_index` 里没有随机部分，
 //!   序号一旦复用，上一次运行里某个订单的迟到回报会被当成新意图的成交（幽灵成交）；所以每次实盘启动都从
-//!   “高水位 + 1,000,000”开始，跨重启单调递增；
-//! - 试用期：实盘完成 20 个来回（或 72 小时）之前，Bot 被钳在 1 层、小额；解除是显式、带审计的动作。
+//!   “高水位 + 1,000,000”开始，跨重启单调递增。
 
 use crate::{Result, Store, StoreError};
 use rusqlite::{params, OptionalExtension};
@@ -57,11 +56,8 @@ pub struct BotLiveRow {
     pub leverage: i64,
     /// 启动时是否替 Hyperliquid 主 dex 设置逐仓杠杆；HIP-3 始终设置全仓。
     pub set_leverage: bool,
-    /// 实盘已完成的来回数（试用期计数）
-    pub round_trips: i64,
     /// 第一次实盘启动的时间
     pub live_since: Option<i64>,
-    pub probation_cleared_at: Option<i64>,
     pub updated_at: i64,
 }
 
@@ -76,7 +72,7 @@ pub struct BotLiveInput {
     pub set_leverage: bool,
 }
 
-const LIVE_COLS: &str = "bot_id, hl_account_id, lt_account_id, lt_tier, key_open, key_guard, leverage, set_leverage, round_trips, live_since, probation_cleared_at, updated_at";
+const LIVE_COLS: &str = "bot_id, hl_account_id, lt_account_id, lt_tier, key_open, key_guard, leverage, set_leverage, live_since, updated_at";
 
 fn live_of(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotLiveRow> {
     Ok(BotLiveRow {
@@ -88,10 +84,8 @@ fn live_of(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotLiveRow> {
         key_guard: r.get(5)?,
         leverage: r.get(6)?,
         set_leverage: r.get::<_, i64>(7)? != 0,
-        round_trips: r.get(8)?,
-        live_since: r.get(9)?,
-        probation_cleared_at: r.get(10)?,
-        updated_at: r.get(11)?,
+        live_since: r.get(8)?,
+        updated_at: r.get(9)?,
     })
 }
 
@@ -100,7 +94,7 @@ impl Store {
         Ok(self.conn.query_row(&format!("SELECT {LIVE_COLS} FROM bot_live WHERE bot_id=?1"), params![bot_id], live_of).optional()?)
     }
 
-    /// 写入（覆盖）一个 Bot 的实盘配置。试用期计数、首次实盘时间保持不变。
+    /// 写入（覆盖）一个 Bot 的实盘配置。首次实盘时间保持不变。
     pub fn put_bot_live(&self, bot_id: i64, i: &BotLiveInput, now_ms: i64) -> Result<BotLiveRow> {
         let n = self.conn.execute(
             "INSERT INTO bot_live (bot_id, hl_account_id, lt_account_id, lt_tier, key_open, key_guard, leverage, set_leverage, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
@@ -148,20 +142,6 @@ impl Store {
     /// 第一次实盘启动：记下时间（只记第一次）
     pub fn mark_live_since(&self, bot_id: i64, now_ms: i64) -> Result<()> {
         self.conn.execute("UPDATE bot_live SET live_since=?2 WHERE bot_id=?1 AND live_since IS NULL", params![bot_id, now_ms])?;
-        Ok(())
-    }
-
-    /// 实盘又完成了 `n` 个来回（试用期计数）
-    pub fn add_live_round_trips(&self, bot_id: i64, n: i64) -> Result<()> {
-        self.conn.execute("UPDATE bot_live SET round_trips = round_trips + ?2 WHERE bot_id=?1", params![bot_id, n.max(0)])?;
-        Ok(())
-    }
-
-    /// 显式解除试用期（API 层负责审计）
-    pub fn clear_probation(&self, bot_id: i64, now_ms: i64) -> Result<()> {
-        if self.conn.execute("UPDATE bot_live SET probation_cleared_at=?2 WHERE bot_id=?1", params![bot_id, now_ms])? == 0 {
-            return Err(StoreError::NotFound);
-        }
         Ok(())
     }
 
@@ -237,7 +217,7 @@ mod tests {
         let hl = account(&mut s, "hyperliquid", "hl-1");
         let lt = account(&mut s, "lighter", "lt-1");
         let st = s.create_strategy("t", "", "{}", "o", "", 1).unwrap();
-        let bot = s.create_bot(&NewBot { name: "b".into(), note: String::new(), strategy_id: st.id, mode: "paper".into(), algo: "e1".into(), first_leg: "hyperliquid".into(), paper_cfg_json: "{}".into(), hedge_cfg_json: String::new() }, &[], 1).unwrap();
+        let bot = s.create_bot(&NewBot { name: "b".into(), note: String::new(), strategy_id: st.id, mode: "paper".into(), algo: "e1".into(), first_leg: "hyperliquid".into(), sizing_json: String::new(), paper_cfg_json: "{}".into(), hedge_cfg_json: String::new() }, &[], 1).unwrap();
         (s, bot.id, hl, lt)
     }
 
@@ -246,24 +226,20 @@ mod tests {
     }
 
     #[test]
-    fn live_config_round_trips_and_keeps_probation_progress_across_edits() {
+    fn live_config_keeps_live_since_across_edits() {
         let (s, bot, hl, lt) = setup();
         assert!(s.get_bot_live(bot).unwrap().is_none());
         let row = s.put_bot_live(bot, &input(hl, lt), 10).unwrap();
-        assert_eq!((row.key_open, row.key_guard, row.round_trips, row.live_since, row.probation_cleared_at), (4, 5, 0, None, None));
+        assert_eq!((row.key_open, row.key_guard, row.live_since), (4, 5, None));
         s.mark_live_since(bot, 20).unwrap();
         s.mark_live_since(bot, 99).unwrap(); // 只记第一次
-        s.add_live_round_trips(bot, 3).unwrap();
-        // 改配置（换 key）不能清零试用期进度，也不能改首次实盘时间
+        // 改配置（换 key）不能改首次实盘时间
         let mut i = input(hl, lt);
         i.key_open = 6;
         let row = s.put_bot_live(bot, &i, 30).unwrap();
-        assert_eq!((row.key_open, row.round_trips, row.live_since, row.updated_at), (6, 3, Some(20), 30));
-        s.clear_probation(bot, 40).unwrap();
-        assert_eq!(s.get_bot_live(bot).unwrap().unwrap().probation_cleared_at, Some(40));
+        assert_eq!((row.key_open, row.live_since, row.updated_at), (6, Some(20), 30));
         assert!(matches!(s.put_bot_live(9999, &input(hl, lt), 1), Err(StoreError::Data(_))));
         assert!(matches!(s.put_bot_live(bot, &input(hl, 9999), 1), Err(StoreError::Data(_))));
-        assert!(matches!(s.clear_probation(9999, 1), Err(StoreError::NotFound)));
     }
 
     #[test]

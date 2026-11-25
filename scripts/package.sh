@@ -30,11 +30,12 @@ done
 
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 PKG="release/moi-$STAMP"
-mkdir -p "$PKG/lib" "$PKG/config" "$PKG/deploy"
+mkdir -p "$PKG/lib" "$PKG/config" "$PKG/deploy" "$PKG/scripts"
 install -m 755 "$BIN" "$PKG/moid"
 install -m 644 "$LIB" "$LIB.sha256" server/lib/LICENSE-lighter-go "$PKG/lib/"
 install -m 644 deploy/moi.toml "$PKG/config/moi.toml.example"
 install -m 644 deploy/moi.service deploy/moi-caddy.service deploy/Caddyfile "$PKG/deploy/"
+install -m 755 scripts/analyze-execution.py "$PKG/scripts/"
 
 cat > "$PKG/INSTALL.txt" <<'EOF'
 Moi 发布包 · 安装说明（线上布局见项目 README「生产部署」）
@@ -44,6 +45,7 @@ Moi 发布包 · 安装说明（线上布局见项目 README「生产部署」�
   lib/lighter-signer-linux.so   Lighter 官方签名库（Apache-2.0，许可证和校验和在同目录）
   config/moi.toml.example       配置样例（和线上 /opt/moi/config/moi.toml 同款）
   deploy/                       moi.service / moi-caddy.service / Caddyfile
+  scripts/analyze-execution.py   只读分析 Bot 的 IOC 执行记录与候选容忍值
   SHA256SUMS  VERSION.txt
 
 服务器上放哪（和 moi.service 里写的一致）：

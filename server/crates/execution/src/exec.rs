@@ -3,7 +3,7 @@
 
 use crate::order::{OrderRec, OrderState};
 use crate::price::PriceRule;
-use moi_core::trade::{ClientId, Class, Command, Dir, LaneId, OrderEvent, OrderEventKind, OrderReq, Side, Tif};
+use moi_core::trade::{ClientId, Class, Command, Dir, LaneId, OrderEvent, OrderReq, Side, Tif};
 use moi_core::{Px, Qty, Venue};
 use std::collections::HashMap;
 
@@ -33,16 +33,15 @@ pub struct IntentSpec {
     pub qty: Qty,
     /// 第一腿（慢腿）所在交易所
     pub first: Venue,
-    /// 第一腿的限价：Taker 时是 IOC 保护价，Maker 时是挂单价（均已取整）
+    /// 第一腿的 IOC 保护价（已取整）
     pub first_limit: Px,
     pub mode: ExecMode,
 }
 
-/// E1 = 先吃单再对冲；E3 = 先在 Hyperliquid 挂 post-only 单，成交后在 Lighter 吃单对冲
+/// 两腿依次以 IOC 执行
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ExecMode {
     Taker,
-    Maker,
 }
 
 impl IntentSpec {
@@ -62,10 +61,6 @@ pub enum IntentState {
     First,
     /// 对冲腿在途
     Hedge,
-    /// E3：挂单在簿上等成交
-    Resting,
-    /// E3：撤单（或改价前的撤单）已发出，等确认
-    Canceling,
     Completed,
     /// 第一腿无成交，无敞口
     Aborted,
@@ -91,12 +86,6 @@ impl LegAcc {
     }
 }
 
-impl Intent {
-    pub fn mode_is_maker(&self) -> bool {
-        self.spec.mode == ExecMode::Maker
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct Intent {
     pub id: u64,
@@ -108,22 +97,7 @@ pub struct Intent {
     pub first_cid: ClientId,
     pub second_cid: Option<ClientId>,
     pub hedge_qty: Qty,
-    // ---- 以下仅 Maker（E3）使用
-    pub maker_cid: ClientId,
-    pub maker_px: Px,
-    pub maker_acked: bool,
-    /// 撤单要等挂单被交易所确认（Acked）后才能发：否则撤单先到、挂单后到，会留下一张撤不掉的单
-    pub cancel_pending: bool,
-    pub maker_open: bool,
-    pub pending_requote: Option<Px>,
-    pub hedges: Vec<ClientId>,
-    pub hedge_seq: u8,
-    /// 已成交但还不足一个最小步长、暂未对冲的零头
-    pub carry: Qty,
-    pub step: Qty,
-    pub rest_since: i64,
-    pub requotes: u32,
-    pub cancel_reason: Option<String>,
+
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -166,9 +140,6 @@ enum TimerKind {
     Recon(ClientId),
     /// 守护订单的看门狗：超时仍没有终态就转 Unknown 并对账
     GuardWatch(ClientId),
-    /// E3 的对冲单 / 撤单看门狗：同样的处理
-    HedgeWatch(ClientId),
-    CancelWatch(ClientId),
 }
 
 const RECON_EVERY_MS: i64 = 2_000;
@@ -234,22 +205,23 @@ impl Exec {
     /// 该 (lane, 品种) 上是否有未了结的意图（第一腿、对冲腿在途，或已交接给守护但还没结算）。
     /// 开新仓/平仓前用来串行化：同一个 (lane, 品种) 同一时刻只处理一个意图，否则两个意图的敞口会混在一起无法归属。
     pub fn busy(&self, lane: LaneId, pair: u16) -> bool {
-        self.intents.values().any(|i| i.spec.lane == lane && i.spec.pair == pair && matches!(i.state, IntentState::First | IntentState::Hedge | IntentState::Handover | IntentState::Resting | IntentState::Canceling))
+        self.intents.values().any(|i| i.spec.lane == lane && i.spec.pair == pair && matches!(i.state, IntentState::First | IntentState::Hedge | IntentState::Handover))
     }
-    /// 已交接意图的“领先腿”（第一腿所在的交易所）——守护补腿应当动另一所
+    /// 未结算意图的实际成交增量，含守护回滚；不含账户上的手工/其他程序交易。
+    pub fn position_delta(&self, lane: LaneId, venue: Venue, pair: u16) -> Qty {
+        Qty(self.intents.values().filter(|i| i.spec.lane == lane && i.spec.pair == pair)
+            .map(|i| Qty::from_f64(i.legs[venue.code() as usize].net_qty()).0 * i.spec.side_on(venue).sign()).sum())
+    }
+    /// 不因回报超时而把订单视为已经结束。
+    pub fn has_unresolved_orders(&self, lane: LaneId, pair: u16) -> bool {
+        self.orders.values().any(|o| o.req.cid.lane == lane.0 && o.req.pair == pair && !o.state.is_terminal())
+    }
+    /// 实际成交中多出来的那一腿是领先腿；平仓与过量对冲也按真实增量判断。
     pub fn handover_lead(&self, lane: LaneId, pair: u16) -> Option<Venue> {
-        self.guard_intent(lane, pair).and_then(|id| self.intents.get(&id)).map(|i| i.spec.first)
-    }
-    /// 守护成交应当归属的意图：优先是已交接的；否则是仍在挂单的 E3 意图——守护可能在挂单意图收尾之前就介入
-    /// （例如对冲单只成交了一部分），它补的那一腿必须算进这个意图，开出的 lot 数量才是真实的对冲量。
-    pub fn guard_intent(&self, lane: LaneId, pair: u16) -> Option<u64> {
-        self.handover_intent(lane, pair).or_else(|| {
-            self.intents
-                .values()
-                .filter(|i| i.spec.lane == lane && i.spec.pair == pair && matches!(i.state, IntentState::Resting | IntentState::Canceling))
-                .map(|i| i.id)
-                .max()
-        })
+        let a = self.position_delta(lane, Venue::Hyperliquid, pair).0;
+        let b = self.position_delta(lane, Venue::Lighter, pair).0;
+        if a + b == 0 { return None; }
+        Some(if a.signum() == (a + b).signum() { Venue::Hyperliquid } else { Venue::Lighter })
     }
     /// 是否有可能产生对冲的在途订单：对冲守护据此避免与进行中的 E1 重复补腿
     pub fn covered(&self, lane: LaneId, pair: u16, now_ms: i64) -> bool {
@@ -314,7 +286,7 @@ impl Exec {
         self.timer(now_ms + self.params.t1_ms, id, TimerKind::T1, out);
         self.intents.insert(
             id,
-            Intent { id, spec, state: IntentState::First, created_ms: now_ms, legs: Default::default(), first_cid: cid, second_cid: None, hedge_qty: Qty::ZERO, maker_cid: cid, maker_px: Px::ZERO, maker_acked: false, cancel_pending: false, maker_open: false, pending_requote: None, hedges: vec![], hedge_seq: 0, carry: Qty::ZERO, step: Qty(1), rest_since: now_ms, requotes: 0, cancel_reason: None },
+            Intent { id, spec, state: IntentState::First, created_ms: now_ms, legs: Default::default(), first_cid: cid, second_cid: None, hedge_qty: Qty::ZERO },
         );
         id
     }
@@ -366,31 +338,6 @@ impl Exec {
         if let OrderState::Rejected = self.orders.get(&ev.cid).map(|o| o.state).unwrap_or(OrderState::New) {
             res.push(ExecOut::Rejected { intent: intent_id, venue, reason: reject.clone().unwrap_or_default() });
         }
-        // E3 挂单意图：成交即对冲，终态推进收尾
-        if leg != 2 && self.intents.get(&intent_id).map_or(false, |i| i.mode_is_maker()) {
-            if leg == 0 {
-                if matches!(ev.kind, OrderEventKind::Acked) {
-                    self.maker_acked(intent_id, ev.cid, out);
-                }
-                if let Some((qty, _, _)) = fill {
-                    self.maker_fill(intent_id, qty, now_ms, q, out);
-                }
-                if terminal {
-                    self.maker_order_done(intent_id, ev.cid, now_ms, out);
-                }
-            } else if terminal {
-                // 对冲单只成交了一部分：有进展就立刻补齐剩余（不等守护的宽限期）；一点都没成交（被拒/停牌）则留给守护的价格阶梯
-                let (asked, got) = self.orders.get(&ev.cid).map_or((Qty::ZERO, Qty::ZERO), |o| (o.req.qty, o.filled));
-                if got.0 > 0 && got.0 < asked.0 {
-                    if let Some(it) = self.intents.get_mut(&intent_id) {
-                        it.carry = Qty(it.carry.0 + asked.0 - got.0);
-                    }
-                    self.maker_fill(intent_id, Qty::ZERO, now_ms, q, out);
-                }
-            }
-            self.maybe_finalize_maker(intent_id, res);
-            return;
-        }
         if !terminal || leg == 2 {
             return;
         }
@@ -410,11 +357,17 @@ impl Exec {
         };
         let rec = &self.orders[&first_cid];
         let step = q.qty_step(spec.pair);
-        let filled = Qty((rec.filled.0 / step.0.max(1)) * step.0.max(1)); // 对冲数量向下取整到步长，零头记为灰尘
-        if filled.0 <= 0 {
+        let actual = rec.filled;
+        let filled = Qty((actual.0 / step.0.max(1)) * step.0.max(1));
+        if actual.0 == 0 {
             let reason = rec.reject_reason.clone().unwrap_or_else(|| "第一腿未成交".into());
             self.intents.get_mut(&id).unwrap().state = IntentState::Aborted;
             res.push(ExecOut::Aborted { intent: id, reason });
+            return;
+        }
+        if filled.0 == 0 {
+            self.intents.get_mut(&id).unwrap().state = IntentState::Handover;
+            res.push(ExecOut::Handover { intent: id, residual: actual, reason: "真实成交不足对冲步长，保留成交与费用交给守护回滚".into() });
             return;
         }
         let second = if spec.first == Venue::Hyperliquid { Venue::Lighter } else { Venue::Hyperliquid };
@@ -458,16 +411,11 @@ impl Exec {
     }
 
     fn on_second_done(&mut self, id: u64, res: &mut Vec<ExecOut>) {
-        let (hedge_qty, cid, pair) = {
-            let it = &self.intents[&id];
-            (it.hedge_qty, it.second_cid.unwrap(), it.spec.pair)
-        };
-        let s = self.orders[&cid].filled;
-        let _ = pair;
-        let residual = Qty(hedge_qty.0 - s.0);
         let it = self.intents.get_mut(&id).unwrap();
-        // 容差：一个最小步长以内视为完成（与对冲数量向下取整一致）
-        if residual.0 <= 0 {
+        // 第一腿向下取整后剩下的真实成交也必须保留，不能只比较下出的对冲数量。
+        let residual = Qty::from_f64(it.legs[it.spec.first.code() as usize].net_qty()
+            - it.legs[1 - it.spec.first.code() as usize].net_qty());
+        if residual.0.abs() <= 1 {
             it.state = IntentState::Completed;
             res.push(ExecOut::Completed { intent: id });
         } else {
@@ -476,211 +424,9 @@ impl Exec {
         }
     }
 
-    // ---------------------------------------------------------------- E3：Hyperliquid 挂单 + Lighter 吃单对冲
-
-    /// 开始一个挂单意图：在第一腿所在的交易所挂 post-only 单。`step` 是数量步长（对冲数量向下取整用）。
-    pub fn start_maker(&mut self, mut spec: IntentSpec, step: Qty, now_ms: i64, out: &mut Vec<Command>) -> u64 {
-        spec.mode = ExecMode::Maker;
-        let id = self.next_intent;
-        self.next_intent += 1;
-        let cid = ClientId { lane: spec.lane.0, intent: id, leg: 0, attempt: 0 };
-        let req = OrderReq {
-            cid,
-            venue: spec.first,
-            pair: spec.pair,
-            side: spec.side_on(spec.first),
-            qty: spec.qty,
-            limit_px: spec.first_limit,
-            tif: Tif::Alo,
-            reduce_only: false,
-            class: Class::Open,
-            expire_ms: None,
-        };
-        self.orders.insert(cid, OrderRec::new(req.clone(), now_ms));
-        out.push(Command::Place(req));
-        let px = spec.first_limit;
-        self.intents.insert(
-            id,
-            Intent {
-                id, spec, state: IntentState::Resting, created_ms: now_ms, legs: Default::default(), first_cid: cid, second_cid: None, hedge_qty: Qty::ZERO,
-                maker_cid: cid, maker_px: px, maker_acked: false, cancel_pending: false, maker_open: true, pending_requote: None, hedges: vec![], hedge_seq: 0,
-                carry: Qty::ZERO, step: Qty(step.0.max(1)), rest_since: now_ms, requotes: 0, cancel_reason: None,
-            },
-        );
-        id
-    }
-
-    fn maker_acked(&mut self, id: u64, cid: ClientId, out: &mut Vec<Command>) {
-        let Some(it) = self.intents.get_mut(&id) else { return };
-        if cid != it.maker_cid {
-            return;
-        }
-        it.maker_acked = true;
-        if it.cancel_pending {
-            it.cancel_pending = false;
-            out.push(Command::Cancel { cid: it.maker_cid });
-        }
-    }
-
-    /// 挂单（部分）成交：立即在对冲所吃单。不足一个步长的零头先攒着，下次一起对冲。
-    fn maker_fill(&mut self, id: u64, qty: Qty, now_ms: i64, q: &dyn Quotes, out: &mut Vec<Command>) {
-        let (spec, step, carry, seq, state) = {
-            let it = &self.intents[&id];
-            (it.spec.clone(), it.step.0.max(1), it.carry, it.hedge_seq, it.state)
-        };
-        let total = Qty(carry.0 + qty.0);
-        let hq = Qty((total.0 / step) * step);
-        // 已交给守护的意图不再自己对冲（否则会和守护重复补腿）；敞口由守护按持仓处理
-        if hq.0 <= 0 || seq >= 60 || !matches!(state, IntentState::Resting | IntentState::Canceling) {
-            self.intents.get_mut(&id).unwrap().carry = total;
-            return;
-        }
-        let second = if spec.first == Venue::Hyperliquid { Venue::Lighter } else { Venue::Hyperliquid };
-        let side = spec.side_on(second);
-        let buy = side == Side::Buy;
-        let slip = self.params.hedge_slip_floor_bp.max(self.params.hedge_slip_sigma_mult * q.sigma_1s(spec.pair));
-        let Some(px_ref) = q.vwap(spec.pair, second, buy, hq).or_else(|| q.best(spec.pair, second).map(|(b, a)| if buy { a } else { b })) else {
-            // 对冲所没有盘口：先不发，守护会按持仓处理
-            self.intents.get_mut(&id).unwrap().carry = total;
-            return;
-        };
-        let lim = if buy { px_ref * (1.0 + slip / 1e4) } else { px_ref * (1.0 - slip / 1e4) };
-        let cid = ClientId { lane: spec.lane.0, intent: id, leg: 1, attempt: seq };
-        let req = OrderReq {
-            cid,
-            venue: second,
-            pair: spec.pair,
-            side,
-            qty: hq,
-            limit_px: q.rule(spec.pair, second).round(lim, side),
-            tif: Tif::Ioc,
-            reduce_only: false,
-            class: Class::Guard,
-            expire_ms: None,
-        };
-        self.orders.insert(cid, OrderRec::new(req.clone(), now_ms));
-        out.push(Command::Place(req));
-        self.timer(now_ms + self.params.t2_ms, id, TimerKind::HedgeWatch(cid), out);
-        let it = self.intents.get_mut(&id).unwrap();
-        it.hedges.push(cid);
-        it.hedge_seq += 1;
-        it.carry = Qty(total.0 - hq.0);
-    }
-
-    /// 挂单订单终结（成交完、被撤、被拒）。改价流程里，撤单确认后在新价重新挂出剩余数量。
-    fn maker_order_done(&mut self, id: u64, cid: ClientId, now_ms: i64, out: &mut Vec<Command>) {
-        let Some(it) = self.intents.get_mut(&id) else { return };
-        if cid != it.maker_cid {
-            return; // 旧订单（已被改价撤掉的）的终态不影响当前挂单
-        }
-        it.maker_open = false;
-        let Some(px) = it.pending_requote.take() else { return };
-        if it.state != IntentState::Canceling {
-            return;
-        }
-        let filled = Qty::from_f64(it.legs[it.spec.first.code() as usize].open_qty);
-        let step = it.step.0.max(1);
-        let remaining = Qty(((it.spec.qty.0 - filled.0).max(0) / step) * step);
-        if remaining.0 <= 0 {
-            return;
-        }
-        let attempt = it.maker_cid.attempt.wrapping_add(1);
-        let ncid = ClientId { attempt, ..it.maker_cid };
-        let req = OrderReq {
-            cid: ncid,
-            venue: it.spec.first,
-            pair: it.spec.pair,
-            side: it.spec.side_on(it.spec.first),
-            qty: remaining,
-            limit_px: px,
-            tif: Tif::Alo,
-            reduce_only: false,
-            class: Class::Requote,
-            expire_ms: None,
-        };
-        it.maker_cid = ncid;
-        it.maker_px = px;
-        it.maker_acked = false;
-        it.maker_open = true;
-        it.state = IntentState::Resting;
-        it.requotes += 1;
-        self.orders.insert(ncid, OrderRec::new(req.clone(), now_ms));
-        out.push(Command::Place(req));
-    }
-
-    fn maybe_finalize_maker(&mut self, id: u64, res: &mut Vec<ExecOut>) {
-        let Some(it) = self.intents.get(&id) else { return };
-        if !matches!(it.state, IntentState::Resting | IntentState::Canceling) || it.maker_open || it.pending_requote.is_some() {
-            return;
-        }
-        if it.hedges.iter().any(|c| self.orders.get(c).map_or(false, |o| !o.state.is_terminal())) {
-            return; // 还有对冲单没有结果
-        }
-        let (a, b) = (&it.legs[it.spec.first.code() as usize], &it.legs[1 - it.spec.first.code() as usize]);
-        let filled = Qty::from_f64(a.net_qty());
-        let hedged = Qty::from_f64(b.net_qty());
-        let step = it.step.0.max(1);
-        let reason = it.cancel_reason.clone();
-        let it = self.intents.get_mut(&id).unwrap();
-        if filled.0 < step {
-            it.state = IntentState::Aborted;
-            res.push(ExecOut::Aborted { intent: id, reason: reason.unwrap_or_else(|| "挂单未成交".into()) });
-            return;
-        }
-        let residual = Qty(filled.0 - hedged.0);
-        if residual.0 < step {
-            it.state = IntentState::Completed;
-            res.push(ExecOut::Completed { intent: id });
-        } else {
-            it.state = IntentState::Handover;
-            res.push(ExecOut::Handover { intent: id, residual, reason: "挂单已成交但对冲不足".into() });
-        }
-    }
-
-    /// 撤掉挂单（毒性、超时、暂停、风控等）。挂单还没被确认时先记下，等 Acked 再发撤单。
-    pub fn cancel_maker(&mut self, id: u64, reason: &str, now_ms: i64, out: &mut Vec<Command>) {
-        let Some(it) = self.intents.get_mut(&id) else { return };
-        if !it.mode_is_maker() || it.state != IntentState::Resting {
-            return;
-        }
-        it.state = IntentState::Canceling;
-        it.cancel_reason = Some(reason.to_string());
-        it.pending_requote = None;
-        let cid = it.maker_cid;
-        if it.maker_acked {
-            out.push(Command::Cancel { cid });
-        } else {
-            it.cancel_pending = true;
-        }
-        self.timer(now_ms + 3_000, id, TimerKind::CancelWatch(cid), out);
-    }
-
-    /// 改价：先撤旧单，撤单确认后在新价挂出剩余数量（不并存两张单，避免双倍成交）
-    pub fn requote_maker(&mut self, id: u64, new_px: Px, now_ms: i64, out: &mut Vec<Command>) {
-        let Some(it) = self.intents.get_mut(&id) else { return };
-        if !it.mode_is_maker() || it.state != IntentState::Resting || !it.maker_acked {
-            return;
-        }
-        it.state = IntentState::Canceling;
-        it.pending_requote = Some(new_px);
-        let cid = it.maker_cid;
-        out.push(Command::Cancel { cid });
-        self.timer(now_ms + 3_000, id, TimerKind::CancelWatch(cid), out);
-    }
-
-    /// 硬超时：挂单意图一直没有收尾（订单状态不明）时强制交给守护
-    pub fn force_handover(&mut self, id: u64, reason: &str, res: &mut Vec<ExecOut>) {
-        if let Some(it) = self.intents.get_mut(&id) {
-            if matches!(it.state, IntentState::Resting | IntentState::Canceling) {
-                it.state = IntentState::Handover;
-                res.push(ExecOut::Handover { intent: id, residual: Qty::ZERO, reason: reason.to_string() });
-            }
-        }
-    }
-
     pub fn on_timer(&mut self, token: u64, now_ms: i64, out: &mut Vec<Command>, res: &mut Vec<ExecOut>) {
         let Some((id, kind)) = self.timers.remove(&token) else { return };
-        if let TimerKind::GuardWatch(cid) | TimerKind::HedgeWatch(cid) | TimerKind::CancelWatch(cid) = kind {
+        if let TimerKind::GuardWatch(cid) = kind {
             if let Some(o) = self.orders.get_mut(&cid) {
                 if !o.state.is_terminal() {
                     o.apply(&moi_core::trade::OrderEventKind::Unknown, now_ms);

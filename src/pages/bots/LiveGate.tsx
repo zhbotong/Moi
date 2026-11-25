@@ -20,7 +20,7 @@ const STATUS: Record<PreflightCheck['status'], { label: string; tone: BadgeTone 
  * 每一道都由服务端把关（这里只是界面）：登录之后（或拿到了会话 cookie / 登录口令的）任何调用方都能直接调 API，
  * 所以服务端自己检查预检结果、确认语、口令，并发出单次、60 秒有效、绑定配置的 token。
  */
-export function LiveGate({ bot, probationUsd, probationRequired = true, onClose, onStarted }: { bot: Bot | null; probationUsd: number | undefined; probationRequired?: boolean; onClose: () => void; onStarted: () => Promise<void> | void }) {
+export function LiveGate({ bot, onClose, onStarted }: { bot: Bot | null; onClose: () => void; onStarted: () => Promise<void> | void }) {
   const [pre, setPre] = useState<PreflightResult | null>(null);
   const [loadErr, setLoadErr] = useState<{ code?: string; message: string } | null>(null);
   const [loading, setLoading] = useState(false);
@@ -159,9 +159,7 @@ export function LiveGate({ bot, probationUsd, probationRequired = true, onClose,
                 {[
                   '我知道实盘路径从未在真实交易所上跑过，所有验证都是在本地 mock 交易所上做的。',
                   '我知道登录只是第一道门：登录之后（或拿到了会话 / 登录口令的）任何调用方都能调这个 API；Bot 会用保险库里的私钥下真单。',
-                  probationRequired
-                    ? `我知道 Bot 以暂停状态启动、要我手动恢复交易；试用期内层数 = 1、单笔名义额 ≤ $${probationUsd ?? 25}；停止时默认先平仓。`
-                    : '我知道 Bot 以暂停状态启动、要我手动恢复交易；试用期已在配置里关闭，层数和单笔名义额直接按策略模板跑；停止时默认先平仓。',
+                  '我知道 Bot 以暂停状态启动、要我手动恢复交易；层数和单笔名义额直接按策略模板及 Bot 配置跑；停止时默认先平仓。',
                 ].map((t, i) => (
                   <li key={i}>
                     <label>

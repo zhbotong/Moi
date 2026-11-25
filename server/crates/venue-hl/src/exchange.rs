@@ -51,7 +51,8 @@ pub fn parse_order_response(v: &Value) -> Result<PlaceOutcome> {
     bail!("无法识别的订单状态: {st}")
 }
 
-/// 把下单结果翻译成订单事件。HTTP 响应里没有手续费，这里按费率表估算，之后由 `userFills` 校正。
+/// 把下单结果翻译成订单事件。Filled 的费用仅为估算；实盘网关不会使用这条估算成交，
+/// 而是等待 userFills 的逐笔价格与实际手续费。
 pub fn outcome_to_events(cid: ClientId, req_qty: Qty, outcome: &PlaceOutcome, ts_ms: i64, taker_fee_bp: f64) -> Vec<OrderEvent> {
     let ev = |kind| OrderEvent { ts_ms, cid, kind };
     match outcome {

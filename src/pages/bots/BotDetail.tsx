@@ -101,10 +101,9 @@ function HealthNote({ bot }: { bot: Bot }) {
   );
 }
 
-/** 实盘网关的健康：Lighter 私有流（下单结果只来自它）、Hyperliquid 私有流（只有 E3 挂单依赖）、试用期进度。这是实盘能不能安全交易的前提，放在总览里而不是配置页 */
+/** 实盘网关的健康：Lighter 私有流（下单结果只来自它）、Hyperliquid 私有流。这是实盘能不能安全交易的前提，放在总览里而不是配置页 */
 function LiveChips({ bot }: { bot: Bot }) {
   const st = bot.live?.status;
-  const pr = bot.live?.probation;
   if (bot.mode !== 'live' || !st) return null;
   return (
     <div className="bd-chips" aria-label="实盘网关状态">
@@ -112,9 +111,8 @@ function LiveChips({ bot }: { bot: Bot }) {
         Lighter 私有流 {st.lighter_stream_up ? '已连上' : '断开'}
       </Badge>
       <Badge tone={st.hl_stream_up ? 'good' : 'neutral'} dot>
-        Hyperliquid 私有流 {st.hl_stream_up ? '已连上' : '未连（仅 E3 用）'}
+        Hyperliquid 私有流 {st.hl_stream_up ? '已连上' : '未连接'}
       </Badge>
-      {pr?.active && <Badge tone="warn">试用期 {pr.round_trips}/{pr.need_round_trips} 个来回</Badge>}
       {st.startup_issues.length > 0 && <Badge tone="bad">启动对账有 {st.startup_issues.length} 个问题</Badge>}
     </div>
   );
@@ -430,6 +428,11 @@ function Config({ bot, onEdit, onRefresh }: { bot: Bot; onEdit: (b: Bot) => void
           <dd>
             {bot.strategy_name}（v{bot.strategy_version}）
           </dd>
+          {bot.sizing && <>
+            <dt>杠杆倍数</dt><dd>{bot.sizing.leverage} 倍</dd>
+            <dt>单笔下单最大金额</dt><dd>{fmtUsd(bot.sizing.max_order_usd)} / 每腿</dd>
+            <dt>单边总仓位</dt><dd>{fmtUsd(bot.sizing.max_position_usd)} / 每个交易所（所有品种合计）</dd>
+          </>}
           <dt>下单算法</dt>
           <dd>{ALGO_LABEL[bot.algo]}</dd>
           <dt>先打哪一腿</dt>

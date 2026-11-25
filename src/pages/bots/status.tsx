@@ -150,6 +150,7 @@ export const CLOSE_REASON: Record<string, string> = {
 export const EVENT_KIND_LABEL: Record<string, string> = {
   Control: '控制',
   IntentStarted: '开始下单',
+  Execution: '执行诊断',
   Fill: '成交',
   LotOpened: '开仓',
   LotClosed: '平仓',
@@ -160,7 +161,6 @@ export const EVENT_KIND_LABEL: Record<string, string> = {
   GuardResolved: '解冻',
   Risk: '风控',
   Alert: '告警',
-  Maker: '挂单',
 };
 
 const n = (v: unknown, d = 2) => (typeof v === 'number' && Number.isFinite(v) ? v.toFixed(d) : '—');
@@ -183,6 +183,14 @@ export function describeEvent(e: BotEvent, symbolOf: (idx: unknown) => string): 
     }
     case 'Fill':
       return `${symbolOf(v.pair)} ${v.venue === 'hyperliquid' ? 'Hyperliquid' : 'Lighter'} ${v.side === 'buy' || v.side === 'Buy' ? '买' : '卖'} ${n(v.qty, 4)} @ ${n(v.px, 2)}${v.guard ? '（守护单）' : ''}`;
+    case 'Execution': {
+      if (v.stage === 'close_budget_blocked') return `${symbolOf(v.pair)} 暂缓止盈 · 当前可执行价格和成本预算无法满足净收益底线 ${n(v.target_bp, 1)}bp`;
+      if (v.stage === 'close_budget') return `${symbolOf(v.pair)} 止盈预算 · 计划净收益 $${n(v.planned_net_usd, 4)} / 要求 $${n(v.target_usd, 4)} · 首腿限价 ${n(v.first_limit)} · 补腿预留 ${n(v.hedge_slip_bp, 1)}bp + 延迟余量 ${n(v.latency_buffer_bp, 1)}bp`;
+      if (v.stage === 'close_decision') return `${symbolOf(v.pair)} ${CLOSE_REASON[String(v.reason)] ?? String(v.reason)} · 首腿限价 ${n(v.first_limit)}`;
+      const stage = ({ decision: '决策', send: '发送', arrival: '模拟到达评估', response: '回报', overflow: '记录溢出' } as Record<string, string>)[String(v.stage)] ?? String(v.stage);
+      const outcome = ({ filled: '有成交', no_fill: '未即时匹配', price_outside_limit: '限价未覆盖当前盘口', insufficient_depth_or_step: '可成交深度或数量步长不足', stale_book: '盘口过期或不可用，未模拟成交', no_reducible_position: '没有可减仓位', rejected: '被拒绝', accepted: '已接受，等待成交回报', resting: '已挂出', transport_error: '传输异常，待对账', invalid_response: '响应无法识别', sign_error: '签名失败', prepare_error: '准备失败' } as Record<string, string>)[String(v.outcome)] ?? '';
+      return `${symbolOf(v.pair)} ${String(v.venue ?? '')} · ${stage}${outcome ? ` · ${outcome}` : ''} · 限价 ${n(v.limit_px)} · 盘口年龄 ${n(v.book_age_ms, 0)}ms · 累计 ${n(v.elapsed_ms, 0)}ms`;
+    }
     case 'IntentStarted':
       return `${symbolOf(v.pair)} ${dir(v.dir)} · 数量 ${n(v.qty, 4)} · 边际 ${n(v.margin_bp, 1)}bp / 阈值 ${n(v.threshold_bp, 1)}bp`;
     case 'IntentAborted':
@@ -194,8 +202,6 @@ export function describeEvent(e: BotEvent, symbolOf: (idx: unknown) => string): 
       return `${symbolOf(v.pair)} 已冻结：${String(v.reason ?? '')}`;
     case 'GuardResolved':
       return `${symbolOf(v.pair)} 对冲敞口已处理`;
-    case 'Maker':
-      return `${String(v.what ?? '')}${typeof v.px === 'number' ? ` @ ${v.px.toFixed(2)}` : ''}`;
     default:
       return JSON.stringify(e.data[e.kind] ?? e.data).slice(0, 160);
   }

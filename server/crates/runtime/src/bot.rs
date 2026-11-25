@@ -101,6 +101,7 @@ pub struct BotPairSpec {
 }
 
 pub struct BotSpec {
+    pub sizing: Option<moi_trader::BotSizing>,
     pub bot_id: i64,
     pub name: String,
     pub strategy_id: i64,
@@ -350,6 +351,7 @@ pub(crate) fn build_runner(params: &ParamSet, risk: &RiskLimits, algo: Algo, fir
         trader.set_live_truth_only();
     }
     let mut sim_cfg = paper.sim();
+    if let Some(s) = &params.trade.sizing { sim_cfg.leverage = s.leverage as f64; }
     if let Some(cfg) = hedge {
         // 跨所对冲：开轮次状态机；模拟交易所打开保证金模型（权益随盈亏变、按杠杆算占用、有爆仓价、会强平）
         trader.enable_hedge(cfg.clone(), params.hedge.clone());
@@ -403,7 +405,6 @@ struct LiveRun {
     reject_times: VecDeque<(i64, bool)>,
     /// 最近一次拒单的理由（暂停说明里用）
     last_reject: String,
-    closed_seen: u64,
     /// 上次写库的“今天已实现盈亏”（日期, 数值的位表示）：变了才写
     risk_day_written: (i64, u64),
     /// 系统自动暂停的原因（界面显示“暂停·系统自停”）；人工恢复交易后清掉
@@ -488,8 +489,6 @@ fn lots_key(r: &Runner) -> u64 {
 
 fn live_status(l: &Option<LiveRun>) -> Option<LiveStatus> {
     l.as_ref().map(|l| LiveStatus {
-        probation: l.limits.probation,
-        probation_u_usd: l.limits.probation_u_usd,
         clamps: l.clamps.clone(),
         lighter_stream_up: l.health.lighter_stream_up.load(std::sync::atomic::Ordering::Relaxed),
         hl_stream_up: l.health.hl_stream_up.load(std::sync::atomic::Ordering::Relaxed),
@@ -502,7 +501,7 @@ fn live_status(l: &Option<LiveRun>) -> Option<LiveStatus> {
 const REJECT_PAUSE_COUNT: usize = 3;
 const REJECT_WINDOW_MS: i64 = 60_000;
 
-/// 实盘每个循环要做的账：lot 变了就落库、试用期计数、意图序号高水位、网关告警与连续拒单触发自动暂停。
+/// 实盘每个循环要做的账：lot 变了就落库、意图序号高水位、网关告警与连续拒单触发自动暂停。
 fn live_bookkeeping(l: &mut LiveRun, runner: &mut Runner, persist: &Persist, bot_id: i64, now: i64) {
     // 1) lot 状态：变了就写（写库不能丢，见 `Persist::write`）
     let key = lots_key(runner);
@@ -520,14 +519,7 @@ fn live_bookkeeping(l: &mut LiveRun, runner: &mut Runner, persist: &Persist, bot
             persist.write("当日已实现盈亏", move |s| s.set_setting(&key, &json));
         }
     }
-    // 2) 试用期：每平掉一个 lot 记一个来回
-    let closed = runner.trader.stats.lots_closed;
-    if closed > l.closed_seen {
-        let n = (closed - l.closed_seen) as i64;
-        l.closed_seen = closed;
-        persist.write("实盘来回数", move |s| s.add_live_round_trips(bot_id, n));
-    }
-    // 3) 意图序号高水位：每 5 秒记一次
+    // 2) 意图序号高水位：每 5 秒记一次
     if now - l.hwm_at >= 5_000 {
         l.hwm_at = now;
         let (acc, hw) = (l.lt_account_id, runner.trader.intent_high_water());
@@ -678,10 +670,7 @@ async fn run(spec: BotSpec, live_attach: Option<LiveAttach>, mut sub: Subscripti
 
     let mut running = spec.params.clone();
     let mut risk = spec.risk.clone();
-    let mut hedge_cfg = spec.hedge.clone();
-    if let (Some(cfg), Some(att)) = (hedge_cfg.as_mut(), live_attach.as_ref()) {
-        if att.limits.probation { cfg.max_leg_usd = cfg.max_leg_usd.min(att.limits.probation_u_usd); }
-    }
+    let hedge_cfg = spec.hedge.clone();
     let mut runner = build_runner(&running, &risk, spec.algo, spec.first_leg, &spec.paper, &spec.pairs, &spec.calendar, live_attach.as_ref().map(|a| &a.lane), hedge_cfg.as_ref());
     runner.collect_engine_outputs();
 
@@ -747,7 +736,7 @@ async fn run(spec: BotSpec, live_attach: Option<LiveAttach>, mut sub: Subscripti
         if let Some(l) = runner.live.as_mut() {
             l.submit(&Command::CancelAll { lane: LaneId(0), venue: Venue::Hyperliquid, pair: None }, now0);
         }
-        live = Some(LiveRun { limits, health, lt_account_id, clamps, issues, lots_key: lots_key(&runner), hwm_at: now0, reject_times: VecDeque::new(), last_reject: String::new(), closed_seen: 0, risk_day_written: risk_day_restored.map_or((0, 0), |usd| (moi_strategy::et_day_key(now0), usd.to_bits())), auto_pause: None, auto_resume: AutoResume::default() });
+        live = Some(LiveRun { limits, health, lt_account_id, clamps, issues, lots_key: lots_key(&runner), hwm_at: now0, reject_times: VecDeque::new(), last_reject: String::new(), risk_day_written: risk_day_restored.map_or((0, 0), |usd| (moi_strategy::et_day_key(now0), usd.to_bits())), auto_pause: None, auto_resume: AutoResume::default() });
     }
     // 持久化的 kill 和全局停用：重启不能悄悄解除
     if spec.kill_level > 0 {
@@ -776,6 +765,7 @@ async fn run(spec: BotSpec, live_attach: Option<LiveAttach>, mut sub: Subscripti
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_publish = 0i64;
+    let mut data_outages = crate::data_outage::DataOutages::default();
     let mut last_tick = now0;
     let mut lag = 0i64;
     let mut pending: Vec<String> = Vec::new();
@@ -909,7 +899,8 @@ async fn run(spec: BotSpec, live_attach: Option<LiveAttach>, mut sub: Subscripti
                     }
                     BotCmd::SetParams { version: v, params } => {
                         let (mut merged, pend) = apply_hot(&running, &params);
-                        // 实盘：模板怎么改，试用期钳制和守护间隔下限都不能被绕过
+                        if let Some(s) = &spec.sizing { s.apply(&mut merged); }
+                        // 实盘：模板怎么改，守护间隔下限都不能被绕过
                         if let Some(l) = &live {
                             clamp_params(&mut merged, &l.limits);
                         }
@@ -952,7 +943,16 @@ async fn run(spec: BotSpec, live_attach: Option<LiveAttach>, mut sub: Subscripti
                 runner.tick(now);
                 (now - last_publish >= PUBLISH_EVERY_MS).then(|| {
                     last_publish = now;
-                    snapshot(&runner, now, lag, version, &pending, dropped, live_status(&live))
+                    let s = snapshot(&runner, now, lag, version, &pending, dropped, live_status(&live));
+                    for pair in &s.pairs {
+                        if !pair.view.enabled { data_outages.clear(pair.market_pair_id); continue; }
+                        let issue = pair.view.checks.iter().find(|c| !c.ok && matches!(c.code, "LINK" | "FRESH_A" | "DEPTH_A_FRESH" | "FRESH_B" | "BOOK"))
+                            .map(|c| format!("{} {}", c.code, c.detail));
+                        if let Some(event) = data_outages.observe(pair.market_pair_id, &pair.view.symbol, issue.as_deref(), now) {
+                            runner.log.push(event);
+                        }
+                    }
+                    s
                 })
             }
         }));
@@ -1091,7 +1091,7 @@ mod tests {
         let bot = {
             let mut s = store.lock();
             let st = s.create_strategy("t", "", "{}", "o", "", 1).unwrap();
-            s.create_bot(&moi_store::NewBot { name: "b".into(), note: String::new(), strategy_id: st.id, mode: "live".into(), algo: "e1".into(), first_leg: "hyperliquid".into(), paper_cfg_json: "{}".into(), hedge_cfg_json: String::new() }, &[], 1).unwrap().id
+            s.create_bot(&moi_store::NewBot { name: "b".into(), note: String::new(), strategy_id: st.id, mode: "live".into(), algo: "e1".into(), first_leg: "hyperliquid".into(), sizing_json: String::new(), paper_cfg_json: "{}".into(), hedge_cfg_json: String::new() }, &[], 1).unwrap().id
         };
         let persist = Persist::spawn(store.clone());
         (store, bot, persist)

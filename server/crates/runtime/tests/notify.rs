@@ -25,7 +25,7 @@ fn store_with_a_live_bot() -> (Arc<Mutex<Store>>, i64) {
     let bot = {
         let mut s = store.lock();
         let st = s.create_strategy("t", "", "{}", "o", "", 1).unwrap();
-        s.create_bot(&NewBot { name: "实盘一号".into(), note: String::new(), strategy_id: st.id, mode: "live".into(), algo: "e1".into(), first_leg: "hyperliquid".into(), paper_cfg_json: "{}".into(), hedge_cfg_json: String::new() }, &[], 1).unwrap().id
+        s.create_bot(&NewBot { name: "实盘一号".into(), note: String::new(), strategy_id: st.id, mode: "live".into(), algo: "e1".into(), first_leg: "hyperliquid".into(), sizing_json: String::new(), paper_cfg_json: "{}".into(), hedge_cfg_json: String::new() }, &[], 1).unwrap().id
     };
     (store, bot)
 }
@@ -98,7 +98,7 @@ async fn paper_bot_alerts_are_never_pushed_and_do_not_use_up_the_hourly_budget()
     let paper = {
         let mut s = store.lock();
         let st = s.create_strategy("t2", "", "{}", "o", "", 1).unwrap();
-        s.create_bot(&NewBot { name: "纸面一号".into(), note: String::new(), strategy_id: st.id, mode: "paper".into(), algo: "e1".into(), first_leg: "hyperliquid".into(), paper_cfg_json: "{}".into(), hedge_cfg_json: String::new() }, &[], 1).unwrap().id
+        s.create_bot(&NewBot { name: "纸面一号".into(), note: String::new(), strategy_id: st.id, mode: "paper".into(), algo: "e1".into(), first_leg: "hyperliquid".into(), sizing_json: String::new(), paper_cfg_json: "{}".into(), hedge_cfg_json: String::new() }, &[], 1).unwrap().id
     };
     let persist = Persist::spawn(store.clone());
     // 每小时只许发 1 条：如果纸面的告警占了名额，后面实盘的就发不出去
@@ -251,7 +251,7 @@ async fn a_live_bots_alert_reaches_telegram_through_the_runtime() {
         intent_base: 5_000_000,
         hl_account_id: 1,
         lt_account_id: 2,
-        limits: LiveLimits { probation: false, probation_u_usd: 25.0, total_notional_ceiling_usd: 1000.0, auto_resume_secs: 30 },
+        limits: LiveLimits { total_notional_ceiling_usd: 1000.0, auto_resume_secs: 30 },
         health,
         clamps: vec![],
         restored_lots: None,

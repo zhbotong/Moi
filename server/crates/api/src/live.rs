@@ -6,12 +6,11 @@
 //!
 //! 1. **配置闸门**：`[strategy] allow_live = false`（默认）时，配置 / 预检 / 武装 / 启动一律 403 `live_disabled`。
 //!    要开只能改配置文件并重启——本机 HTTP 调用改不了；
-//! 2. **预检**：服务端逐项检查（签名器、账户、匹配对、价差、权益、已有持仓、时钟、签名演练、纸面履历……），任何一项 `fail` 都不能继续；
+//! 2. **预检**：服务端逐项检查（签名器、账户、匹配对、价差、权益、已有持仓、时钟、签名演练……），任何一项 `fail` 都不能继续；
 //! 3. **武装**：必须逐字输入 `LIVE <Bot 名称>`，配了 `live_start_secret_hash` 还要口令；预检重新跑一遍，全过才发
 //!    **单次、60 秒有效、绑定这个 Bot 与它当前配置**的 `live_token`；
 //! 4. **启动**：必须带 `live_token`，配置在武装之后变过就作废；以暂停状态启动，必须人工恢复交易；
-//! 5. **试用期**：实盘完成 20 个来回（或 72 小时）之前，层数钳到 1、单笔额钳到小额；解除是显式、带审计的动作；
-//! 6. 只允许 E1；同一个账户同时只能有一个实盘 Bot；保险库上锁时有实盘 Bot 在跑要先停（见 `vault_lock`）。
+//! 5. 只允许 E1；同一个账户同时只能有一个实盘 Bot；保险库上锁时有实盘 Bot 在跑要先停（见 `vault_lock`）。
 
 use crate::error::{ApiError, ApiJson, ApiResult};
 use crate::exchanges::{self, Exchange};
@@ -26,7 +25,7 @@ use moi_catalog::{choose_prices, hl_asset_id, hl_cross_supported, health, live_m
 use moi_core::trade::{Class, ClientId, OrderReq, Side, Tif};
 use moi_core::{Px, Qty, Venue};
 use moi_live::{build, GatewayBuild, LaneBuild, PairSpec};
-use moi_runtime::{LaneAttach, LiveAttach, LiveLimits, Runtime, PROBATION_HOURS, PROBATION_ROUND_TRIPS};
+use moi_runtime::{LaneAttach, LiveAttach, LiveLimits, Runtime};
 use moi_store::{AccountRow, BotLiveInput, BotLiveRow, BotPairRow, BotRow, PairView, StrategyRow};
 use moi_strategy::LighterTier;
 use moi_trader::hotparams::ParamSet;
@@ -163,7 +162,8 @@ pub async fn put_config(State(st): State<ApiState>, ConnectInfo(remote): Remote,
     if hl.exchange != "hyperliquid" || lt.exchange != "lighter" {
         return Err(ApiError::unprocessable("wrong_exchange", "第一个账户必须是 Hyperliquid，第二个必须是 Lighter"));
     }
-    let input = BotLiveInput { hl_account_id: hl_id, lt_account_id: lt_id, lt_tier: req.lt_tier, key_open: req.key_open, key_guard: req.key_guard, leverage: req.leverage, set_leverage: req.set_leverage };
+    let sizing = serde_json::from_str::<moi_trader::BotSizing>(&bot.sizing_json).ok();
+    let input = BotLiveInput { hl_account_id: hl_id, lt_account_id: lt_id, lt_tier: req.lt_tier, key_open: req.key_open, key_guard: req.key_guard, leverage: sizing.as_ref().map_or(req.leverage, |s| s.leverage as i64), set_leverage: sizing.is_some() || req.set_leverage };
     let row = db(&st, move |s| s.put_bot_live(id, &input, now())).await?;
     audit(&st, remote, "bot.live.config", &bot.name, &format!("HL「{}」· Lighter「{}」· key {}/{} · 杠杆 {}{}", hl.label, lt.label, row.key_open, row.key_guard, row.leverage, if row.set_leverage { "（启动时设置）" } else { "" })).await;
     Ok(Json(row))
@@ -208,69 +208,6 @@ async fn load_bot(st: &ApiState, id: i64) -> ApiResult<BotRow> {
     db(st, move |s| s.get_bot(id)).await?.ok_or_else(|| ApiError::not_found("Bot 不存在"))
 }
 
-// ---------------------------------------------------------------- 试用期
-
-#[derive(Serialize)]
-pub struct Probation {
-    /// 配置里是否启用试用期（`require_probation`）；false 时 `active` 恒为 false
-    pub required: bool,
-    pub active: bool,
-    pub round_trips: i64,
-    pub need_round_trips: i64,
-    pub hours_live: Option<f64>,
-    pub need_hours: i64,
-    /// 已经满足“20 个来回或 72 小时”：可以解除
-    pub can_clear: bool,
-}
-
-/// 这个 Bot 现在是否处在试用期：配置启用了试用期，并且它还没被显式解除
-fn probation_on(cfg: &moi_runtime::LiveCfg, l: &BotLiveRow) -> bool {
-    cfg.require_probation && l.probation_cleared_at.is_none()
-}
-
-pub(crate) fn probation_of(cfg: &moi_runtime::LiveCfg, l: &BotLiveRow, now_ms: i64) -> Probation {
-    let hours = l.live_since.map(|t| ((now_ms - t).max(0) as f64) / 3_600_000.0);
-    let active = probation_on(cfg, l);
-    Probation {
-        required: cfg.require_probation,
-        active,
-        round_trips: l.round_trips,
-        need_round_trips: PROBATION_ROUND_TRIPS,
-        hours_live: hours,
-        need_hours: PROBATION_HOURS,
-        can_clear: active && (l.round_trips >= PROBATION_ROUND_TRIPS || hours.is_some_and(|h| h >= PROBATION_HOURS as f64)),
-    }
-}
-
-#[derive(Deserialize)]
-pub struct ClearReq {
-    /// 必须显式确认
-    confirm: bool,
-}
-
-/// 显式解除试用期：之后层数和单笔额由模板决定。满足“20 个来回或 72 小时”才允许。
-pub async fn clear_probation(State(st): State<ApiState>, ConnectInfo(remote): Remote, Path(id): Path<i64>, ApiJson(req): ApiJson<ClearReq>) -> ApiResult<Json<Value>> {
-    let rt = gate(&st)?;
-    let bot = load_bot(&st, id).await?;
-    let live = db(&st, move |s| s.get_bot_live(id)).await?.ok_or_else(|| ApiError::conflict("no_live_config", "这个 Bot 没有实盘配置"))?;
-    let p = probation_of(&rt.live_cfg(), &live, now());
-    if !req.confirm {
-        return Err(ApiError::bad_request("confirm_required", "解除试用期需要显式确认（confirm: true）"));
-    }
-    if !p.required {
-        return Err(ApiError::conflict("probation_disabled", "配置里 require_probation = false，没有启用试用期，不需要解除"));
-    }
-    if !p.active {
-        return Err(ApiError::conflict("probation_over", "试用期已经解除了"));
-    }
-    if !p.can_clear {
-        return Err(ApiError::conflict("probation_not_met", format!("还不能解除：需要完成 {PROBATION_ROUND_TRIPS} 个实盘来回（现在 {}）或实盘运行满 {PROBATION_HOURS} 小时", p.round_trips)));
-    }
-    db(&st, move |s| s.clear_probation(id, now())).await?;
-    audit(&st, remote, "bot.live.probation.clear", &bot.name, &format!("{} 个来回", p.round_trips)).await;
-    Ok(Json(json!({ "ok": true, "note": "下次启动生效" })))
-}
-
 // ---------------------------------------------------------------- 预检
 
 pub(crate) struct Preflight {
@@ -289,7 +226,6 @@ struct Ctx {
     hl: AccountRow,
     lt: AccountRow,
     restored_lots: bool,
-    paper_first: Option<i64>,
 }
 
 async fn load_ctx(st: &ApiState, id: i64) -> ApiResult<Ctx> {
@@ -298,27 +234,27 @@ async fn load_ctx(st: &ApiState, id: i64) -> ApiResult<Ctx> {
         let Some(live) = s.get_bot_live(id)? else { return Ok(None) };
         let strategy = s.get_strategy(s.get_bot(id)?.map_or(0, |b| b.strategy_id))?;
         let lots = s.get_bot_lots(id)?.is_some_and(|(_, j)| j.trim() != "[]" && !j.trim().is_empty());
-        let paper_first = s.get_setting(&format!("paper_first_start:{id}"))?.and_then(|v| v.parse::<i64>().ok());
-        Ok(Some((live.clone(), strategy, s.bot_pairs(id)?, s.list_pairs()?, s.get_account(live.hl_account_id)?, s.get_account(live.lt_account_id)?, lots, paper_first)))
+        Ok(Some((live.clone(), strategy, s.bot_pairs(id)?, s.list_pairs()?, s.get_account(live.hl_account_id)?, s.get_account(live.lt_account_id)?, lots)))
     })
     .await?;
-    let Some((live, strategy, bot_pairs, pairs, hl, lt, restored_lots, paper_first)) = ctx else {
+    let Some((live, strategy, bot_pairs, pairs, hl, lt, restored_lots)) = ctx else {
         return Err(ApiError::conflict("no_live_config", "这个 Bot 还没有实盘配置：先选好 Hyperliquid 账户、Lighter 账户和两把 Lighter API key"));
     };
     let strategy = strategy.ok_or_else(|| ApiError::conflict("no_strategy", "这个 Bot 用的策略模板已经不存在"))?;
     let hl = hl.ok_or_else(|| ApiError::conflict("account_missing", "实盘配置里的 Hyperliquid 账户不存在了"))?;
     let lt = lt.ok_or_else(|| ApiError::conflict("account_missing", "实盘配置里的 Lighter 账户不存在了"))?;
-    Ok(Ctx { bot, strategy, bot_pairs, pairs, live, hl, lt, restored_lots, paper_first })
+    Ok(Ctx { bot, strategy, bot_pairs, pairs, live, hl, lt, restored_lots })
 }
 
 /// 配置摘要：Bot、模板版本、匹配对与时段、实盘配置、两个账户的参数。任何一项变了都会变。
 fn config_hash(c: &Ctx) -> String {
     let mut h = DefaultHasher::new();
+    (&c.bot.sizing_json, &c.bot.hedge_cfg_json).hash(&mut h);
     (c.bot.id, &c.bot.name, &c.bot.mode, &c.bot.algo, &c.bot.first_leg, c.strategy.id, c.strategy.version).hash(&mut h);
     for p in &c.bot_pairs {
         (p.market_pair_id, &p.session_kind, p.enabled).hash(&mut h);
     }
-    (c.live.hl_account_id, c.live.lt_account_id, &c.live.lt_tier, c.live.key_open, c.live.key_guard, c.live.leverage, c.live.set_leverage, c.live.probation_cleared_at.is_some()).hash(&mut h);
+    (c.live.hl_account_id, c.live.lt_account_id, &c.live.lt_tier, c.live.key_open, c.live.key_guard, c.live.leverage, c.live.set_leverage).hash(&mut h);
     (&c.hl.params_json, &c.lt.params_json, &c.hl.network, &c.lt.network, &c.hl.rest_url, &c.lt.rest_url).hash(&mut h);
     format!("{:016x}", h.finish())
 }
@@ -347,7 +283,8 @@ pub(crate) async fn run_preflight(st: &ApiState, rt: &Arc<Runtime>, id: i64) -> 
     let c = load_ctx(st, id).await?;
     let cfg = rt.live_cfg();
     let hedge = if c.strategy.kind == "hedge" { serde_json::from_str::<HedgeCfg>(&c.bot.hedge_cfg_json).ok() } else { None };
-    let requested_lev = hedge.as_ref().map_or(c.live.leverage, |h| h.leverage.floor() as i64).max(1);
+    let sizing = serde_json::from_str::<moi_trader::BotSizing>(&c.bot.sizing_json).ok();
+    let requested_lev = sizing.as_ref().map_or_else(|| hedge.as_ref().map_or(c.live.leverage, |h| h.leverage.floor() as i64), |s| s.leverage as i64).max(1);
     let hash = config_hash(&c);
     let mut out: Vec<Check> = Vec::new();
     if c.strategy.kind == "hedge" && hedge.is_none() { out.push(check("对冲配置", Status::Fail, "对冲配置无法解析")); }
@@ -365,7 +302,7 @@ pub(crate) async fn run_preflight(st: &ApiState, rt: &Arc<Runtime>, id: i64) -> 
         out.push(check("运行模式", Status::Ok, "实盘"));
     }
     if c.bot.algo != "e1" {
-        out.push(check("算法", Status::Fail, "实盘只允许 E1（吃单）：E3（做市）依赖私有流和 dead-man 撤单，只能在纸面和回测里用"));
+        out.push(check("算法", Status::Fail, "仅支持 E1 吃单对冲"));
     } else {
         out.push(check("算法", Status::Ok, "E1（吃单 / 吃单）"));
     }
@@ -443,6 +380,13 @@ pub(crate) async fn run_preflight(st: &ApiState, rt: &Arc<Runtime>, id: i64) -> 
             continue;
         };
         let sym = &view.pair.symbol;
+        if sizing.is_some() && hedge.is_none() {
+            for (venue, cap) in [("Hyperliquid", view.hl.max_leverage), ("Lighter", view.lt.max_leverage)] {
+                if cap.is_some_and(|cap| (requested_lev as f64) > cap) {
+                    out.push(check(format!("杠杆 {sym} · {venue}"), Status::Fail, format!("Bot 设置 {requested_lev} 倍，高于该市场上限 {} 倍", cap.unwrap())));
+                }
+            }
+        }
         if !view.hl.dex.is_empty() && !hl_cross_supported(&view.hl) {
             out.push(check(format!("Hyperliquid 全仓 {sym}"), if hedge.is_some() { Status::Warn } else { Status::Fail }, "该标的仍为逐仓专用，或目录尚未确认全仓；不会用逐仓开仓。先同步市场目录"));
             continue;
@@ -480,7 +424,7 @@ pub(crate) async fn run_preflight(st: &ApiState, rt: &Arc<Runtime>, id: i64) -> 
 
     // 权益与已有持仓（同一次拉取）
     let eff_total = {
-        let r = rt.risk_state().limits.max_total_notional_usd;
+        let r = rt.risk_state().limits.max_total_notional_usd.min(sizing.as_ref().map_or(f64::INFINITY, |s| s.max_position_usd));
         if cfg.max_total_notional_usd > 0.0 { r.min(cfg.max_total_notional_usd) } else { r }
     };
     let need_equity = eff_total / requested_lev as f64 * EQUITY_SAFETY;
@@ -530,9 +474,6 @@ pub(crate) async fn run_preflight(st: &ApiState, rt: &Arc<Runtime>, id: i64) -> 
     // 签名演练：构造并签名（不发送）一张代表性的订单
     out.extend(signing_rehearsal(st, &c, &hl_p, &lt_p, &hl_rest, &lt_rest, &hl_secrets, &lt_secrets).await);
 
-    // 纸面履历
-    out.push(paper_check(&c, &cfg));
-
     if cfg.start_secret_hash.is_some() {
         out.push(check("进入实盘口令", Status::Ok, "配置里设置了口令：武装时要输入"));
     }
@@ -551,34 +492,18 @@ fn equity_check(name: &str, equity: f64, need: f64, total: f64, lev: i64) -> Che
 /// 钳制之后实际生效的单笔名义额，以及做了哪些钳制（给预检显示）
 fn effective_u(c: &Ctx, rt: &Runtime) -> (f64, Vec<String>) {
     let Ok(mut params) = serde_json::from_str::<ParamSet>(&c.strategy.params_json) else { return (0.0, vec!["模板的参数无法解析".into()]) };
+    let sizing = serde_json::from_str::<moi_trader::BotSizing>(&c.bot.sizing_json).ok();
+    if let Some(s) = &sizing { s.apply(&mut params); }
     let cfg = rt.live_cfg();
-    let limits = LiveLimits { probation: probation_on(&cfg, &c.live), probation_u_usd: cfg.probation_u_usd, total_notional_ceiling_usd: cfg.max_total_notional_usd, auto_resume_secs: cfg.auto_resume_secs };
+    let limits = LiveLimits { total_notional_ceiling_usd: cfg.max_total_notional_usd, auto_resume_secs: cfg.auto_resume_secs };
     let mut notes = moi_runtime::live::clamp_params(&mut params, &limits);
     let mut risk = rt.risk_state().limits;
     notes.extend(moi_runtime::live::clamp_risk(&mut risk, &limits));
-    if c.strategy.kind == "hedge" {
+    if c.strategy.kind == "hedge" && sizing.is_none() {
         let u = serde_json::from_str::<HedgeCfg>(&c.bot.hedge_cfg_json).map_or(0.0, |h| h.max_leg_usd);
         let u = if cfg.max_total_notional_usd > 0.0 { u.min(cfg.max_total_notional_usd) } else { u };
-        let u = if limits.probation { u.min(limits.probation_u_usd) } else { u };
         (u.min(risk.max_pair_notional_usd), notes)
     } else { (params.strategy.u_usd, notes) }
-}
-
-fn paper_check(c: &Ctx, cfg: &moi_runtime::LiveCfg) -> Check {
-    if cfg.require_paper_days <= 0 {
-        return check("纸面履历", Status::Skip, "配置里 require_paper_days = 0，没有要求纸面履历（不推荐）");
-    }
-    match c.paper_first {
-        None => check("纸面履历", Status::Fail, format!("这个 Bot 还没有纸面运行记录。实盘前至少要先纸面跑 {} 天（Top 的设计要求）：先切回纸面启动它", cfg.require_paper_days)),
-        Some(t) => {
-            let days = (now() - t).max(0) as f64 / 86_400_000.0;
-            if days >= cfg.require_paper_days as f64 {
-                check("纸面履历", Status::Ok, format!("第一次纸面启动在 {days:.1} 天前（要求 ≥ {} 天）。这只证明时间跨度，不证明期间一直在跑", cfg.require_paper_days))
-            } else {
-                check("纸面履历", Status::Fail, format!("第一次纸面启动才 {days:.1} 天前，要求至少 {} 天", cfg.require_paper_days))
-            }
-        }
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -674,18 +599,7 @@ pub async fn arm(State(st): State<ApiState>, ConnectInfo(remote): Remote, Path(i
     if req.confirm != phrase {
         return Err(ApiError::unprocessable("confirm_mismatch", format!("确认语不对：必须逐字输入「{phrase}」")));
     }
-    if let Some(h) = rt.live_cfg().start_secret_hash {
-        // 这道口令是会话被偷之后的最后一道门：同样按来源限速、过 argon2 的并发闸门（和保险库解锁共用一个计数）
-        let who = remote.ip();
-        st.limiter.lock().begin(who, Instant::now()).map_err(ApiError::too_many_attempts)?;
-        let secret = Zeroizing::new(req.secret.clone().unwrap_or_default());
-        let ok = !secret.is_empty() && crate::kdf_attempt(&st, &st.limiter, who, move || moi_accounts::secret::verify_secret(&h, &secret)).await?;
-        if !ok {
-            audit(&st, remote, "bot.live.arm.denied", &bot.name, "口令不对").await;
-            return Err(ApiError::new(StatusCode::FORBIDDEN, "bad_secret", "进入实盘的口令不对"));
-        }
-        st.limiter.lock().succeeded(who);
-    }
+    verify_start_secret(&st, remote, rt.live_cfg().start_secret_hash, req.secret, "bot.live.arm.denied", &bot.name).await?;
     let p = run_preflight_bounded(&st, rt, id).await?;
     if !p.ok {
         return Err(ApiError::conflict("preflight_failed", "预检没有通过，不能武装").with_details(json!({ "checks": p.checks })));
@@ -701,6 +615,22 @@ pub async fn arm(State(st): State<ApiState>, ConnectInfo(remote): Remote, Path(i
     }
     audit(&st, remote, "bot.live.arm", &bot.name, &format!("preflight={}", p.hash)).await;
     Ok(Json(json!({ "live_token": token, "expires_in_s": TOKEN_TTL.as_secs(), "hash": p.hash })))
+}
+
+pub(crate) async fn verify_start_secret(
+    st: &ApiState, remote: std::net::SocketAddr, hash: Option<String>, secret: Option<String>, action: &'static str, name: &str,
+) -> ApiResult<()> {
+    let Some(hash) = hash else { return Ok(()) };
+    let who = remote.ip();
+    st.limiter.lock().begin(who, Instant::now()).map_err(ApiError::too_many_attempts)?;
+    let secret = Zeroizing::new(secret.unwrap_or_default());
+    let ok = !secret.is_empty() && crate::kdf_attempt(st, &st.limiter, who, move || moi_accounts::secret::verify_secret(&hash, &secret)).await?;
+    if !ok {
+        audit(st, remote, action, name, "口令不对").await;
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "bad_secret", "进入实盘的口令不对"));
+    }
+    st.limiter.lock().succeeded(who);
+    Ok(())
 }
 
 // ---------------------------------------------------------------- 启动
@@ -809,7 +739,7 @@ pub(crate) async fn start_live(st: &ApiState, remote: std::net::SocketAddr, bot:
         lt_ws: moi_venue_lighter::ws_url_from_rest(&lt_rest),
         specs,
         lane: LaneBuild { hl_signer, hl_user: hl_p.address.clone(), hl_vault, lighter_signer: Box::new(crate::signers::SharedLighterSigner(shared)), lighter_account_index: lt_p.account_index, key_open: c.live.key_open as u8, key_guard: c.live.key_guard as u8 },
-        leverage: (c.strategy.kind != "hedge" && (c.live.set_leverage || !hl_p.dex.as_deref().unwrap_or_default().is_empty())).then_some(c.live.leverage as u32),
+        leverage: (c.strategy.kind != "hedge" && (!c.bot.sizing_json.is_empty() || c.live.set_leverage || !hl_p.dex.as_deref().unwrap_or_default().is_empty())).then_some(serde_json::from_str::<moi_trader::BotSizing>(&c.bot.sizing_json).map_or(c.live.leverage as u32, |s| s.leverage)),
         hl_poll: Duration::from_millis(1500),
     })
     .await
@@ -825,13 +755,13 @@ pub(crate) async fn start_live(st: &ApiState, remote: std::net::SocketAddr, bot:
         intent_base,
         hl_account_id: hl_id,
         lt_account_id: lt_id,
-        limits: LiveLimits { probation: probation_on(&cfg, &c.live), probation_u_usd: cfg.probation_u_usd, total_notional_ceiling_usd: cfg.max_total_notional_usd, auto_resume_secs: cfg.auto_resume_secs },
+        limits: LiveLimits { total_notional_ceiling_usd: cfg.max_total_notional_usd, auto_resume_secs: cfg.auto_resume_secs },
         health: built.health,
         clamps: vec![],
         restored_lots: None,
     };
     rt.start_bot_live(id, attach).await.map_err(crate::bots::bot_err)?;
     db(st, move |s| s.mark_live_since(id, now())).await?;
-    audit(st, remote, "bot.start.live", &bot.name, &format!("{}试用期，暂停状态，意图序号从 {intent_base} 起", if probation_on(&cfg, &c.live) { "" } else { "无" })).await;
+    audit(st, remote, "bot.start.live", &bot.name, &format!("暂停状态，意图序号从 {intent_base} 起")).await;
     Ok(())
 }

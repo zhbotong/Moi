@@ -32,6 +32,7 @@ fn data_label(code: &str) -> &'static str {
     match code {
         "LINK" => "行情连接断开",
         "FRESH_A" => "Hyperliquid 行情过期",
+        "DEPTH_A_FRESH" => "Hyperliquid 整本盘口过期",
         "FRESH_B" => "Lighter 行情过期",
         "BOOK" => "盘口档数不足或还没同步",
         "ORACLE" => "缺预言机价或指数价",
@@ -54,7 +55,7 @@ fn classify(p: &PairSnapshot, risk_disabled: &[u16]) -> Option<(&'static str, St
     }
     let failing = |code: &str| v.checks.iter().find(|c| c.code == code && !c.ok);
     // 先看行情 / 映射：这是真故障，休市不该把它盖住
-    for code in ["LINK", "FRESH_A", "FRESH_B", "BOOK", "ORACLE", "MAPPING"] {
+    for code in ["LINK", "FRESH_A", "DEPTH_A_FRESH", "FRESH_B", "BOOK", "ORACLE", "MAPPING"] {
         if let Some(c) = failing(code) {
             return Some(("data", format!("{}（{}）", data_label(code), c.detail)));
         }
@@ -110,7 +111,7 @@ mod tests {
     }
 
     fn pair(id: i64, idx: u16, enabled: bool, failing: &[&'static str]) -> PairSnapshot {
-        let all = ["LINK", "FRESH_A", "FRESH_B", "BOOK", "ORACLE", "WARMUP", "SANITY", "SESSION", "MIN_SIZE", "LULD", "MAPPING"];
+        let all = ["LINK", "FRESH_A", "DEPTH_A_FRESH", "FRESH_B", "BOOK", "ORACLE", "WARMUP", "SANITY", "SESSION", "MIN_SIZE", "LULD", "MAPPING"];
         PairSnapshot {
             market_pair_id: id,
             view: PairView {

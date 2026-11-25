@@ -131,12 +131,13 @@ async fn strategy_crud_schema_copy_and_delete() {
 #[tokio::test]
 async fn exchange_fees_are_configurable_in_the_template() {
     let e = env_with(false).await;
-    // 参数表里有「手续费」分组，12 个费率都标成需重启
+    // 参数表只列出 6 个吃单费率，都标为需要重启。
     let (_, schema) = e.get("/api/strategies/schema").await;
     assert!(schema["groups"].as_array().unwrap().iter().any(|g| g["id"] == "fees" && g["label"] == "手续费"), "{schema}");
     let fees: Vec<_> = schema["fields"].as_array().unwrap().iter().filter(|x| x["group"] == "fees").collect();
-    assert_eq!(fees.len(), 12);
-    assert!(fees.iter().all(|x| x["hot"] == json!(false) && x["unit"] == "bp" && x["int"] == json!(false)));
+    assert_eq!(fees.len(), 6);
+    assert!(fees.iter().all(|x| x["path"].as_str().is_some_and(|p| p.ends_with("_taker_bp"))
+        && x["hot"] == json!(false) && x["unit"] == "bp" && x["int"] == json!(false)));
     let main_taker = fees.iter().find(|x| x["path"] == "strategy.fees.hl_main_taker_bp").unwrap();
     assert_eq!((main_taker["default"].clone(), main_taker["label"].clone()), (json!(4.5), json!("Hyperliquid 主 dex · taker")));
 
@@ -147,16 +148,16 @@ async fn exchange_fees_are_configurable_in_the_template() {
     let url = |p: &str| format!("/api/strategies/{id}/params/{p}");
 
     // 预览：改成自己账户的费率，列为需重启
-    let patch = json!({"strategy": {"fees": {"hl_main_taker_bp": 3.5, "hl_main_maker_bp": 0.5, "hl_growth_maker_bp": -0.2}}});
+    let patch = json!({"strategy": {"fees": {"hl_main_taker_bp": 3.5, "hl_growth_taker_bp": 0.7}}});
     let (s, pv) = e.post(&url("preview"), json!({"patch": patch})).await;
     assert_eq!(s, StatusCode::OK, "{pv}");
-    assert_eq!(pv["changes"].as_array().unwrap().len(), 3);
-    assert_eq!(pv["needs_restart"], json!(["strategy.fees.hl_growth_maker_bp", "strategy.fees.hl_main_maker_bp", "strategy.fees.hl_main_taker_bp"]));
+    assert_eq!(pv["changes"].as_array().unwrap().len(), 2);
+    assert_eq!(pv["needs_restart"], json!(["strategy.fees.hl_growth_taker_bp", "strategy.fees.hl_main_taker_bp"]));
 
-    // maker 比 taker 贵 / 越界：422，原因说得清楚
+    // 旧费率参数与越界费率都会被拒绝
     let (s, bad) = e.post(&url("preview"), json!({"patch": {"strategy": {"fees": {"lt_plus_maker_bp": 9.0}}}})).await;
     assert_eq!((s, err_code(&bad)), (StatusCode::UNPROCESSABLE_ENTITY, "invalid_params"));
-    assert!(bad["error"]["message"].as_str().unwrap().contains("maker 不能高于 taker"), "{bad}");
+    assert!(bad["error"]["message"].as_str().unwrap().contains("未知参数"), "{bad}");
     let (s, bad) = e.post(&url("preview"), json!({"patch": {"strategy": {"fees": {"hl_main_taker_bp": 450.0}}}})).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(bad["error"]["message"].as_str().unwrap().contains("超出允许范围"), "{bad}");
@@ -165,10 +166,25 @@ async fn exchange_fees_are_configurable_in_the_template() {
     let (s, ap) = e.post(&url("apply"), json!({"patch": patch, "expect_version": 1, "note": "按账户实际费率"})).await;
     assert_eq!(s, StatusCode::OK, "{ap}");
     let f = &ap["strategy"]["params"]["strategy"]["fees"];
-    assert_eq!((f["hl_main_taker_bp"].clone(), f["hl_main_maker_bp"].clone(), f["hl_growth_maker_bp"].clone(), f["hl_growth_taker_bp"].clone()), (json!(3.5), json!(0.5), json!(-0.2), json!(0.9)));
+    assert_eq!((f["hl_main_taker_bp"].clone(), f["hl_growth_taker_bp"].clone()), (json!(3.5), json!(0.7)));
     assert_eq!(e.get(&format!("/api/strategies/{id}")).await.1["params"]["strategy"]["fees"]["hl_main_taker_bp"], json!(3.5));
     // 回滚把费率恢复成默认
     let (s, rb) = e.post(&url("rollback"), json!({"expect_version": 2})).await;
+    assert_eq!(s, StatusCode::OK, "{rb}");
+    assert_eq!(rb["strategy"]["params"]["strategy"]["fees"]["hl_main_taker_bp"], json!(4.5));
+
+    // 旧版本同时改过挂单参数和吃单费率。回滚时只能恢复仍在使用的费率。
+    let mut params = rb["strategy"]["params"].clone();
+    params["strategy"]["fees"]["hl_main_taker_bp"] = json!(3.5);
+    let old_changes = json!([
+        {"path": "trade.e3_max_away_bp", "old": 8.0, "new": 10.0},
+        {"path": "strategy.fees.hl_main_taker_bp", "old": 4.5, "new": 3.5}
+    ]);
+    e.store.lock().apply_strategy_params(id, 3, &params.to_string(), &old_changes.to_string(), "test", "", 10).unwrap();
+    let (s, history) = e.get(&format!("/api/strategies/{id}/history")).await;
+    assert_eq!(s, StatusCode::OK, "{history}");
+    assert_eq!(history[0]["changes"], json!([old_changes[1].clone()]));
+    let (s, rb) = e.post(&url("rollback"), json!({"expect_version": 4})).await;
     assert_eq!(s, StatusCode::OK, "{rb}");
     assert_eq!(rb["strategy"]["params"]["strategy"]["fees"]["hl_main_taker_bp"], json!(4.5));
 }

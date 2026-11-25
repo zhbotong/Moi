@@ -370,3 +370,28 @@ fn stopping_during_an_inflight_first_leg_waits_until_the_round_is_flat() {
     assert!(r.trader.stop_flat(&r.engine, t) && !r.trader.hedge_round_active(), "停止后仍有在途订单或仓位：{:#?}", texts(&r));
     assert!(rounds(&r).iter().any(|x| x.end_reason.contains("停止")), "空仓但已开始的轮次也要记为停止");
 }
+
+#[test]
+fn bot_sizing_limits_every_hedge_slice_and_the_total_position() {
+    let cfg = HedgeCfg { hold_min_minutes: 1.0, hold_max_minutes: 1.0, wait_min_minutes: 30.0, wait_max_minutes: 30.0, leverage: 5.0, max_leg_usd: 300.0, seed: 7, ..Default::default() };
+    let mut r = runner(&["NVDA"], cfg, HedgeParams::default(), 5000.0);
+    r.trader.p.sizing = Some(moi_trader::BotSizing { leverage: 5, max_order_usd: 50.0, max_position_usd: 300.0 });
+    let m = Mkt { mid: vec![100.0], funding: vec![(0.0, 0.0)] };
+    link_up(&mut r);
+    for t in (T0..T0 + 5 * 60_000).step_by(200) {
+        if t % 1000 == 0 { books(&mut r, &m, t); }
+        r.tick(t);
+        for venue in [Venue::Hyperliquid, Venue::Lighter] {
+            assert!(r.sim.position(LANE, venue, 0).to_f64().abs() * 100.0 <= 300.0 + 1e-6);
+        }
+    }
+    assert!(!rounds(&r).is_empty(), "应完成开平仓：{:?}", texts(&r));
+    let mut fills = 0;
+    for e in &r.log {
+        if let TradeEvent::Fill { qty, px, .. } = e {
+            fills += 1;
+            assert!(qty * px <= 50.0 + 1e-6, "{e:?}");
+        }
+    }
+    assert!(fills >= 12, "确实分多片成交");
+}

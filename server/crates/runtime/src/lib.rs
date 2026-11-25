@@ -12,6 +12,7 @@
 pub mod backtest;
 pub mod bot;
 pub mod health;
+mod data_outage;
 pub mod hub;
 pub mod live;
 pub mod monitor;
@@ -23,7 +24,7 @@ pub mod recording;
 pub use backtest::{BacktestConfig, BacktestRequest, BtPair};
 pub use bot::{Bot, BotCmd, BotSnapshot, PaperCfg, StopOutcome};
 pub use health::{BotHealth, PairIssue};
-pub use live::{LaneAttach, LiveAttach, LiveLimits, LiveStatus, PROBATION_HOURS, PROBATION_ROUND_TRIPS};
+pub use live::{LaneAttach, LiveAttach, LiveLimits, LiveStatus};
 pub use hub::{FeedHealth, FeedKey, Hub, PairSub, RawFactory, Subscription};
 pub use monitor::{Monitor, MonitorSnapshot, MonitorSpec, PairSnapshot};
 pub use pairs::{build_pair, default_session_kind, BuiltPair};
@@ -61,12 +62,6 @@ pub struct LiveCfg {
     pub allow: bool,
     /// 实盘 Bot 的总名义额上限（美元），压在界面里设的风控限额之上；0 = 不额外限制
     pub max_total_notional_usd: f64,
-    /// 是否启用试用期（默认 true）。false = 所有实盘 Bot 一开始就按模板的层数和单笔额跑，不再钳到 1 层 / 小额
-    pub require_probation: bool,
-    /// 试用期内单笔名义额上限（美元）
-    pub probation_u_usd: f64,
-    /// 实盘前至少要有多少天的纸面记录（Top 的设计要求 14 天）
-    pub require_paper_days: i64,
     /// “进入实盘”口令的 argon2 哈希（可选）。配了就必须输入口令——这是唯一能挡住本机其它进程启动实盘的东西
     pub start_secret_hash: Option<String>,
     /// 系统自停（私有流断开、轮询连续失败）之后，连接恢复并连续稳定这么多秒就自动恢复交易；0 = 关闭，一律人工恢复
@@ -75,7 +70,7 @@ pub struct LiveCfg {
 
 impl Default for LiveCfg {
     fn default() -> Self {
-        Self { allow: false, max_total_notional_usd: 1000.0, require_probation: true, probation_u_usd: 25.0, require_paper_days: 14, start_secret_hash: None, auto_resume_secs: DEFAULT_AUTO_RESUME_SECS }
+        Self { allow: false, max_total_notional_usd: 1000.0, start_secret_hash: None, auto_resume_secs: DEFAULT_AUTO_RESUME_SECS }
     }
 }
 
@@ -536,15 +531,14 @@ impl Runtime {
         .map_err(|e| BotError::Internal(e.to_string()))?
         .map_err(|e| BotError::Internal(e.to_string()))?;
         let Some((bot, strategy, bot_pairs, pairs, disabled)) = loaded else { return Err(BotError::NotFound) };
+        if bot.algo != "e1" {
+            return Err(BotError::Invalid("该 Bot 的算法已停用，仅支持 E1 吃单对冲".into()));
+        }
         match (bot.mode.as_str(), live.is_some() || dry) {
             ("paper", false) => {}
             ("live", true) => {
                 if !self.live_cfg().allow {
                     return Err(BotError::LiveNotAllowed);
-                }
-                // v1：实盘只允许 E1（吃单 / 吃单）。E3 挂单依赖私有流和 dead-man 撤单，等纸面证明后再开
-                if bot.algo != "e1" {
-                    return Err(BotError::Invalid("实盘只允许 E1（吃单）：E3（做市）只能在纸面和回测里用".into()));
                 }
             }
             ("paper", true) => return Err(BotError::Invalid("这个 Bot 是纸面模式，不能接实盘网关".into())),
@@ -555,12 +549,19 @@ impl Runtime {
             return Err(BotError::Invalid(format!("策略模板「{}」已归档，先取消归档", strategy.name)));
         }
         let mut params: ParamSet = serde_json::from_str(&strategy.params_json).map_err(|_| BotError::Internal("策略模板的参数数据已损坏".into()))?;
+        let sizing: Option<moi_trader::BotSizing> = if bot.sizing_json.is_empty() { None } else {
+            let s: moi_trader::BotSizing = serde_json::from_str(&bot.sizing_json).map_err(|_| BotError::Invalid("Bot 仓位配置已损坏".into()))?;
+            s.validate().map_err(BotError::Invalid)?;
+            s.apply(&mut params);
+            Some(s)
+        };
         let paper: PaperCfg = serde_json::from_str(&bot.paper_cfg_json).map_err(|_| BotError::Invalid("纸面参数的数据已损坏".into()))?;
         paper.validate().map_err(BotError::Invalid)?;
         // 跨所对冲：模板类型和 Bot 的对冲配置必须对得上
         let hedge: Option<HedgeCfg> = match (strategy.kind.as_str(), bot.hedge_cfg_json.trim().is_empty()) {
             ("hedge", false) => {
-                let h: HedgeCfg = serde_json::from_str(&bot.hedge_cfg_json).map_err(|_| BotError::Invalid("对冲配置的数据已损坏".into()))?;
+                let mut h: HedgeCfg = serde_json::from_str(&bot.hedge_cfg_json).map_err(|_| BotError::Invalid("对冲配置的数据已损坏".into()))?;
+                if let Some(s) = &sizing { h.leverage = s.leverage as f64; h.max_leg_usd = s.max_position_usd; }
                 h.validate().map_err(BotError::Invalid)?;
                 Some(h)
             }
@@ -568,7 +569,6 @@ impl Runtime {
             (_, false) => return Err(BotError::Invalid(format!("这个 Bot 有对冲配置，但模板「{}」是价差套利类型：换成跨所对冲模板", strategy.name))),
             _ => None,
         };
-        if hedge.is_some() && bot.algo != "e1" { return Err(BotError::Invalid("跨所对冲只支持 E1（两所吃单）".into())); }
 
         let mut specs = Vec::new();
         for bp in &bot_pairs {
@@ -592,17 +592,13 @@ impl Runtime {
         if specs.iter().any(|(_, _, h, l)| *h != hl_src || *l != lt_src) {
             return Err(BotError::Invalid("一个 Bot 的所有匹配对必须来自同一个 Hyperliquid 数据源（同一网络、同一个 dex）和同一个 Lighter 数据源".into()));
         }
-        let algo = match bot.algo.as_str() {
-            "e3" => Algo::E3,
-            _ => Algo::E1,
-        };
         let first_leg = match bot.first_leg.as_str() {
             "lighter" => FirstLeg::Lighter,
             "auto" => FirstLeg::Auto,
             _ => FirstLeg::Hyperliquid,
         };
         let risk = self.risk_state();
-        // 实盘：把参数和限额钳进安全范围（试用期 / 守护间隔下限 / 配置里的总名义额上限）
+        // 实盘：把参数和限额钳进安全范围（守护间隔下限 / 配置里的总名义额上限）
         let mut risk_limits = risk.limits.clone();
         let mut restored_lots = None;
         let accounts = live.as_ref().map(|a| (a.hl_account_id, a.lt_account_id)).or(dry_live);
@@ -645,7 +641,8 @@ impl Runtime {
             template_version: strategy.version,
             params,
             risk: risk_limits,
-            algo,
+            sizing,
+            algo: Algo::E1,
             first_leg,
             paper,
             pairs: specs.into_iter().map(|(s, ..)| s).collect(),
@@ -678,11 +675,6 @@ impl Runtime {
         let handle = Bot::spawn(&self.hub, spec, self.persist.clone());
         self.bots.lock().insert(id, handle);
         let _ = self.db(move |s| s.set_bot_desired(id, true)).await;
-        // 纸面首次启动的时间：实盘预检要看“纸面跑了多久”（只记第一次）
-        if bot.mode == "paper" {
-            let (key, now) = (format!("paper_first_start:{id}"), moi_core::now_wall_ms());
-            self.persist.write("纸面首次启动时间", move |s| if s.get_setting(&key)?.is_none() { s.set_setting(&key, &now.to_string()) } else { Ok(()) });
-        }
         let mode = if bot.mode == "live" { "实盘" } else { "纸面" };
         let note = if risk.kill_level > 0 { format!("Bot 已启动（{mode}）：全局 kill L{} 仍然生效，解除后才能恢复交易", risk.kill_level) } else { format!("Bot 已启动（{mode}）：暂停中，需要手动恢复交易") };
         self.note(id, "info", &note);
@@ -1036,7 +1028,7 @@ mod tests {
         let bot = {
             let mut s = store.lock();
             let st = s.create_strategy("t", "", "{}", "o", "", 1).unwrap();
-            s.create_bot(&moi_store::NewBot { name: "b".into(), note: String::new(), strategy_id: st.id, mode: "live".into(), algo: "e1".into(), first_leg: "hyperliquid".into(), paper_cfg_json: "{}".into(), hedge_cfg_json: String::new() }, &[], 1).unwrap().id
+            s.create_bot(&moi_store::NewBot { name: "b".into(), note: String::new(), strategy_id: st.id, mode: "live".into(), algo: "e1".into(), first_leg: "hyperliquid".into(), sizing_json: String::new(), paper_cfg_json: "{}".into(), hedge_cfg_json: String::new() }, &[], 1).unwrap().id
         };
         let p = Persist::spawn(store.clone());
         for v in 0..500i64 {

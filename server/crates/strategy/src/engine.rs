@@ -2,7 +2,7 @@
 //!
 //! 纯逻辑、无 I/O：`on_event` 与 `on_tick(now_ms)` 是仅有的入口，时间只来自参数。
 
-use crate::cost::{self, CostBreakdown, CostInputs, Fees, Mode};
+use crate::cost::{self, CostBreakdown, CostInputs, Fees};
 use crate::estimator::{Estimator, Sample};
 use crate::ewma::Ewma;
 use crate::micro::{MicroSample, MicroStats, MicroView};
@@ -11,7 +11,11 @@ use crate::session::{Calendar, SessionInfo, SessionKind, SessionState};
 use crate::view::*;
 use moi_book::{Book, DeltaError, LighterBook, Side};
 use moi_core::trade::Dir;
-use moi_core::{bp_ln, CtxUpdate, Event, FeedCmd, LinkState, PairCfg, Payload, Qty, Venue, SCALE};
+use moi_core::{bp_ln, BookTrace, CtxUpdate, Event, FeedCmd, LinkState, PairCfg, Payload, Qty, Venue, SCALE};
+
+/// HL 的整本快照在线上约每 12 秒一次；超过此年龄就不再确认深度完整。
+/// 开仓报价只使用更新的 BBO 顶档及其数量，不使用旧快照的深档流动性。
+const HL_DEPTH_STALE_MS: i64 = 15_000;
 
 /// 启动引导阶段从两所元数据得到的静态信息
 #[derive(Clone, Debug, Default)]
@@ -54,11 +58,18 @@ struct PairRt {
     meta: PairMeta,
     qty_step: Qty,
     a: Book,
+    a_bbo: Option<Book>,
     b: LighterBook,
     ctx_a: CtxState,
     ctx_b: CtxState,
     alive_a: Option<i64>,
     alive_b: Option<i64>,
+    book_recv_a: Option<i64>,
+    book_recv_b: Option<i64>,
+    book_exch_a: Option<i64>,
+    bbo_recv_a: Option<i64>,
+    bbo_exch_a: Option<i64>,
+    book_exch_b: Option<i64>,
     lag_a: Ewma,
     lag_b: Ewma,
     est: Estimator,
@@ -67,6 +78,25 @@ struct PairRt {
     last_bar_bucket: i64,
     last_state_ms: i64,
     last_session: Option<SessionState>,
+}
+
+impl PairRt {
+    fn use_bbo(&self) -> bool {
+        self.a_bbo.is_some() && self.bbo_exch_a >= self.book_exch_a
+    }
+
+    /// 较新的 BBO 只含顶档，交易计算不会借用旧整本快照的深档数量。
+    fn a_quote(&self) -> &Book {
+        if self.use_bbo() { self.a_bbo.as_ref().unwrap() } else { &self.a }
+    }
+
+    fn a_quote_times(&self) -> (Option<i64>, Option<i64>) {
+        if self.use_bbo() { (self.bbo_recv_a, self.bbo_exch_a) } else { (self.book_recv_a, self.book_exch_a) }
+    }
+
+    fn a_depth_age(&self, now_ms: i64) -> Option<i64> {
+        self.book_recv_a.map(|r| now_ms.saturating_sub(self.book_exch_a.map_or(r, |e| e.min(r))).max(0))
+    }
 }
 
 #[derive(Debug)]
@@ -112,11 +142,18 @@ impl Engine {
                     meta,
                     qty_step: step,
                     a: Book::new(),
+                    a_bbo: None,
                     b: LighterBook::default(),
                     ctx_a: CtxState::default(),
                     ctx_b: CtxState::default(),
                     alive_a: None,
                     alive_b: None,
+                    book_recv_a: None,
+                    book_recv_b: None,
+                    book_exch_a: None,
+                    bbo_recv_a: None,
+                    bbo_exch_a: None,
+                    book_exch_b: None,
                     lag_a: Ewma::new(30.0),
                     lag_b: Ewma::new(30.0),
                     last_sample_ms: 0,
@@ -193,47 +230,75 @@ impl Engine {
     pub fn on_event(&mut self, ev: &Event, out: &mut Vec<EngineOut>) {
         self.health.events += 1;
         match (&ev.payload, ev.venue) {
-            (Payload::Link(st), Venue::Hyperliquid) => self.link_a = *st == LinkState::Up,
-            (Payload::Link(st), Venue::Lighter) => {
-                self.link_b = *st == LinkState::Up;
+            (Payload::Link(st), venue) => {
+                match venue {
+                    Venue::Hyperliquid => self.link_a = *st == LinkState::Up,
+                    Venue::Lighter => self.link_b = *st == LinkState::Up,
+                }
                 if *st == LinkState::Down {
                     for pr in &mut self.pairs {
-                        pr.b.invalidate();
+                        match venue {
+                            Venue::Hyperliquid => { pr.a.clear(); pr.a_bbo = None; pr.alive_a = None; pr.book_recv_a = None; pr.book_exch_a = None; pr.bbo_recv_a = None; pr.bbo_exch_a = None; }
+                            Venue::Lighter => { pr.b.invalidate(); pr.alive_b = None; pr.book_recv_b = None; pr.book_exch_b = None; }
+                        }
                     }
                 }
             }
             (payload, venue) => {
                 let Some(pr) = self.pairs.get_mut(ev.pair as usize) else { return };
-                let lag = ev.ts_exch_ms.map(|t| (ev.ts_wall_ms - t) as f64);
-                match venue {
-                    Venue::Hyperliquid => {
-                        pr.alive_a = Some(ev.ts_wall_ms);
-                        if let Some(l) = lag {
-                            pr.lag_a.update(l, 1.0);
-                        }
+                let applied = match (payload, venue) {
+                    (Payload::BookSnapshot { bids, asks, .. }, Venue::Hyperliquid) => {
+                        // 不让迟到/乱序快照覆盖更新的盘口，也不刷新其新鲜度。
+                        if ev.ts_exch_ms.zip(pr.book_exch_a).is_some_and(|(new, old)| new < old) { return; }
+                        pr.a.replace(bids, asks);
+                        pr.book_recv_a = Some(ev.ts_wall_ms);
+                        pr.book_exch_a = ev.ts_exch_ms;
+                        ev.ts_exch_ms.map_or(true, |t| pr.bbo_exch_a.is_none_or(|b| t >= b))
                     }
-                    Venue::Lighter => {
-                        pr.alive_b = Some(ev.ts_wall_ms);
-                        if let Some(l) = lag {
-                            pr.lag_b.update(l, 1.0);
-                        }
+                    (Payload::Bbo { bid, ask }, Venue::Hyperliquid) => {
+                        if ev.ts_exch_ms.zip(pr.bbo_exch_a).is_some_and(|(new, old)| new < old) { return; }
+                        let mut book = Book::new();
+                        book.replace(&bid.iter().copied().collect::<Vec<_>>(), &ask.iter().copied().collect::<Vec<_>>());
+                        pr.a_bbo = Some(book);
+                        pr.bbo_recv_a = Some(ev.ts_wall_ms);
+                        pr.bbo_exch_a = ev.ts_exch_ms;
+                        ev.ts_exch_ms.map_or(true, |t| pr.book_exch_a.is_none_or(|b| t >= b))
                     }
-                }
-                match (payload, venue) {
-                    (Payload::BookSnapshot { bids, asks, .. }, Venue::Hyperliquid) => pr.a.replace(bids, asks),
-                    (Payload::BookSnapshot { bids, asks, nonce }, Venue::Lighter) => pr.b.snapshot(bids, asks, *nonce),
+                    (Payload::BookSnapshot { bids, asks, nonce }, Venue::Lighter) => {
+                        pr.b.snapshot(bids, asks, *nonce);
+                        true
+                    }
                     (Payload::BookDelta { bids, asks, begin_nonce, nonce }, Venue::Lighter) => {
                         match pr.b.delta(*begin_nonce, *nonce, bids, asks) {
-                            Ok(_) | Err(DeltaError::NotSynced) => {}
+                            Ok(applied) => applied,
+                            Err(DeltaError::NotSynced) => false,
                             Err(DeltaError::Gap { .. }) => {
+                                pr.alive_b = None; pr.book_recv_b = None; pr.book_exch_b = None;
                                 self.health.resync_requests += 1;
                                 out.push(EngineOut::Feed(FeedCmd::Resync { pair: ev.pair }));
+                                false
                             }
                         }
                     }
-                    (Payload::Ctx(c), Venue::Hyperliquid) => merge(&mut pr.ctx_a, c, true),
-                    (Payload::Ctx(c), Venue::Lighter) => merge(&mut pr.ctx_b, c, false),
-                    _ => {}
+                    (Payload::Ctx(c), Venue::Hyperliquid) => { merge(&mut pr.ctx_a, c, true); false }
+                    (Payload::Ctx(c), Venue::Lighter) => { merge(&mut pr.ctx_b, c, false); false }
+                    _ => false,
+                };
+                if applied {
+                    // 同时检查接收年龄和源数据年龄。无交易所时间戳时只用接收时间。
+                    let effective = ev.ts_exch_ms.map_or(ev.ts_wall_ms, |t| t.min(ev.ts_wall_ms));
+                    match venue {
+                        Venue::Hyperliquid => {
+                            pr.alive_a = Some(effective);
+                            if let Some(t) = ev.ts_exch_ms { pr.lag_a.update((ev.ts_wall_ms - t) as f64, 1.0); }
+                        }
+                        Venue::Lighter => {
+                            pr.alive_b = Some(effective);
+                            pr.book_recv_b = Some(ev.ts_wall_ms);
+                            pr.book_exch_b = ev.ts_exch_ms;
+                            if let Some(t) = ev.ts_exch_ms { pr.lag_b.update((ev.ts_wall_ms - t) as f64, 1.0); }
+                        }
+                    }
                 }
             }
         }
@@ -312,12 +377,12 @@ impl Engine {
             let (nb, na) = b.len();
             nb >= min_levels && na >= min_levels
         };
-        !pr.a.is_one_sided() && !pr.a.is_crossed() && pr.b.is_synced() && !pr.b.book.is_one_sided() && !pr.b.book.is_crossed() && deep(&pr.a) && deep(&pr.b.book)
+        !pr.a_quote().is_one_sided() && !pr.a_quote().is_crossed() && pr.b.is_synced() && !pr.b.book.is_one_sided() && !pr.b.book.is_crossed() && deep(&pr.a) && deep(&pr.b.book)
     }
 
     /// 以 U（单层名义额）折算的数量
     fn u_qty(&self, pr: &PairRt) -> Option<Qty> {
-        let (mid_a, mid_b) = (pr.a.mid()?, pr.b.book.mid()?);
+        let (mid_a, mid_b) = (pr.a_quote().mid()?, pr.b.book.mid()?);
         let mid_ref = (mid_a + mid_b) / 2.0;
         let step = pr.qty_step.0.max(1);
         let raw = ((self.p.u_usd / mid_ref) * SCALE as f64).floor() as i64;
@@ -330,9 +395,9 @@ impl Engine {
 
     /// 在指定数量上沿双边订单簿报价
     fn quote_q(&self, pr: &PairRt, q: Qty) -> Option<Quote> {
-        let (mid_a, mid_b) = (pr.a.mid()?, pr.b.book.mid()?);
+        let (mid_a, mid_b) = (pr.a_quote().mid()?, pr.b.book.mid()?);
         let mid_ref = (mid_a + mid_b) / 2.0;
-        let (a_bid, a_ask) = (pr.a.sell_vwap(q), pr.a.buy_vwap(q));
+        let (a_bid, a_ask) = (pr.a_quote().sell_vwap(q), pr.a_quote().buy_vwap(q));
         let (b_bid, b_ask) = (pr.b.book.sell_vwap(q), pr.b.book.buy_vwap(q));
         let e_plus = a_bid.zip(b_ask).map(|(a, b)| bp_ln(a, b));
         let e_minus = b_bid.zip(a_ask).map(|(b, a)| bp_ln(b, a));
@@ -344,7 +409,7 @@ impl Engine {
             notional: q.to_f64() * mid_ref,
             e_plus,
             e_minus,
-            spread_a: pr.a.spread_bp()?,
+            spread_a: pr.a_quote().spread_bp()?,
             spread_b: pr.b.book.spread_bp()?,
         })
     }
@@ -353,6 +418,7 @@ impl Engine {
         let pr = &self.pairs[i];
         if !(self.link_a && self.link_b)
             || !self.fresh(pr.alive_a, now_ms, self.p.stale_a_ms)
+            || pr.a_depth_age(now_ms).is_none_or(|age| age > HL_DEPTH_STALE_MS)
             || !self.fresh(pr.alive_b, now_ms, self.p.stale_b_ms)
             || !Self::books_ok(pr, self.p.min_book_levels)
         {
@@ -379,7 +445,7 @@ impl Engine {
     }
 
     fn venue_view(pr: &PairRt, a_side: bool, now_ms: i64, connected: bool, slip_bp: f64) -> VenueView {
-        let (book, ctx, alive, lag) = if a_side { (&pr.a, &pr.ctx_a, pr.alive_a, &pr.lag_a) } else { (&pr.b.book, &pr.ctx_b, pr.alive_b, &pr.lag_b) };
+        let (book, ctx, alive, lag) = if a_side { (pr.a_quote(), &pr.ctx_a, pr.alive_a, &pr.lag_a) } else { (&pr.b.book, &pr.ctx_b, pr.alive_b, &pr.lag_b) };
         VenueView {
             connected,
             bid: book.best_bid().map(|l| l.px.to_f64()),
@@ -455,10 +521,10 @@ impl Engine {
             funding_avg_b_bp_h: fb,
         }
     }
-    /// 跨所对冲要的数据检查：连接、两所行情新鲜、盘口档数、映射。不看预热、价差合理性、时段、LULD（对冲按全天候处理）。
+    /// 跨所对冲要的数据检查：连接、两所行情新鲜、HL 整本盘口年龄、盘口档数、映射。不看预热、价差合理性、时段、LULD（对冲按全天候处理）。
     /// 返回没通过的检查（空 = 都通过）
     pub fn hedge_gate_failures(&self, i: usize, now_ms: i64) -> Vec<Check> {
-        const HEDGE_GATES: &[&str] = &["LINK", "FRESH_A", "FRESH_B", "BOOK", "MAPPING"];
+        const HEDGE_GATES: &[&str] = &["LINK", "FRESH_A", "DEPTH_A_FRESH", "FRESH_B", "BOOK", "MAPPING"];
         self.pair_gates(i, now_ms).into_iter().filter(|c| HEDGE_GATES.contains(&c.code) && !c.ok).collect()
     }
 
@@ -491,23 +557,36 @@ impl Engine {
     pub fn mid(&self, i: usize, venue: Venue) -> Option<f64> {
         let pr = &self.pairs[i];
         match venue {
-            Venue::Hyperliquid => pr.a.mid(),
+            Venue::Hyperliquid => pr.a_quote().mid(),
             Venue::Lighter => pr.b.book.mid(),
         }
     }
     pub fn best_bid_ask(&self, i: usize, venue: Venue) -> Option<(f64, f64)> {
         let pr = &self.pairs[i];
         let b = match venue {
-            Venue::Hyperliquid => &pr.a,
+            Venue::Hyperliquid => pr.a_quote(),
             Venue::Lighter => &pr.b.book,
         };
         Some((b.best_bid()?.px.to_f64(), b.best_ask()?.px.to_f64()))
     }
+    /// 下单前/发送时的盘口诊断；只复制前 20 档，不额外请求交易所。
+    pub fn execution_books(&self, i: usize) -> [BookTrace; 2] {
+        let pr = &self.pairs[i];
+        let make = |book: &Book, received_ms, exchange_ms, connected, synced, stale_after_ms| BookTrace {
+            received_ms, exchange_ms, connected, synced, stale_after_ms,
+            bids: book.top(Side::Bid, 20).into_iter().map(|(p, q)| [p, q]).collect(),
+            asks: book.top(Side::Ask, 20).into_iter().map(|(p, q)| [p, q]).collect(),
+        };
+        let (a_recv, a_exch) = pr.a_quote_times();
+        [make(pr.a_quote(), a_recv, a_exch, self.link_a, !pr.a_quote().is_one_sided() && !pr.a_quote().is_crossed(), self.p.stale_a_ms),
+         make(&pr.b.book, pr.book_recv_b, pr.book_exch_b, self.link_b, pr.b.is_synced() && !pr.b.book.is_one_sided() && !pr.b.book.is_crossed(), self.p.stale_b_ms)]
+    }
+
     /// 在某所按买/卖方向吃掉数量 `q` 的均价（深度不足返回 None）
     pub fn vwap(&self, i: usize, venue: Venue, buy: bool, q: Qty) -> Option<f64> {
         let pr = &self.pairs[i];
         let b = match venue {
-            Venue::Hyperliquid => &pr.a,
+            Venue::Hyperliquid => pr.a_quote(),
             Venue::Lighter => &pr.b.book,
         };
         if buy { b.buy_vwap(q) } else { b.sell_vwap(q) }
@@ -516,7 +595,7 @@ impl Engine {
     pub fn levels(&self, i: usize, venue: Venue, buy: bool, n: usize) -> Vec<(f64, f64)> {
         let pr = &self.pairs[i];
         let b = match venue {
-            Venue::Hyperliquid => &pr.a,
+            Venue::Hyperliquid => pr.a_quote(),
             Venue::Lighter => &pr.b.book,
         };
         b.top(if buy { Side::Ask } else { Side::Bid }, n)
@@ -535,7 +614,7 @@ impl Engine {
     pub fn depth_usd(&self, i: usize, venue: Venue, bid_side: bool, bp: f64) -> f64 {
         let pr = &self.pairs[i];
         let b = match venue {
-            Venue::Hyperliquid => &pr.a,
+            Venue::Hyperliquid => pr.a_quote(),
             Venue::Lighter => &pr.b.book,
         };
         b.depth_usd_within_bp(if bid_side { Side::Bid } else { Side::Ask }, bp)
@@ -548,15 +627,15 @@ impl Engine {
     pub fn close_cost_bp(&self, i: usize, dir: Dir, q: Qty) -> Option<f64> {
         let pr = &self.pairs[i];
         match dir {
-            Dir::Plus => Some(bp_ln(pr.a.buy_vwap(q)?, pr.b.book.sell_vwap(q)?)),
-            Dir::Minus => Some(bp_ln(pr.b.book.buy_vwap(q)?, pr.a.sell_vwap(q)?)),
+            Dir::Plus => Some(bp_ln(pr.a_quote().buy_vwap(q)?, pr.b.book.sell_vwap(q)?)),
+            Dir::Minus => Some(bp_ln(pr.b.book.buy_vwap(q)?, pr.a_quote().sell_vwap(q)?)),
         }
     }
     /// 该所当前能否交易：连接在线、行情新鲜、盘口双边非空且未交叉
     pub fn venue_ok(&self, i: usize, venue: Venue, now_ms: i64) -> bool {
         let pr = &self.pairs[i];
         match venue {
-            Venue::Hyperliquid => self.link_a && self.fresh(pr.alive_a, now_ms, self.p.stale_a_ms) && !pr.a.is_one_sided() && !pr.a.is_crossed(),
+            Venue::Hyperliquid => self.link_a && self.fresh(pr.alive_a, now_ms, self.p.stale_a_ms) && pr.a_depth_age(now_ms).is_some_and(|age| age <= HL_DEPTH_STALE_MS) && !pr.a_quote().is_one_sided() && !pr.a_quote().is_crossed(),
             Venue::Lighter => self.link_b && self.fresh(pr.alive_b, now_ms, self.p.stale_b_ms) && pr.b.is_synced() && !pr.b.book.is_one_sided() && !pr.b.book.is_crossed(),
         }
     }
@@ -594,18 +673,15 @@ impl Engine {
         let s_exit = phi_close + half_spreads;
         let sigma_x = pr.est.sigma_x(p);
         let sigma_1s = pr.est.sigma_1s();
-        let mk = |mode| cost::cost(p, &CostInputs { mode, fees_a, fees_b, s_exit, sigma_1s, carry_rate_bp_h: carry_rate });
-        let c = mk(Mode::E1);
-        let c3 = mk(Mode::E3);
+        let c = cost::cost(p, &CostInputs { fees_a, fees_b, s_exit, sigma_1s, carry_rate_bp_h: carry_rate });
         let mult = info.state.threshold_mult();
         let th = cost::thresholds(p, c.total, sigma_x, mult);
-        let th3 = cost::thresholds(p, c3.total, sigma_x, mult);
         let mu = pr.est.mu;
         // 开仓边际：M⁺ = e⁺ − μ，M⁻ = e⁻ + μ
         let margin = if dir == Dir::Plus { e - mu } else { e + mu };
         let (depth_a, depth_b) = match dir {
-            Dir::Plus => (pr.a.depth_usd_within_bp(Side::Bid, p.depth_slip_bp), pr.b.book.depth_usd_within_bp(Side::Ask, p.depth_slip_bp)),
-            Dir::Minus => (pr.a.depth_usd_within_bp(Side::Ask, p.depth_slip_bp), pr.b.book.depth_usd_within_bp(Side::Bid, p.depth_slip_bp)),
+            Dir::Plus => (pr.a_quote().depth_usd_within_bp(Side::Bid, p.depth_slip_bp), pr.b.book.depth_usd_within_bp(Side::Ask, p.depth_slip_bp)),
+            Dir::Minus => (pr.a_quote().depth_usd_within_bp(Side::Ask, p.depth_slip_bp), pr.b.book.depth_usd_within_bp(Side::Bid, p.depth_slip_bp)),
         };
         let capacity = p.depth_frac * depth_a.min(depth_b);
         let luld = self.luld_state(pr, q.mid_a, info);
@@ -618,8 +694,6 @@ impl Engine {
             s_exit_bp: s_exit,
             layers_open: th.iter().filter(|t| margin >= **t).count(),
             cost: c,
-            cost_e3_total_bp: c3.total,
-            thresholds_e3_bp: th3,
             session_mult: mult,
             thresholds_bp: th,
             capacity_usd: capacity,
@@ -639,12 +713,14 @@ impl Engine {
         }
         push!("LINK", self.link_a && self.link_b, format!("Hyperliquid={} Lighter={}", self.link_a, self.link_b));
         push!("FRESH_A", self.fresh(pr.alive_a, now_ms, p.stale_a_ms), format!("{:?}ms / 上限 {}ms", age_a, p.stale_a_ms));
+        let depth_age = pr.a_depth_age(now_ms);
+        push!("DEPTH_A_FRESH", depth_age.is_some_and(|age| age <= HL_DEPTH_STALE_MS), format!("{:?}ms / 上限 {}ms", depth_age, HL_DEPTH_STALE_MS));
         push!("FRESH_B", self.fresh(pr.alive_b, now_ms, p.stale_b_ms), format!("{:?}ms / 上限 {}ms", age_b, p.stale_b_ms));
         let (ba, bb) = (pr.a.len(), pr.b.book.len());
         push!(
             "BOOK",
             Self::books_ok(pr, p.min_book_levels),
-            format!("A 买{}卖{} B 买{}卖{}（每边至少 {} 档） B同步={} 交叉A={} B={}", ba.0, ba.1, bb.0, bb.1, p.min_book_levels, pr.b.is_synced(), pr.a.is_crossed(), pr.b.book.is_crossed()),
+            format!("A 买{}卖{} B 买{}卖{}（整本每边至少 {} 档） B同步={} 交叉A={} B={}", ba.0, ba.1, bb.0, bb.1, p.min_book_levels, pr.b.is_synced(), pr.a_quote().is_crossed(), pr.b.book.is_crossed()),
         );
         push!("ORACLE", pr.ctx_a.oracle.is_some() && pr.ctx_b.index.is_some(), format!("OA={:?} IB={:?}", pr.ctx_a.oracle, pr.ctx_b.index));
         push!(
@@ -685,8 +761,8 @@ impl Engine {
         match self.eval_quote(pr, qq, dir, info) {
             None => {
                 let (da, db) = match dir {
-                    Dir::Plus => (pr.a.depth_usd_within_bp(Side::Bid, self.p.depth_slip_bp), pr.b.book.depth_usd_within_bp(Side::Ask, self.p.depth_slip_bp)),
-                    Dir::Minus => (pr.a.depth_usd_within_bp(Side::Ask, self.p.depth_slip_bp), pr.b.book.depth_usd_within_bp(Side::Bid, self.p.depth_slip_bp)),
+                    Dir::Plus => (pr.a_quote().depth_usd_within_bp(Side::Bid, self.p.depth_slip_bp), pr.b.book.depth_usd_within_bp(Side::Ask, self.p.depth_slip_bp)),
+                    Dir::Minus => (pr.a_quote().depth_usd_within_bp(Side::Ask, self.p.depth_slip_bp), pr.b.book.depth_usd_within_bp(Side::Bid, self.p.depth_slip_bp)),
                 };
                 DirView { capacity_usd: self.p.depth_frac * da.min(db), depth_ok: false, ..Default::default() }
             }
@@ -695,7 +771,6 @@ impl Engine {
                 margin_bp: Some(d.margin_bp),
                 s_exit_bp: Some(d.s_exit_bp),
                 cost: Some(d.cost),
-                cost_e3_total_bp: Some(d.cost_e3_total_bp),
                 edge_ok: d.thresholds_bp.first().map_or(false, |t0| d.margin_bp >= *t0),
                 layers_open: d.layers_open,
                 thresholds_bp: d.thresholds_bp,
@@ -793,9 +868,6 @@ pub struct DirEval {
     pub margin_bp: f64,
     pub s_exit_bp: f64,
     pub cost: CostBreakdown,
-    pub cost_e3_total_bp: f64,
-    /// E3（Hyperliquid 挂单 + Lighter 吃单对冲）的分层阈值（含 `A_sel` 与时段倍数）
-    pub thresholds_e3_bp: Vec<f64>,
     pub session_mult: f64,
     /// 分层阈值 E_k（已含时段倍数）
     pub thresholds_bp: Vec<f64>,
@@ -855,6 +927,88 @@ mod tests {
         let meta = PairMeta { hl_growth: true, lighter_min_base: 0.04, qty_step: 0.001, mapping_ok: true, ..Default::default() };
         Engine::new(vec![(cfg, meta)], Params::default(), Calendar::nyse_default())
     }
+    fn fresh_gate(e: &Engine, venue: Venue, now: i64) -> bool {
+        let code = if venue == Venue::Hyperliquid { "FRESH_A" } else { "FRESH_B" };
+        e.pair_gates(0, now).iter().find(|c| c.code == code).unwrap().ok
+    }
+
+    #[test]
+    fn fresh_bbo_uses_only_top_level_and_old_full_depth_still_blocks_trading() {
+        let mut e = engine(); let mut out = vec![];
+        feed_books(&mut e, T0, &mut out);
+        let bbo = |ts| ev(Venue::Hyperliquid, ts, Payload::Bbo { bid: Some(lv("101", "0.5")), ask: Some(lv("102", "0.6")) });
+        e.on_event(&bbo(T0 + 8_000), &mut out);
+        assert!(fresh_gate(&e, Venue::Hyperliquid, T0 + 8_000));
+        assert_eq!(e.best_bid_ask(0, Venue::Hyperliquid), Some((101.0, 102.0)));
+        assert_eq!(e.levels(0, Venue::Hyperliquid, false, 20).len(), 1);
+        assert!(e.vwap(0, Venue::Hyperliquid, false, Qty::parse("0.6").unwrap()).is_none(), "不能借用旧整本快照的深档数量");
+        assert!(e.pair_gates(0, T0 + 8_000).iter().find(|c| c.code == "DEPTH_A_FRESH").unwrap().ok);
+        let newer_full = ev(Venue::Hyperliquid, T0 + 9_000, Payload::BookSnapshot {
+            bids: vec![lv("103", "2"), lv("102", "2"), lv("101", "2")],
+            asks: vec![lv("104", "2"), lv("105", "2"), lv("106", "2")], nonce: None,
+        });
+        e.on_event(&newer_full, &mut out);
+        assert_eq!(e.best_bid_ask(0, Venue::Hyperliquid), Some((103.0, 104.0)));
+        e.on_event(&bbo(T0 + 8_500), &mut out);
+        assert_eq!(e.best_bid_ask(0, Venue::Hyperliquid), Some((103.0, 104.0)), "旧 BBO 不覆盖更新的整本快照");
+        e.on_event(&bbo(T0 + 16_000), &mut out);
+        assert!(fresh_gate(&e, Venue::Hyperliquid, T0 + 16_000));
+        assert!(e.pair_gates(0, T0 + 16_000).iter().find(|c| c.code == "DEPTH_A_FRESH").unwrap().ok);
+        e.on_event(&bbo(T0 + 25_000), &mut out);
+        assert!(!e.pair_gates(0, T0 + 25_000).iter().find(|c| c.code == "DEPTH_A_FRESH").unwrap().ok);
+        assert!(!e.venue_ok(0, Venue::Hyperliquid, T0 + 25_000));
+    }
+
+    #[test]
+    fn context_updates_cannot_refresh_an_old_book() {
+        let mut e = engine(); let mut out = vec![];
+        feed_books(&mut e, T0, &mut out);
+        for venue in [Venue::Hyperliquid, Venue::Lighter] {
+            assert!(!fresh_gate(&e, venue, T0 + 60_000));
+            e.on_event(&ev(venue, T0 + 60_000, Payload::Ctx(CtxUpdate { mark: Some(101.0), ..Default::default() })), &mut out);
+            assert!(!fresh_gate(&e, venue, T0 + 60_000), "标记价不能给旧盘口续命");
+        }
+    }
+
+    #[test]
+    fn source_age_and_receive_age_both_limit_freshness() {
+        let mut e = engine(); let mut out = vec![];
+        let snapshot = || Payload::BookSnapshot { bids: vec![lv("100", "1")], asks: vec![lv("101", "1")], nonce: Some(1) };
+        for venue in [Venue::Hyperliquid, Venue::Lighter] {
+            let mut event = ev(venue, T0, snapshot());
+            event.ts_exch_ms = Some(T0 - 120_000);
+            e.on_event(&event, &mut out);
+            assert!(!fresh_gate(&e, venue, T0), "新收到的旧数据仍过期");
+            event.ts_exch_ms = None;
+            e.on_event(&event, &mut out);
+            assert!(fresh_gate(&e, venue, T0));
+            assert!(!fresh_gate(&e, venue, T0 + 4000));
+        }
+    }
+
+    #[test]
+    fn reconnect_needs_a_new_book_and_old_updates_do_not_refresh_it() {
+        let mut e = engine(); let mut out = vec![];
+        feed_books(&mut e, T0, &mut out);
+        let delayed = Event { ts_exch_ms: Some(T0 - 1000), ..ev(Venue::Hyperliquid, T0 + 5000,
+            Payload::BookSnapshot { bids: vec![lv("200", "1")], asks: vec![lv("201", "1")], nonce: None }) };
+        e.on_event(&delayed, &mut out);
+        assert_eq!(e.best_bid_ask(0, Venue::Hyperliquid).unwrap().0, 100.10);
+        assert!(!fresh_gate(&e, Venue::Hyperliquid, T0 + 5000));
+        e.on_event(&ev(Venue::Lighter, T0 + 5000, Payload::BookDelta { bids: vec![], asks: vec![], begin_nonce: 0, nonce: 1 }), &mut out);
+        assert!(!fresh_gate(&e, Venue::Lighter, T0 + 5000), "重复 nonce 不能刷新盘口");
+        for venue in [Venue::Hyperliquid, Venue::Lighter] {
+            e.on_event(&ev(venue, T0 + 6000, Payload::Link(LinkState::Down)), &mut out);
+            e.on_event(&ev(venue, T0 + 6001, Payload::Link(LinkState::Up)), &mut out);
+            e.on_event(&ev(venue, T0 + 6002, Payload::Ctx(CtxUpdate::default())), &mut out);
+            assert!(!fresh_gate(&e, venue, T0 + 6002));
+            assert!(e.best_bid_ask(0, venue).is_none());
+        }
+        feed_books(&mut e, T0 + 7000, &mut out);
+        assert!(fresh_gate(&e, Venue::Hyperliquid, T0 + 7000));
+        assert!(fresh_gate(&e, Venue::Lighter, T0 + 7000));
+    }
+
     /// 2026-11-06 16:00 UTC = 11:00 美东，RTH
     const T0: i64 = 1793980800000;
 
@@ -1035,11 +1189,10 @@ mod tests {
         let mut e = engine();
         let mut out = vec![];
         feed_books(&mut e, T0, &mut out);
-        // 跑 40 分钟（RTH 内），每秒刷新一次存活证据并 tick
+        // 跑 40 分钟（RTH 内），每秒收到新盘口并 tick
         for s in 0..2400 {
             let ts = T0 + s * 1000;
-            e.on_event(&ev(Venue::Hyperliquid, ts, Payload::Ctx(CtxUpdate { oracle: Some(100.0), ..Default::default() })), &mut out);
-            e.on_event(&ev(Venue::Lighter, ts, Payload::Ctx(CtxUpdate { index: Some(100.0), ..Default::default() })), &mut out);
+            feed_books(&mut e, ts, &mut out);
             e.on_tick(ts, &mut out);
         }
         let bars = out.iter().filter(|o| matches!(o, EngineOut::Bar(_))).count();

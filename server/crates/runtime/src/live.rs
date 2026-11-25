@@ -19,10 +19,6 @@ use std::sync::Arc;
 pub const MIN_LIVE_ATTEMPT_GAP_MS: i64 = 1200;
 /// Bot 每隔这么久跑一次 tick（守护也只在 tick 里动）；算守护窗口余量用
 const BOT_TICK_MS: i64 = 200;
-/// 试用期：完成这么多个实盘来回之后才允许解除
-pub const PROBATION_ROUND_TRIPS: i64 = 20;
-/// 试用期：或者第一次实盘启动之后过了这么久
-pub const PROBATION_HOURS: i64 = 72;
 
 /// 一条 lane 的标识（全是公开信息）。lane 号固定 0：一个实盘 Bot 就是一条 lane。
 #[derive(Clone, Debug)]
@@ -39,9 +35,6 @@ pub struct LaneAttach {
 /// 实盘 Bot 的安全钳制
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct LiveLimits {
-    /// 试用期：层数钳到 1、单笔名义额钳到 `probation_u_usd`
-    pub probation: bool,
-    pub probation_u_usd: f64,
     /// 配置文件里的总名义额上限（界面改不了）；0 = 不额外限制
     pub total_notional_ceiling_usd: f64,
     /// 系统自停（私有流断开、轮询连续失败）之后，连接恢复并**连续稳定**这么多秒就自动恢复交易；0 = 不自动恢复，一律人工。
@@ -91,7 +84,7 @@ fn widen_guard_window(what: &str, attempts: u32, window_ms: &mut i64, grace_ms: 
 }
 
 /// 把一套参数钳到实盘允许的范围。返回做了哪些钳制（给人看，写进启动事件）。
-pub fn clamp_params(p: &mut ParamSet, l: &LiveLimits) -> Vec<String> {
+pub fn clamp_params(p: &mut ParamSet, _l: &LiveLimits) -> Vec<String> {
     let mut notes = Vec::new();
     if p.trade.guard.min_attempt_gap_ms < MIN_LIVE_ATTEMPT_GAP_MS {
         notes.push(format!("守护补单间隔 {}ms → {MIN_LIVE_ATTEMPT_GAP_MS}ms（实盘的持仓流有延迟，补得太快会重复补）", p.trade.guard.min_attempt_gap_ms));
@@ -104,18 +97,6 @@ pub fn clamp_params(p: &mut ParamSet, l: &LiveLimits) -> Vec<String> {
         let g = &mut p.trade.guard;
         notes.extend(widen_guard_window("补腿", g.complete_attempts, &mut g.complete_window_ms, grace, gap));
         notes.extend(widen_guard_window("回滚", g.rollback_attempts, &mut g.rollback_window_ms, grace, gap));
-    }
-    if l.probation {
-        if p.trade.layers > 1 || p.strategy.layers > 1 {
-            notes.push(format!("层数 {} → 1（试用期）", p.trade.layers.max(p.strategy.layers)));
-            // 引擎（阈值层数）和交易核心（可开层数）各有一份，必须一起钳——参数校验也要求两个值一致
-            p.trade.layers = 1;
-            p.strategy.layers = 1;
-        }
-        if p.strategy.u_usd > l.probation_u_usd {
-            notes.push(format!("单笔名义额 ${:.0} → ${:.0}（试用期）", p.strategy.u_usd, l.probation_u_usd));
-            p.strategy.u_usd = l.probation_u_usd;
-        }
     }
     notes
 }
@@ -133,13 +114,11 @@ pub fn clamp_risk(r: &mut RiskLimits, l: &LiveLimits) -> Option<String> {
 /// 实盘状态（放进 Bot 快照里给界面看）
 #[derive(Clone, Debug, Serialize)]
 pub struct LiveStatus {
-    pub probation: bool,
-    pub probation_u_usd: f64,
     /// 启动时做过的钳制说明
     pub clamps: Vec<String>,
     /// Lighter 私有订单流是否连着（Lighter 下单的结果只来自它；断了就不能恢复交易）
     pub lighter_stream_up: bool,
-    /// Hyperliquid 私有流是否连着（只有 E3 挂单依赖它）
+    /// Hyperliquid 私有流是否连着
     pub hl_stream_up: bool,
     /// 启动对账发现的问题（非空 = 相关 lane 已冻结）
     pub startup_issues: Vec<String>,
@@ -151,42 +130,33 @@ pub struct LiveStatus {
 mod tests {
     use super::*;
 
-    fn limits(probation: bool) -> LiveLimits {
-        LiveLimits { probation, probation_u_usd: 25.0, total_notional_ceiling_usd: 1000.0, auto_resume_secs: 30 }
+    fn limits() -> LiveLimits {
+        LiveLimits { total_notional_ceiling_usd: 1000.0, auto_resume_secs: 30 }
     }
 
     #[test]
-    fn probation_pins_layers_and_size_and_every_live_run_gets_a_safe_guard_gap() {
-        let mut p = ParamSet::template();
-        p.trade.layers = 4;
-        p.strategy.layers = 4;
-        p.strategy.u_usd = 500.0;
-        p.trade.guard.min_attempt_gap_ms = 0;
-        let notes = clamp_params(&mut p, &limits(true));
-        assert_eq!((p.trade.layers, p.strategy.layers, p.strategy.u_usd, p.trade.guard.min_attempt_gap_ms), (1, 1, 25.0, MIN_LIVE_ATTEMPT_GAP_MS), "引擎和交易核心的层数必须一起钳");
-        assert_eq!(notes.len(), 4, "间隔、守护窗口、层数、单笔额：{notes:?}");
-        assert_eq!(p.trade.guard.complete_window_ms, guard_window_needed_ms(800, 4, MIN_LIVE_ATTEMPT_GAP_MS), "补腿窗口放宽到够发完全部尝试");
-        assert_eq!(p.trade.guard.rollback_window_ms, 6_000, "回滚窗口本来就够：不动");
-        // 已经在安全范围内：不改、不啰嗦
-        assert!(clamp_params(&mut p, &limits(true)).is_empty());
-        // 试用期解除后：层数和单笔额由模板决定，但守护间隔仍然钳住
+    fn every_live_run_gets_a_safe_guard_gap_and_keeps_template_sizing() {
         let mut q = ParamSet::template();
         q.trade.layers = 4;
         q.strategy.layers = 4;
         q.strategy.u_usd = 500.0;
         q.trade.guard.min_attempt_gap_ms = 100;
-        let notes = clamp_params(&mut q, &limits(false));
+        let notes = clamp_params(&mut q, &limits());
         assert_eq!((q.trade.layers, q.strategy.layers, q.strategy.u_usd, q.trade.guard.min_attempt_gap_ms), (4, 4, 500.0, MIN_LIVE_ATTEMPT_GAP_MS));
         assert_eq!(notes.len(), 2, "间隔 + 守护窗口：{notes:?}");
+        assert_eq!(q.trade.guard.complete_window_ms, guard_window_needed_ms(800, 4, MIN_LIVE_ATTEMPT_GAP_MS), "补腿窗口放宽到够发完全部尝试");
+        assert_eq!(q.trade.guard.rollback_window_ms, 6_000, "回滚窗口本来就够：不动");
+        // 已经在安全范围内：不改、不啰嗦
+        assert!(clamp_params(&mut q, &limits()).is_empty());
         // 比下限更保守的间隔不会被调小；窗口够宽就不动
         q.trade.guard.min_attempt_gap_ms = 5_000;
         q.trade.guard.complete_window_ms = 20_000;
         q.trade.guard.rollback_window_ms = 20_000;
-        assert!(clamp_params(&mut q, &limits(false)).is_empty());
+        assert!(clamp_params(&mut q, &limits()).is_empty());
         assert_eq!(q.trade.guard.min_attempt_gap_ms, 5_000);
         // 间隔拉得更长、窗口跟不上时，窗口也会被放宽（而不是悄悄少试几次）
         q.trade.guard.complete_window_ms = 3_000;
-        let notes = clamp_params(&mut q, &limits(false));
+        let notes = clamp_params(&mut q, &limits());
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert_eq!(q.trade.guard.complete_window_ms, guard_window_needed_ms(800, 4, 5_000));
     }
@@ -273,7 +243,7 @@ mod tests {
         assert_eq!(guard_attempts_until_freeze(&unclamped_gap_only, true).0, 2, "只钳了间隔、没放宽窗口：这就是之前的 bug");
 
         let mut live = template.clone();
-        clamp_params(&mut live, &limits(true));
+        clamp_params(&mut live, &limits());
         assert_eq!(guard_attempts_until_freeze(&live, true), (4, 45.0), "补腿：4 次都发出去，滑点阶梯走满");
         assert_eq!(guard_attempts_until_freeze(&live, false), (2, 25.0), "回滚：2 次都发出去");
 
@@ -283,7 +253,7 @@ mod tests {
         big.trade.guard.rollback_attempts = 8;
         big.trade.t_grace_standard_ms = 5_000;
         big.trade.t_grace_premium_ms = 5_000;
-        clamp_params(&mut big, &limits(false));
+        clamp_params(&mut big, &limits());
         assert_eq!(guard_attempts_until_freeze(&big, true).0, 8);
         assert_eq!(guard_attempts_until_freeze(&big, false).0, 8);
     }
@@ -291,11 +261,11 @@ mod tests {
     #[test]
     fn the_config_ceiling_caps_total_notional_and_zero_means_no_extra_cap() {
         let mut r = RiskLimits { max_total_notional_usd: 20_000.0, ..RiskLimits::default() };
-        assert!(clamp_risk(&mut r, &limits(true)).is_some());
+        assert!(clamp_risk(&mut r, &limits()).is_some());
         assert_eq!(r.max_total_notional_usd, 1000.0);
-        assert!(clamp_risk(&mut r, &limits(true)).is_none(), "已经在上限之内");
+        assert!(clamp_risk(&mut r, &limits()).is_none(), "已经在上限之内");
         let mut r = RiskLimits { max_total_notional_usd: 20_000.0, ..RiskLimits::default() };
-        let none = LiveLimits { total_notional_ceiling_usd: 0.0, ..limits(false) };
+        let none = LiveLimits { total_notional_ceiling_usd: 0.0, ..limits() };
         assert!(clamp_risk(&mut r, &none).is_none());
         assert_eq!(r.max_total_notional_usd, 20_000.0);
     }

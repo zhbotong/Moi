@@ -13,8 +13,6 @@ use std::collections::HashMap;
 pub enum Algo {
     E1,
     E2,
-    E3,
-    E3b,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,10 +71,7 @@ pub struct LaneStats {
 }
 
 pub fn lane_supports(cfg: &LaneCfg, algo: Algo) -> bool {
-    match algo {
-        Algo::E3b => cfg.tier == LighterTier::Premium,
-        _ => cfg.algo == algo || algo == Algo::E1,
-    }
+    cfg.algo == algo || algo == Algo::E1
 }
 
 /// 3.3：硬过滤 + 评分 `0.4·保证金余量 + 0.3·令牌余量 − 0.2·集中度 − 0.1·近期失败`，由高到低。
@@ -120,9 +115,6 @@ mod tests {
         // E1：冻结的 lane 被过滤，lane0 得分更高
         let r = rank_lanes(&cfgs, &st, Algo::E1);
         assert_eq!(r.iter().map(|x| x.0 .0).collect::<Vec<_>>(), vec![0, 1]);
-        // E3b：只有 Premium
-        let r = rank_lanes(&cfgs, &st, Algo::E3b);
-        assert_eq!(r.iter().map(|x| x.0 .0).collect::<Vec<_>>(), vec![1]);
         // 保证金不足的 lane 被过滤
         st.get_mut(&LaneId(0)).unwrap().margin_ok = false;
         assert_eq!(rank_lanes(&cfgs, &st, Algo::E1).len(), 1);

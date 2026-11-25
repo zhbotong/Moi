@@ -219,11 +219,6 @@ export function BotsTable({ bots, busy, actions, onCreate }: { bots: Bot[]; busy
                         <Badge tone={b.live.status.lighter_stream_up ? 'good' : 'bad'} dot>
                           Lighter 流
                         </Badge>
-                        {b.live.probation.active && (
-                          <Badge tone="warn">
-                            试用期 {b.live.probation.round_trips}/{b.live.probation.need_round_trips}
-                          </Badge>
-                        )}
                       </div>
                     )}
                   </td>

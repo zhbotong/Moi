@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api, errorMessage } from '../../lib/api';
 import { Field } from '../../ui/Field';
@@ -31,8 +31,8 @@ export const liveToText = (c?: LiveConfigRow | null): LiveText => ({
   hl: c ? String(c.hl_account_id) : '',
   lt: c ? String(c.lt_account_id) : '',
   tier: c?.lt_tier ?? 'standard',
-  keyOpen: c ? String(c.key_open) : '4',
-  keyGuard: c ? String(c.key_guard) : '5',
+  keyOpen: c ? String(c.key_open) : '',
+  keyGuard: c ? String(c.key_guard) : '',
   leverage: c ? String(c.leverage) : '3',
   setLeverage: c?.set_leverage ?? false,
 });
@@ -43,10 +43,27 @@ export function liveBody(t: LiveText) {
 
 export const liveValid = (t: LiveText) => t.hl !== '' && t.lt !== '' && [t.keyOpen, t.keyGuard, t.leverage].every((v) => /^\d+$/.test(v.trim()));
 
+function lighterKeyIndexes(account?: AccountBrief): string[] {
+  return [...new Set((account?.keys ?? [])
+    .filter((k) => /^api:\d+$/.test(k.slot))
+    .map((k) => Number(k.slot.slice(4)))
+    .filter((n) => Number.isInteger(n) && n >= 0 && n <= 254))]
+    .sort((a, b) => a - b).map(String);
+}
+
+/** 优先保留这个账户里仍存在的选择，其余按编号顺序带入，尽量使用两把不同的 key。 */
+function lighterKeyDefaults(account?: AccountBrief, current?: Pick<LiveText, 'keyOpen' | 'keyGuard'>): Pick<LiveText, 'keyOpen' | 'keyGuard'> {
+  const keys = lighterKeyIndexes(account);
+  const keyOpen = current && keys.includes(current.keyOpen) ? current.keyOpen : keys.find((k) => k !== current?.keyGuard) ?? keys[0] ?? '';
+  const keyGuard = current && keys.includes(current.keyGuard) ? current.keyGuard : keys.find((k) => k !== keyOpen) ?? keyOpen;
+  return { keyOpen, keyGuard };
+}
+
 /** Bot 表单里的“实盘配置”：选 Hyperliquid 账户、Lighter 账户、两把 Lighter API key。密钥不在这里出现——它们在保险库里。 */
-export function LiveConfigForm({ value, onChange, hedge = false }: { value: LiveText; onChange: (v: LiveText) => void; hedge?: boolean }) {
+export function LiveConfigForm({ value, onChange, hedge = false, sizingManaged = false }: { sizingManaged?: boolean; value: LiveText; onChange: (v: LiveText) => void; hedge?: boolean }) {
   const [accounts, setAccounts] = useState<AccountBrief[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const initializedLt = useRef<string | null>(null);
   useEffect(() => {
     let alive = true;
     api
@@ -62,8 +79,22 @@ export function LiveConfigForm({ value, onChange, hedge = false }: { value: Live
   const hl = accounts?.find((a) => String(a.id) === value.hl);
   const hip3 = Boolean(hl?.params?.dex);
   const lt = accounts?.find((a) => String(a.id) === value.lt);
-  const lighterKeys = lt?.keys.filter((k) => k.slot.startsWith('api:')).map((k) => k.slot.slice(4)) ?? [];
+  const lighterKeys = lighterKeyIndexes(lt);
   const set = (patch: Partial<LiveText>) => onChange({ ...value, ...patch });
+
+  // 编辑已有 Bot 时等账户加载完再补默认值；初始化一次，避免后续输入被自动覆盖。
+  useEffect(() => {
+    if (!lt || initializedLt.current === value.lt) return;
+    initializedLt.current = value.lt;
+    const keys = lighterKeyDefaults(lt, value);
+    if (keys.keyOpen !== value.keyOpen || keys.keyGuard !== value.keyGuard) onChange({ ...value, ...keys });
+  }, [lt, value, onChange]);
+
+  const selectLighter = (id: string) => {
+    if (id === value.lt) return;
+    initializedLt.current = id;
+    set({ lt: id, ...lighterKeyDefaults(accounts?.find((a) => String(a.id) === id)) });
+  };
 
   return (
     <div className="bf-sec lc">
@@ -82,20 +113,20 @@ export function LiveConfigForm({ value, onChange, hedge = false }: { value: Live
           <Select<string> aria-label="Hyperliquid 账户" value={value.hl} onChange={(v) => set({ hl: v })} options={opts('hyperliquid')} placeholder="选择账户" />
         </Field>
         <Field label="Lighter 账户" required>
-          <Select<string> aria-label="Lighter 账户" value={value.lt} onChange={(v) => set({ lt: v })} options={opts('lighter')} placeholder="选择账户" />
+          <Select<string> aria-label="Lighter 账户" value={value.lt} onChange={selectLighter} options={opts('lighter')} placeholder="选择账户" />
         </Field>
       </div>
       {hl && !hl.keys.some((k) => k.slot === 'agent') && <p className="form-err">这个 Hyperliquid 账户没有保存 agent 私钥，不能交易。</p>}
       <div className="bf-grid">
-        <Field label="Lighter API key（开仓）" required hint={lighterKeys.length ? `这个账户里已保存的 key：#${lighterKeys.join('、#')}` : undefined}>
-          <Input mono aria-label="开仓 key 编号" value={value.keyOpen} onChange={(v) => set({ keyOpen: v })} />
+        <Field label="Lighter API key（开仓）" required hint={lighterKeys.length ? `默认从账户配置带入，可修改。已保存的 key：#${lighterKeys.join('、#')}` : lt ? '该账户尚未保存 API key，请先到账户管理添加' : undefined}>
+          <Input mono aria-label="开仓 key 编号" value={value.keyOpen} onChange={(v) => set({ keyOpen: v })} disabled={!lt} placeholder={lt ? 'key 编号' : '先选择 Lighter 账户'} />
         </Field>
         <Field label="Lighter API key（守护）" required hint="守护补单 / 回滚用。建议和开仓用不同的 key，各有各的 nonce 流">
-          <Input mono aria-label="守护 key 编号" value={value.keyGuard} onChange={(v) => set({ keyGuard: v })} />
+          <Input mono aria-label="守护 key 编号" value={value.keyGuard} onChange={(v) => set({ keyGuard: v })} disabled={!lt} placeholder={lt ? 'key 编号' : '先选择 Lighter 账户'} />
         </Field>
       </div>
       <div className="bf-grid">
-        <Field label="Lighter 费率档" hint="决定用哪一档费率；各档的 maker / taker 数值在策略模板的「手续费」里设">
+        <Field label="Lighter 费率档" hint="决定用哪一档费率；各档的吃单费率在策略模板的「手续费」里设置">
           <Select<string>
             aria-label="Lighter 费率档"
             value={value.tier}
@@ -107,11 +138,11 @@ export function LiveConfigForm({ value, onChange, hedge = false }: { value: Live
             ]}
           />
         </Field>
-        {!hedge && <Field label="杠杆" hint="用于权益校验；Entropy 等 HIP-3 在启动时设置全仓杠杆，主 dex 可选择是否设置">
+        {!hedge && !sizingManaged && <Field label="杠杆" hint="用于权益校验；Entropy 等 HIP-3 在启动时设置全仓杠杆，主 dex 可选择是否设置">
           <Input mono aria-label="杠杆" value={value.leverage} onChange={(v) => set({ leverage: v })} />
         </Field>}
       </div>
-      {hedge ? <p className="muted">本轮杠杆按上方的对冲配置、每个标的的交易所上限和爆仓距离计算，开仓前分别设置到两所。</p> : <div className="lc-lev">
+      {sizingManaged ? <p className="muted">杠杆使用上方的 Bot 仓位配置，开仓前设置到两个交易所。</p> : hedge ? <p className="muted">本轮杠杆按上方的对冲配置、每个标的的交易所上限和爆仓距离计算，开仓前分别设置到两所。</p> : <div className="lc-lev">
         {hip3 ? <span>Entropy 等 HIP-3 标的启动时设置全仓杠杆；未开放全仓的标的不会退回逐仓。</span> : <>
           <Switch aria-label="启动时设置 Hyperliquid 杠杆" checked={value.setLeverage} onChange={(v) => set({ setLeverage: v })} />
           <span>启动时替 Hyperliquid 主 dex 设置逐仓杠杆<span className="muted">　默认不设，沿用交易所现有设置。</span></span>

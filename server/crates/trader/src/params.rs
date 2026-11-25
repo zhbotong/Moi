@@ -3,9 +3,46 @@ use moi_risk::RiskLimits;
 use moi_strategy::Engine;
 use serde::{Deserialize, Serialize};
 
+/// Bot 自己的仓位配置；金额均为每个交易所一侧的美元名义额。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BotSizing {
+    pub leverage: u32,
+    pub max_order_usd: f64,
+    pub max_position_usd: f64,
+}
+
+impl Default for BotSizing {
+    fn default() -> Self {
+        Self { leverage: 3, max_order_usd: 500.0, max_position_usd: 2000.0 }
+    }
+}
+
+impl BotSizing {
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=20).contains(&self.leverage) { return Err("杠杆倍数：1–20 的整数".into()); }
+        if !self.max_order_usd.is_finite() || !(10.0..=10_000_000.0).contains(&self.max_order_usd) {
+            return Err("单笔下单最大金额：10–10,000,000 美元".into());
+        }
+        if !self.max_position_usd.is_finite() || !(self.max_order_usd..=10_000_000.0).contains(&self.max_position_usd) {
+            return Err("单边总仓位须不小于单笔下单最大金额，且不超过 10,000,000 美元".into());
+        }
+        Ok(())
+    }
+
+    pub fn apply(&self, p: &mut crate::hotparams::ParamSet) {
+        p.strategy.u_usd = self.max_order_usd;
+        p.trade.size_grid_max = 1;
+        p.trade.sizing = Some(self.clone());
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TradeParams {
+    /// 由 Bot 注入，不能写进模板或被模板热更新覆盖。
+    #[serde(skip)]
+    pub sizing: Option<BotSizing>,
     /// 第一腿限价允许的边际损失（bp）
     pub first_leg_tol_bp: f64,
     /// 平仓：第一腿限价允许比当前成本更差的 bp（普通 / 止损与强平）
@@ -36,22 +73,6 @@ pub struct TradeParams {
     /// 一次往返的大致耗时，回滚成本估算用
     pub latency_hl_ms: i64,
     pub latency_lighter_ms: i64,
-    /// E3 挂单：挂价距 Hyperliquid 触价最多多少 bp（太远几乎不会成交，还白占限频）
-    pub e3_max_away_bp: f64,
-    /// 目标价偏离挂价超过 max(1 tick, 这个值) 才改价
-    pub e3_requote_eps_bp: f64,
-    /// 单个意图每分钟最多改价次数
-    pub e3_requote_per_min: usize,
-    /// 毒性撤单：对冲价往不利方向移动超过这个 bp 立即撤单（不受改价限速）
-    pub e3_toxic_delta_bp: f64,
-    /// 毒性撤单：对冲侧深度比挂单时下降超过这个比例立即撤单
-    pub e3_depth_drop_frac: f64,
-    pub e3_max_rest_ms: i64,
-    /// 挂单意图的硬超时：到点仍无法收尾就交给守护
-    pub e3_hard_timeout_ms: i64,
-    /// markout 窗口与 `A_sel` 的 EWMA 系数
-    pub markout_ms: i64,
-    pub a_sel_alpha: f64,
     pub exec: ExecParams,
     pub guard: GuardParams,
     pub risk: RiskLimits,
@@ -60,6 +81,7 @@ pub struct TradeParams {
 impl Default for TradeParams {
     fn default() -> Self {
         Self {
+            sizing: None,
             first_leg_tol_bp: 1.0,
             close_tol_bp: 3.0,
             close_tol_urgent_bp: 40.0,
@@ -78,15 +100,6 @@ impl Default for TradeParams {
             t_grace_premium_ms: 400,
             latency_hl_ms: 900,
             latency_lighter_ms: 400,
-            e3_max_away_bp: 8.0,
-            e3_requote_eps_bp: 1.0,
-            e3_requote_per_min: 6,
-            e3_toxic_delta_bp: 2.0,
-            e3_depth_drop_frac: 0.5,
-            e3_max_rest_ms: 20_000,
-            e3_hard_timeout_ms: 60_000,
-            markout_ms: 2_000,
-            a_sel_alpha: 0.1,
             exec: ExecParams::default(),
             guard: GuardParams::default(),
             risk: RiskLimits::default(),

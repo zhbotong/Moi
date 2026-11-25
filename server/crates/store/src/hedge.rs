@@ -144,7 +144,7 @@ mod tests {
         let hedge = s.create_strategy_kind("对冲", "", "{}", "hedge", "o", "", 1).unwrap();
         assert_eq!(hedge.kind, "hedge");
         assert!(s.create_strategy_kind("坏", "", "{}", "other", "o", "", 1).is_err(), "类型只有 spread / hedge");
-        let nb = NewBot { name: "对冲一号".into(), note: String::new(), strategy_id: hedge.id, mode: "paper".into(), algo: "e1".into(), first_leg: "hyperliquid".into(), paper_cfg_json: "{}".into(), hedge_cfg_json: r#"{"leverage":5}"#.into() };
+        let nb = NewBot { name: "对冲一号".into(), note: String::new(), strategy_id: hedge.id, mode: "paper".into(), algo: "e1".into(), first_leg: "hyperliquid".into(), sizing_json: String::new(), paper_cfg_json: "{}".into(), hedge_cfg_json: r#"{"leverage":5}"#.into() };
         let b = s.create_bot(&nb, &[], 1).unwrap();
         assert_eq!(b.hedge_cfg_json, r#"{"leverage":5}"#);
         let other = s.create_bot(&NewBot { name: "别的".into(), hedge_cfg_json: String::new(), ..nb }, &[], 1).unwrap();

@@ -45,11 +45,18 @@ impl LiveSink for ScriptSink {
     }
 }
 
-fn limits(probation: bool) -> LiveLimits {
-    LiveLimits { probation, probation_u_usd: 25.0, total_notional_ceiling_usd: 1000.0, auto_resume_secs: 30 }
+fn limits() -> LiveLimits {
+    LiveLimits { total_notional_ceiling_usd: 1000.0, auto_resume_secs: 30 }
 }
 
-fn attach(script: &Script, probation: bool, positions: Vec<PositionUpdate>) -> (LiveAttach, Arc<GwHealth>) {
+fn attach(script: &Script, mut positions: Vec<PositionUpdate>) -> (LiveAttach, Arc<GwHealth>) {
+    // 真实网关对每个启用品种都会返回两所快照，包括明确的零持仓。
+    // 空向量表示“还没收到持仓”，不能被实盘交易校验视为已确认空仓。
+    for venue in [Venue::Hyperliquid, Venue::Lighter] {
+        if !positions.iter().any(|p| p.venue == venue && p.pair == 0) {
+            positions.push(PositionUpdate { ts_ms: moi_core::now_wall_ms(), lane: LaneId(0), venue, pair: 0, size: Qty::ZERO });
+        }
+    }
     let health = Arc::new(GwHealth::default());
     health.lighter_stream_up.store(true, Ordering::SeqCst);
     let a = LiveAttach {
@@ -64,7 +71,7 @@ fn attach(script: &Script, probation: bool, positions: Vec<PositionUpdate>) -> (
         intent_base: 5_000_000,
         hl_account_id: 1,
         lt_account_id: 2,
-        limits: limits(probation),
+        limits: limits(),
         health: health.clone(),
         clamps: vec![],
         restored_lots: None,
@@ -103,7 +110,7 @@ async fn live_needs_the_config_gate_the_live_flow_and_e1() {
     };
     let script = Script::default();
     // 配置里 allow_live 默认 false：什么都不会启动
-    assert!(matches!(rt.start_bot_live(live, attach(&script, true, vec![]).0).await, Err(BotError::LiveNotAllowed)));
+    assert!(matches!(rt.start_bot_live(live, attach(&script, vec![]).0).await, Err(BotError::LiveNotAllowed)));
     assert!(script.cmds.lock().is_empty());
     allow(&rt);
     // 实盘 Bot 不能当纸面启动；纸面 Bot 不能接实盘网关
@@ -111,12 +118,12 @@ async fn live_needs_the_config_gate_the_live_flow_and_e1() {
         Err(BotError::Invalid(m)) => assert!(m.contains("实盘启动流程"), "{m}"),
         o => panic!("{o:?}"),
     }
-    match rt.start_bot_live(paper, attach(&script, true, vec![]).0).await {
+    match rt.start_bot_live(paper, attach(&script, vec![]).0).await {
         Err(BotError::Invalid(m)) => assert!(m.contains("纸面"), "{m}"),
         o => panic!("{o:?}"),
     }
     // v1 实盘只允许 E1
-    match rt.start_bot_live(e3, attach(&script, true, vec![]).0).await {
+    match rt.start_bot_live(e3, attach(&script, vec![]).0).await {
         Err(BotError::Invalid(m)) => assert!(m.contains("E1"), "{m}"),
         o => panic!("{o:?}"),
     }
@@ -145,7 +152,7 @@ async fn the_read_only_precheck_reports_the_same_refusals_as_a_real_start_and_cl
     assert!(!rt.bot_running(a) && rt.running_live_bots().is_empty());
     assert!(store.lock().pair_claims().unwrap().is_empty(), "预检不能占匹配对");
     let script = Script::default();
-    rt.start_bot_live(a, attach(&script, true, vec![]).0).await.unwrap();
+    rt.start_bot_live(a, attach(&script, vec![]).0).await.unwrap();
     // 甲在跑：同一个账户被占 → 乙的预检就拒绝（真正启动也会拒绝）
     match rt.precheck_live_start(b, 1, 99).await {
         Err(BotError::AccountClaimed { account_id, bot_id }) => assert_eq!((account_id, bot_id), (1, a)),
@@ -175,14 +182,14 @@ async fn a_live_bot_starts_paused_clamped_and_cleans_up_its_own_stray_orders() {
     };
     allow(&rt);
     let script = Script::default();
-    rt.start_bot_live(live, attach(&script, true, vec![]).0).await.unwrap();
+    rt.start_bot_live(live, attach(&script, vec![]).0).await.unwrap();
     let s = bot_when(&rt, live, "实盘状态出现", 15, |s| s.live.is_some()).await;
     let l = s.live.as_ref().unwrap();
     assert!(s.paused, "实盘 Bot 必须以暂停启动");
-    assert!(l.probation && l.lighter_stream_up && l.startup_issues.is_empty(), "{l:?}");
-    // 试用期钳制：层数、单笔额、守护间隔、总名义额上限（配置里的 1000 压过全局风控的 20000）
+    assert!(l.lighter_stream_up && l.startup_issues.is_empty(), "{l:?}");
+    // 实盘钳制：守护间隔、总名义额上限（配置里的 1000 压过全局风控的 20000）
     let joined = l.clamps.join(" | ");
-    for want in ["层数 4 → 1", "单笔名义额", "守护补单间隔", "总名义额上限"] {
+    for want in ["守护补单间隔", "总名义额上限"] {
         assert!(joined.contains(want), "缺少「{want}」：{joined}");
     }
     // 启动清理：第一条发给网关的命令就是撤掉本 lane 在 Hyperliquid 的残留挂单
@@ -198,14 +205,14 @@ async fn a_live_bot_starts_paused_clamped_and_cleans_up_its_own_stray_orders() {
         let st = fast_strategy(&mut s, "t2");
         make_live_bot(&mut s, "live2", st, &[p2], "e1")
     };
-    match rt.start_bot_live(second, attach(&script, true, vec![]).0).await {
+    match rt.start_bot_live(second, attach(&script, vec![]).0).await {
         Err(BotError::AccountClaimed { account_id, bot_id }) => assert_eq!((account_id, bot_id), (1, live)),
         o => panic!("{o:?}"),
     }
     // 停止后账户释放
     rt.stop_bot(live, false).await.unwrap();
     assert!(rt.running_live_bots().is_empty());
-    rt.start_bot_live(second, attach(&script, true, vec![]).0).await.unwrap();
+    rt.start_bot_live(second, attach(&script, vec![]).0).await.unwrap();
     rt.shutdown();
 }
 
@@ -220,7 +227,7 @@ async fn a_gateway_alert_pauses_the_bot_and_resume_needs_the_lighter_stream() {
     };
     allow(&rt);
     let script = Script::default();
-    let (a, health) = attach(&script, true, vec![]);
+    let (a, health) = attach(&script, vec![]);
     rt.start_bot_live(live, a).await.unwrap();
     bot_when(&rt, live, "启动", 15, |s| s.live.is_some()).await;
 
@@ -262,7 +269,7 @@ async fn started_for_auto_resume(secs: i64) -> (Arc<Mutex<Store>>, Arc<Runtime>,
     };
     allow(&rt);
     let script = Script::default();
-    let (mut a, health) = attach(&script, true, vec![]);
+    let (mut a, health) = attach(&script, vec![]);
     a.limits.auto_resume_secs = secs;
     rt.start_bot_live(live, a).await.unwrap();
     bot_when(&rt, live, "启动", 15, |s| s.live.is_some()).await;
@@ -379,7 +386,7 @@ async fn a_frozen_lane_blocks_the_automatic_resume() {
     let script = Script::default();
     // 启动时就有一笔来历不明的持仓：lane 冻结
     let stray = PositionUpdate { ts_ms: moi_core::now_wall_ms(), lane: LaneId(0), venue: Venue::Hyperliquid, pair: 0, size: Qty::parse("1.0").unwrap() };
-    let (mut a, _health) = attach(&script, true, vec![stray]);
+    let (mut a, _health) = attach(&script, vec![stray]);
     a.limits.auto_resume_secs = 1;
     rt.start_bot_live(live, a).await.unwrap();
     bot_when(&rt, live, "冻结", 15, |s| s.trading.as_ref().is_some_and(|t| t.lanes[0].frozen)).await;
@@ -432,8 +439,8 @@ async fn repeated_rejections_pause_the_bot() {
     allow(&rt);
     let script = Script::default();
     script.reject.store(true, Ordering::SeqCst);
-    // 试用期之外（不钳 u_usd），免得小额触发“低于最小名义额”而根本不下单
-    rt.start_bot_live(live, attach(&script, false, vec![]).0).await.unwrap();
+    // 不钳 u_usd，避免小额触发“低于最小名义额”而根本不下单
+    rt.start_bot_live(live, attach(&script, vec![]).0).await.unwrap();
     bot_when(&rt, live, "预热完成", 25, |s| s.pairs.first().is_some_and(|p| p.view.warmed && p.view.a.bid.is_some() && p.view.b.bid.is_some())).await;
     *mock.hl_offset_bp.lock() = 30.0;
     tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -464,8 +471,8 @@ async fn rejecting_bot(secs: i64, reason: &str) -> (Arc<Mutex<Store>>, Arc<Runti
     let script = Script::default();
     script.reject.store(true, Ordering::SeqCst);
     *script.reject_reason.lock() = reason.to_string();
-    // 试用期之外（不钳 u_usd），免得小额触发“低于最小名义额”而根本不下单
-    let (mut a, _health) = attach(&script, false, vec![]);
+    // 不钳 u_usd，避免小额触发“低于最小名义额”而根本不下单
+    let (mut a, _health) = attach(&script, vec![]);
     a.limits.auto_resume_secs = secs;
     rt.start_bot_live(live, a).await.unwrap();
     bot_when(&rt, live, "预热完成", 25, |s| s.pairs.first().is_some_and(|p| p.view.warmed && p.view.a.bid.is_some() && p.view.b.bid.is_some())).await;
@@ -527,7 +534,7 @@ async fn an_unexplained_position_at_startup_freezes_the_lane_and_nothing_is_ever
     let script = Script::default();
     // 启动时 Hyperliquid 上就有一笔 +1.0 的持仓，而这个 Bot 没有任何 lot：来历不明
     let stray = PositionUpdate { ts_ms: moi_core::now_wall_ms(), lane: LaneId(0), venue: Venue::Hyperliquid, pair: 0, size: Qty::parse("1.0").unwrap() };
-    rt.start_bot_live(live, attach(&script, false, vec![stray]).0).await.unwrap();
+    rt.start_bot_live(live, attach(&script, vec![stray]).0).await.unwrap();
     let s = bot_when(&rt, live, "冻结", 15, |s| s.live.as_ref().is_some_and(|l| !l.startup_issues.is_empty())).await;
     assert!(s.live.as_ref().unwrap().startup_issues[0].contains("交易所持仓"), "{:?}", s.live);
     assert!(s.trading.as_ref().unwrap().lanes[0].frozen, "lane 必须被冻结");
@@ -593,7 +600,7 @@ async fn live_bot_with_an_open_lot(store: &Arc<Mutex<Store>>, rt: &Arc<Runtime>,
     };
     allow(rt);
     let script = Script::default();
-    rt.start_bot_live(live, attach(&script, false, matching_positions()).0).await.unwrap();
+    rt.start_bot_live(live, attach(&script, matching_positions()).0).await.unwrap();
     let s = bot_when(rt, live, "启动对账完成", 15, |s| s.live.is_some() && s.trading.as_ref().is_some_and(|t| t.lots.len() == 1)).await;
     assert!(s.live.as_ref().unwrap().startup_issues.is_empty(), "持仓和 lot 应当对得上：{:?}", s.live);
     (live, script)
@@ -621,7 +628,7 @@ async fn a_bot_that_is_being_stopped_stays_registered_until_it_is_really_done() 
     assert!(rt.bot_snapshot(live).is_some_and(|s| s.state == "running"));
     // 不能再停一次，也不能再启动（否则旧实例收尾时会清掉新实例的认领）
     assert!(matches!(rt.stop_bot(live, false).await, Err(BotError::Stopping)));
-    assert!(matches!(rt.start_bot_live(live, attach(&script, false, matching_positions()).0).await, Err(BotError::AlreadyRunning)));
+    assert!(matches!(rt.start_bot_live(live, attach(&script, matching_positions()).0).await, Err(BotError::AlreadyRunning)));
     assert!(!store.lock().pair_claims().unwrap().is_empty(), "匹配对的认领还在");
 
     // 不等 20 秒：直接让进程“退出”，把 actor 掐掉，停止据此收尾
@@ -699,11 +706,11 @@ async fn a_restart_does_not_clear_todays_realized_loss() {
     save(live, today, -150.0);
     save(control, today - 1, -150.0); // 昨天的：不算
     let (script, script2) = (Script::default(), Script::default());
-    let (mut a, _) = attach(&script, false, vec![]);
+    let (mut a, _) = attach(&script, vec![]);
     a.hl_account_id = 11;
     a.lt_account_id = 12;
     rt.start_bot_live(control, a).await.unwrap();
-    rt.start_bot_live(live, attach(&script2, false, vec![]).0).await.unwrap();
+    rt.start_bot_live(live, attach(&script2, vec![]).0).await.unwrap();
 
     let s = bot_when(&rt, live, "熔断重新生效", 10, |s| s.kill == "L2").await;
     assert_eq!(s.trading.as_ref().unwrap().realized_today_usd, -150.0, "界面上的“今日已实现”也要恢复");
@@ -729,7 +736,7 @@ async fn a_live_bot_saves_todays_realized_pnl() {
         make_live_bot(&mut s, "live", st, &[p], "e1")
     };
     allow(&rt);
-    rt.start_bot_live(live, attach(&Script::default(), false, vec![]).0).await.unwrap();
+    rt.start_bot_live(live, attach(&Script::default(), vec![]).0).await.unwrap();
     let today = moi_strategy::et_day_key(moi_core::now_wall_ms());
     let raw = wait_for("存档写入", 10, || store.lock().get_setting(&format!("risk_day:{live}")).unwrap()).await;
     let v: serde_json::Value = serde_json::from_str(&raw).unwrap();

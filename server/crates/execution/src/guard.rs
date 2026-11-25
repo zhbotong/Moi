@@ -1,5 +1,5 @@
-//! 对冲守护（2.8、C.6）：独立于策略的安全闭环。以交易所持仓流为真相，
-//! 净敞口 `N = posA + posB` 超过容忍度且持续超过 `T_grace`、又没有在途订单覆盖时介入。
+//! 对冲守护（2.8、C.6）：独立于策略的安全闭环。Trader 提供本 Bot 真实成交推算的持仓，
+//! 账户快照仅用于核对归属；净敞口持续超过 `T_grace` 且没有未决订单时介入。
 
 use moi_core::trade::{LaneId, Side};
 use moi_core::{Qty, Venue};
@@ -40,10 +40,14 @@ pub trait GuardView {
     /// 由未平 lot 推算的“应有持仓”（没有 lot 则为 0）。偏离它的那一所是先动的“领先腿”，另一所才是该补的“落后腿”——
     /// 开仓时领先腿多出一份持仓，平仓时领先腿少了一份持仓，两种情况补腿的方向正好相反，只看持仓大小会选错。
     fn expected_pos(&self, lane: LaneId, venue: Venue, pair: u16) -> Qty;
-    /// 有已交接的意图时，它的第一腿所在交易所就是领先腿（已动的那一所）；没有则 None
+    /// 已确认成交中多出来的那一腿；没有则 None
     fn lead_venue(&self, lane: LaneId, pair: u16) -> Option<Venue>;
     fn mid_px(&self, pair: u16) -> Option<f64>;
     fn step(&self, pair: u16) -> Qty;
+    /// 已确认归属本 Bot 的成交必须逐笔消除，不能按美元 dust 直接销账。
+    fn confirmed_exposure(&self) -> bool { false }
+    /// 回滚使用原交易所的数量精度，可能比跨所对冲步长更细。
+    fn venue_step(&self, pair: u16, _venue: Venue) -> Qty { self.step(pair) }
     /// 有在途订单（包括未知状态但仍未过期的）覆盖
     fn covered(&self, lane: LaneId, pair: u16, now_ms: i64) -> bool;
     fn guard_inflight(&self, lane: LaneId, pair: u16) -> bool;
@@ -112,7 +116,15 @@ impl Guard {
 
     pub fn tick(&mut self, now_ms: i64, v: &dyn GuardView) -> Vec<GuardAction> {
         let mut out = Vec::new();
-        for (lane, pair) in v.watch() {
+        let watch = v.watch();
+        // 意图结算后不再由守护接管，清掉旧 episode，避免永远阻止后续交易。
+        // 冻结须由人工解除，不能因 watch 缩小而被清除。
+        self.episodes.retain(|key, _| {
+            if watch.contains(key) { return true; }
+            if !self.frozen.contains(key) { out.push(GuardAction::Resolved { lane: key.0, pair: key.1 }); }
+            false
+        });
+        for (lane, pair) in watch {
             let key = (lane, pair);
             let (pa, pb) = (v.pos(lane, Venue::Hyperliquid, pair), v.pos(lane, Venue::Lighter, pair));
             let n = pa.0 + pb.0;
@@ -120,7 +132,7 @@ impl Guard {
             let px = v.mid_px(pair).unwrap_or(0.0);
             let abs_n = n.abs();
             let usd = abs_n as f64 / moi_core::SCALE as f64 * px;
-            if abs_n < step || usd <= self.params.dust_usd {
+            if if v.confirmed_exposure() { abs_n <= 1 } else { abs_n < step || usd <= self.params.dust_usd } {
                 if self.episodes.remove(&key).is_some() {
                     out.push(GuardAction::Resolved { lane, pair });
                 }
@@ -157,24 +169,27 @@ impl Guard {
                 }
             };
             let lead = if lag == Venue::Hyperliquid { Venue::Lighter } else { Venue::Hyperliquid };
-            let qty = Qty((abs_n / step) * step);
+            let complete_qty = Qty((abs_n / step) * step);
+            let rollback_step = v.venue_step(pair, lead).0.max(1);
+            let rollback_qty = Qty((abs_n / rollback_step) * rollback_step);
             let side = if n > 0 { Side::Sell } else { Side::Buy };
-            let (ok_c, ok_r) = (v.tradable(lag, pair), v.tradable(lead, pair));
+            let (ok_c, ok_r) = (complete_qty.0 > 0 && v.tradable(lag, pair), rollback_qty.0 > 0 && v.tradable(lead, pair));
             let plan = match (ok_c, ok_r) {
                 (false, false) => {
                     self.frozen.insert(key);
-                    out.push(GuardAction::Freeze { lane, pair, net: Qty(n), reason: "两所都不可交易".into() });
+                    out.push(GuardAction::Freeze { lane, pair, net: Qty(n), reason: "敞口无法按交易所精度下单，或两所都不可交易；保留成交等待处理".into() });
                     continue;
                 }
                 (true, false) => Plan::Complete,
                 (false, true) => Plan::Rollback,
                 (true, true) => {
-                    let c = v.cost_bp(lag, pair, side == Side::Buy, qty).unwrap_or(f64::MAX);
+                    let c = v.cost_bp(lag, pair, side == Side::Buy, complete_qty).unwrap_or(f64::MAX);
                     // 回滚成本 = 慢腿滑点 + 往返期间的价格漂移 σ·√(t)
-                    let r = v.cost_bp(lead, pair, side == Side::Buy, qty).map(|s| s + v.sigma_1s(pair) * (v.latency_ms(lead) as f64 / 1000.0).sqrt()).unwrap_or(f64::MAX);
+                    let r = v.cost_bp(lead, pair, side == Side::Buy, rollback_qty).map(|s| s + v.sigma_1s(pair) * (v.latency_ms(lead) as f64 / 1000.0).sqrt()).unwrap_or(f64::MAX);
                     if c <= r { Plan::Complete } else { Plan::Rollback }
                 }
             };
+            let qty = match plan { Plan::Complete => complete_qty, Plan::Rollback => rollback_qty };
             let (max_att, window) = match plan {
                 Plan::Complete => (self.params.complete_attempts, self.params.complete_window_ms),
                 Plan::Rollback => (self.params.rollback_attempts, self.params.rollback_window_ms),
@@ -208,6 +223,7 @@ mod tests {
     use std::cell::RefCell;
 
     struct V {
+        watched: bool,
         pa: i64,
         pb: i64,
         covered: bool,
@@ -221,12 +237,12 @@ mod tests {
     }
     impl V {
         fn new(pa: f64, pb: f64) -> Self {
-            Self { pa: Qty::from_f64(pa).0, pb: Qty::from_f64(pb).0, covered: false, inflight: false, tradable_a: true, tradable_b: true, cost_a: 5.0, cost_b: 3.0, grace: 800, calls: RefCell::new(0) }
+            Self { watched: true, pa: Qty::from_f64(pa).0, pb: Qty::from_f64(pb).0, covered: false, inflight: false, tradable_a: true, tradable_b: true, cost_a: 5.0, cost_b: 3.0, grace: 800, calls: RefCell::new(0) }
         }
     }
     impl GuardView for V {
         fn watch(&self) -> Vec<(LaneId, u16)> {
-            vec![(LaneId(0), 0)]
+            if self.watched { vec![(LaneId(0), 0)] } else { vec![] }
         }
         fn pos(&self, _: LaneId, venue: Venue, _: u16) -> Qty {
             Qty(if venue == Venue::Hyperliquid { self.pa } else { self.pb })
@@ -265,6 +281,20 @@ mod tests {
         fn t_grace_ms(&self, _: LaneId) -> i64 {
             self.grace
         }
+    }
+
+    #[test]
+    fn removing_a_settled_intent_clears_its_episode_but_never_a_freeze() {
+        let mut g = Guard::new(GuardParams::default());
+        let mut v = V::new(-2.0, 0.0);
+        g.tick(0, &v);
+        assert!(g.exposed(LaneId(0), 0));
+        v.watched = false;
+        assert!(matches!(&g.tick(900, &v)[..], [GuardAction::Resolved { .. }]));
+        assert!(!g.has_exposure());
+        g.force_freeze(LaneId(0), 0);
+        g.tick(1000, &v);
+        assert!(g.is_frozen(LaneId(0), 0));
     }
 
     #[test]

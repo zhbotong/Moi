@@ -33,6 +33,7 @@ pub struct Mock {
     pub lt_pos: Mutex<f64>,
     /// 收到的 Hyperliquid `/exchange` 请求体
     pub hl_actions: Mutex<Vec<Value>>,
+    pub hl_fills: Mutex<Vec<Value>>,
     /// 收到的 Lighter sendTx 解码后的订单
     pub lt_orders: Mutex<Vec<Value>>,
     /// 待推送的 Lighter 私有订单更新
@@ -239,13 +240,13 @@ pub fn fast_strategy(s: &mut Store, name: &str) -> i64 {
 /// 纸面 Bot（延迟调小，测试里成交快一点）。匹配对一律按 24x7 运行，免得测试依赖今天是不是美股交易日
 pub fn make_bot(s: &mut Store, name: &str, strategy: i64, pairs: &[i64]) -> i64 {
     let paper = json!({"hl_latency_ms": 50, "lighter_latency_ms": 50, "jitter_ms": 0});
-    let nb = NewBot { name: name.into(), note: String::new(), strategy_id: strategy, mode: "paper".into(), algo: "e1".into(), first_leg: "hyperliquid".into(), paper_cfg_json: paper.to_string(), hedge_cfg_json: String::new() };
+    let nb = NewBot { name: name.into(), note: String::new(), strategy_id: strategy, mode: "paper".into(), algo: "e1".into(), first_leg: "hyperliquid".into(), sizing_json: String::new(), paper_cfg_json: paper.to_string(), hedge_cfg_json: String::new() };
     s.create_bot(&nb, &pairs.iter().map(|p| (*p, "24x7".to_string(), true)).collect::<Vec<_>>(), 1).unwrap().id
 }
 
 /// 实盘 Bot（E1，模式 live）。匹配对一律按 24x7 运行
 pub fn make_live_bot(s: &mut Store, name: &str, strategy: i64, pairs: &[i64], algo: &str) -> i64 {
-    let nb = NewBot { name: name.into(), note: String::new(), strategy_id: strategy, mode: "live".into(), algo: algo.into(), first_leg: "hyperliquid".into(), paper_cfg_json: "{}".into(), hedge_cfg_json: String::new() };
+    let nb = NewBot { name: name.into(), note: String::new(), strategy_id: strategy, mode: "live".into(), algo: algo.into(), first_leg: "hyperliquid".into(), sizing_json: String::new(), paper_cfg_json: "{}".into(), hedge_cfg_json: String::new() };
     s.create_bot(&nb, &pairs.iter().map(|p| (*p, "24x7".to_string(), true)).collect::<Vec<_>>(), 1).unwrap().id
 }
 
@@ -273,6 +274,10 @@ async fn rest_exchange(State(m): State<Arc<Mock>>, axum::Json(b): axum::Json<Val
     let k = 1.0 + *m.hl_offset_bp.lock() / 1e4;
     let px = if buy { 100.02 * k } else { 100.00 * k };
     *m.hl_pos.lock() += if buy { sz } else { -sz };
+    let mut fills = m.hl_fills.lock();
+    let tid = fills.len() + 1;
+    fills.push(json!({"coin":"io:NVDA","px":format!("{px}"),"sz":o["s"],"fee":"0.01",
+        "tid":tid,"oid":tid,"time":now_ms(),"cloid":o["c"]}));
     axum::Json(json!({"status":"ok","response":{"type":"order","data":{"statuses":[{"filled":{"totalSz":o["s"],"avgPx":format!("{px}"),"oid":77}}]}}}))
 }
 
@@ -284,7 +289,8 @@ async fn rest_info(State(m): State<Arc<Mock>>, axum::Json(b): axum::Json<Value>)
             json!({"marginSummary":{"accountValue":"5000","totalMarginUsed":"50"},"assetPositions":positions,"time":moi_core::now_wall_ms()})
         }
         "userAbstraction" => json!("default"),
-        "userFills" | "openOrders" => json!([]),
+        "userFills" => json!(m.hl_fills.lock().clone()),
+        "openOrders" => json!([]),
         "orderStatus" => json!({"status":"unknownOid"}),
         _ => json!({}),
     })
@@ -354,7 +360,7 @@ async fn rest_account(State(m): State<Arc<Mock>>) -> axum::Json<Value> {
 }
 
 /// 用真实的 `LiveGateways`（接 mock 交易所）建一个实盘接入件。和 API 层做的事一样，只是签名器是假的。
-pub async fn live_attach(base: &str, intent_base: u64, probation: bool) -> (moi_runtime::LiveAttach, Arc<moi_live::GwHealth>) {
+pub async fn live_attach(base: &str, intent_base: u64) -> (moi_runtime::LiveAttach, Arc<moi_live::GwHealth>) {
     use moi_live::{build, GatewayBuild, LaneBuild, PairSpec};
     use moi_venue_lighter::signer::{KeyRef, LighterSigner, MockSigner};
     let (open, guard) = (KeyRef { api_key_index: 4, account_index: 7 }, KeyRef { api_key_index: 5, account_index: 7 });
@@ -393,7 +399,7 @@ pub async fn live_attach(base: &str, intent_base: u64, probation: bool) -> (moi_
         intent_base,
         hl_account_id: 1,
         lt_account_id: 2,
-        limits: moi_runtime::LiveLimits { probation, probation_u_usd: 25.0, total_notional_ceiling_usd: 0.0, auto_resume_secs: 30 },
+        limits: moi_runtime::LiveLimits { total_notional_ceiling_usd: 0.0, auto_resume_secs: 30 },
         health: health.clone(),
         clamps: vec![],
         restored_lots: None,

@@ -43,10 +43,12 @@ pub struct GView<'a> {
 
 impl GuardView for GView<'_> {
     fn watch(&self) -> Vec<(LaneId, u16)> {
-        self.port.tracked()
+        // 守护只能接管尚未结算的本程序意图。已完成交易的滞后快照和手工仓位
+        // 都不能生成新的“补腿”；持续不一致由 Trader 冻结并交给人工核对。
+        self.port.tracked().into_iter().filter(|(lane, pair)| self.exec.handover_intent(*lane, *pair).is_some()).collect()
     }
     fn pos(&self, lane: LaneId, venue: Venue, pair: u16) -> Qty {
-        self.port.pos(lane, venue, pair)
+        Qty(self.port.expected_pos_from_lots(lane, venue, pair) + self.exec.position_delta(lane, venue, pair).0)
     }
     fn expected_pos(&self, lane: LaneId, venue: Venue, pair: u16) -> Qty {
         Qty(self.port.expected_pos_from_lots(lane, venue, pair))
@@ -60,8 +62,17 @@ impl GuardView for GView<'_> {
     fn step(&self, pair: u16) -> Qty {
         self.eng.qty_step(pair as usize)
     }
+    fn confirmed_exposure(&self) -> bool { true }
+    fn venue_step(&self, pair: u16, venue: Venue) -> Qty {
+        let m = self.eng.pair_meta(pair as usize);
+        let decimals = match venue { Venue::Hyperliquid => m.hl_sz_decimals, Venue::Lighter => m.lighter_size_decimals };
+        Qty(10_i64.pow(8 - decimals.min(8)))
+    }
     fn covered(&self, lane: LaneId, pair: u16, now_ms: i64) -> bool {
-        self.exec.covered(lane, pair, now_ms)
+        let unsynced = [Venue::Hyperliquid, Venue::Lighter].into_iter().any(|v|
+            (!self.port.estimate_from_fills && !self.port.has_truth(lane, v, pair))
+                || (self.port.pos(lane, v, pair).0 - self.pos(lane, v, pair).0).abs() > 1);
+        unsynced || self.exec.has_unresolved_orders(lane, pair) || self.exec.covered(lane, pair, now_ms)
     }
     fn guard_inflight(&self, lane: LaneId, pair: u16) -> bool {
         self.exec.guard_inflight(lane, pair)

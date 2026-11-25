@@ -80,7 +80,7 @@ const TIERS: &[&str] = &["standard", "plus", "premium"];
 pub const PARAMS: &[ParamMeta] = &[
     // ── 信号与成本
     ParamMeta { choices: Some(TIERS), ..m("strategy.lighter_tier", "Lighter 账户档位", "", "signal", 0.0, 0.0, false) },
-    m("strategy.u_usd", "单层规模", "美元", "signal", 20.0, 5000.0, true),
+    ParamMeta { hidden: true, ..m("strategy.u_usd", "单层规模", "美元", "signal", 20.0, 5000.0, true) },
     m("strategy.layers", "层数 K", "层", "signal", 1.0, 8.0, true),
     m("strategy.m_min", "开仓最低净利", "bp", "signal", 0.0, 50.0, true),
     m("strategy.delta_floor", "层间距下限", "bp", "signal", 0.0, 50.0, true),
@@ -89,22 +89,15 @@ pub const PARAMS: &[ParamMeta] = &[
     m("strategy.tau_s", "决策到第二腿成交的耗时 τ", "秒", "signal", 0.1, 30.0, true),
     m("strategy.p_fail", "对冲失败概率", "概率", "signal", 0.0, 0.2, true),
     m("strategy.l_fail_bp", "对冲失败损失", "bp", "signal", 0.0, 300.0, true),
-    m("strategy.a_sel_bp", "挂单逆向选择起步值（仅 E3）", "bp", "signal", 0.0, 50.0, true),
     m("strategy.eta_pos", "资金费折扣（净收入为正）", "", "signal", 0.0, 2.0, true),
     m("strategy.eta_neg", "资金费折扣（净收入为负）", "", "signal", 0.0, 3.0, true),
     m("strategy.h_hold", "预期持有时长", "小时", "signal", 0.0, 48.0, true),
-    // ── 手续费（bp，每笔每边；maker 可以为负 = 返佣）。要按自己账户的真实费率填；改了要重启 Bot（实盘网关启动时按它记账）
-    m("strategy.fees.hl_growth_maker_bp", "Hyperliquid HIP-3 growth · maker", "bp", "fees", -10.0, 100.0, false),
+    // ── 吃单手续费（bp，每笔每边）。要按自己账户的真实费率填；改了要重启 Bot（实盘网关启动时按它记账）
     m("strategy.fees.hl_growth_taker_bp", "Hyperliquid HIP-3 growth · taker", "bp", "fees", 0.0, 100.0, false),
-    m("strategy.fees.hl_hip3_maker_bp", "Hyperliquid HIP-3 非 growth · maker", "bp", "fees", -10.0, 100.0, false),
     m("strategy.fees.hl_hip3_taker_bp", "Hyperliquid HIP-3 非 growth · taker", "bp", "fees", 0.0, 100.0, false),
-    m("strategy.fees.hl_main_maker_bp", "Hyperliquid 主 dex · maker", "bp", "fees", -10.0, 100.0, false),
     m("strategy.fees.hl_main_taker_bp", "Hyperliquid 主 dex · taker", "bp", "fees", 0.0, 100.0, false),
-    m("strategy.fees.lt_standard_maker_bp", "Lighter Standard · maker", "bp", "fees", -10.0, 100.0, false),
     m("strategy.fees.lt_standard_taker_bp", "Lighter Standard · taker", "bp", "fees", 0.0, 100.0, false),
-    m("strategy.fees.lt_plus_maker_bp", "Lighter Plus · maker", "bp", "fees", -10.0, 100.0, false),
     m("strategy.fees.lt_plus_taker_bp", "Lighter Plus · taker", "bp", "fees", 0.0, 100.0, false),
-    m("strategy.fees.lt_premium_maker_bp", "Lighter Premium · maker", "bp", "fees", -10.0, 100.0, false),
     m("strategy.fees.lt_premium_taker_bp", "Lighter Premium · taker", "bp", "fees", 0.0, 100.0, false),
     // ── 估计器（改了要重建状态，需重启）
     m("strategy.hl_a_s", "偏移 â 的半衰期", "秒", "estimator", 1.0, 600.0, false),
@@ -143,7 +136,7 @@ pub const PARAMS: &[ParamMeta] = &[
     // ── 执行
     ParamMeta { hidden: true, ..m("trade.layers", "层数 K（执行侧）", "层", "exec", 1.0, 8.0, true) },
     m("trade.min_intent_gap_ms", "同一品种两次意图的最小间隔", "毫秒", "exec", 200.0, 60_000.0, true),
-    m("trade.size_grid_max", "数量网格上限（U 的倍数）", "倍", "exec", 1.0, 8.0, true),
+    ParamMeta { hidden: true, ..m("trade.size_grid_max", "数量网格上限（U 的倍数）", "倍", "exec", 1.0, 8.0, true) },
     m("trade.latency_hl_ms", "Hyperliquid 往返耗时（回滚成本估算）", "毫秒", "exec", 50.0, 5000.0, true),
     m("trade.latency_lighter_ms", "Lighter 往返耗时（回滚成本估算）", "毫秒", "exec", 50.0, 5000.0, true),
     m("trade.exec.t1_ms", "等待第一腿成交的超时", "毫秒", "exec", 500.0, 10_000.0, true),
@@ -152,15 +145,6 @@ pub const PARAMS: &[ParamMeta] = &[
     m("trade.exec.hedge_slip_sigma_mult", "对冲滑点 σ 倍数", "倍", "exec", 0.0, 10.0, true),
     m("trade.exec.cover_max_ms", "在途订单视为“覆盖”的最长时间", "毫秒", "exec", 500.0, 10_000.0, true),
     m("trade.exec.guard_watch_ms", "守护订单无终态多久转未知并对账", "毫秒", "exec", 500.0, 10_000.0, true),
-    m("trade.e3_max_away_bp", "E3 挂价距触价的最大偏离", "bp", "exec", 0.0, 50.0, true),
-    m("trade.e3_requote_eps_bp", "E3 改价阈值", "bp", "exec", 0.1, 10.0, true),
-    m("trade.e3_requote_per_min", "E3 每分钟最多改价次数", "次", "exec", 1.0, 30.0, true),
-    m("trade.e3_toxic_delta_bp", "E3 毒性撤单：对冲价不利移动", "bp", "exec", 0.5, 20.0, true),
-    m("trade.e3_depth_drop_frac", "E3 毒性撤单：对冲侧深度下降比例", "比例", "exec", 0.1, 0.9, true),
-    m("trade.e3_max_rest_ms", "E3 挂单最长挂多久", "毫秒", "exec", 2000.0, 120_000.0, true),
-    m("trade.e3_hard_timeout_ms", "E3 挂单硬超时（交给守护）", "毫秒", "exec", 10_000.0, 300_000.0, true),
-    m("trade.markout_ms", "markout 窗口", "毫秒", "exec", 500.0, 10_000.0, true),
-    m("trade.a_sel_alpha", "A_sel 的 EWMA 系数", "", "exec", 0.01, 0.5, true),
     // ── 对冲守护
     m("trade.mismatch_freeze_ms", "持仓与 lot 不一致多久后冻结", "毫秒", "guard", 2000.0, 120_000.0, true),
     m("trade.t_grace_standard_ms", "守护容忍时间（Standard）", "毫秒", "guard", 100.0, 5000.0, true),
@@ -463,14 +447,6 @@ pub fn preview(current: &ParamSet, patch: &Value, scope: Scope) -> Result<Previe
         if t.guard.slip_start_bp > t.guard.slip_cap_bp {
             errors.push("守护单起始滑点不能大于滑点上限".into());
         }
-        if t.e3_max_rest_ms > t.e3_hard_timeout_ms {
-            errors.push("E3 挂单最长时间不能大于硬超时".into());
-        }
-        // 费率表：交易所没有 maker 比 taker 还贵的费率档，几乎一定是两个数填反了（返佣即负的 maker 是正常的）
-        let inverted = s.fees.inverted();
-        if !inverted.is_empty() {
-            errors.push(format!("手续费 maker 不能高于 taker（可能填反了）：{}", inverted.join("、")));
-        }
         if let Err(e) = out.hedge.validate() {
             errors.push(e);
         }
@@ -577,22 +553,16 @@ mod tests {
         // 默认值就是过去硬编码的费率
         assert_eq!((cur.strategy.fees.hl_main_maker_bp, cur.strategy.fees.hl_main_taker_bp), (1.5, 4.5));
         // 改主 dex 的费率：能存，列为需重启，并且真的被引擎用上
-        let p = preview(&cur, &json!({"strategy": {"fees": {"hl_main_taker_bp": 3.5, "hl_main_maker_bp": 0.5}}}), Scope::Template).unwrap();
-        assert_eq!(p.needs_restart, ["strategy.fees.hl_main_maker_bp", "strategy.fees.hl_main_taker_bp"]);
+        let p = preview(&cur, &json!({"strategy": {"fees": {"hl_main_taker_bp": 0.5}}}), Scope::Template).unwrap();
+        assert_eq!(p.needs_restart, ["strategy.fees.hl_main_taker_bp"]);
         let f = p.merged.strategy.fees.hl(false, true);
-        assert_eq!((f.maker_bp, f.taker_bp), (0.5, 3.5));
-        // 返佣（负的 maker）可以；范围外的不行；maker 高于 taker 的不行
-        assert!(preview(&cur, &json!({"strategy": {"fees": {"hl_growth_maker_bp": -0.2}}}), Scope::Template).is_ok());
-        let e = preview(&cur, &json!({"strategy": {"fees": {"hl_growth_maker_bp": -50.0}}}), Scope::Template).unwrap_err();
-        assert!(e[0].contains("超出允许范围") && e[0].contains("growth"), "{e:?}");
+        assert_eq!(f.taker_bp, 0.5);
         let e = preview(&cur, &json!({"strategy": {"fees": {"hl_growth_taker_bp": -1.0}}}), Scope::Template).unwrap_err();
         assert!(e[0].contains("超出允许范围"), "{e:?}");
-        let e = preview(&cur, &json!({"strategy": {"fees": {"lt_plus_maker_bp": 2.0}}}), Scope::Template).unwrap_err();
-        assert!(e.iter().any(|m| m.contains("maker 不能高于 taker") && m.contains("Lighter Plus")), "{e:?}");
         // 正在运行的 bot 不会被悄悄改费率：待重启
         let (running, pending) = apply_hot(&cur, &p.merged);
         assert_eq!(running.strategy.fees, cur.strategy.fees);
-        assert_eq!(pending, ["strategy.fees.hl_main_maker_bp", "strategy.fees.hl_main_taker_bp"]);
+        assert_eq!(pending, ["strategy.fees.hl_main_taker_bp"]);
     }
 
     #[test]

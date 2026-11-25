@@ -17,7 +17,7 @@ export interface JobConfig {
   pairs: { pair_id: number; symbol: string; session_kind: 'nyse' | '24x7' }[];
   from_ms: number;
   to_ms: number;
-  algo: 'e1' | 'e3';
+  algo: 'e1';
   first_leg: string;
   paper: PaperConfig;
   hl_feed: string;

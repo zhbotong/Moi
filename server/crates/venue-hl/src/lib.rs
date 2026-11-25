@@ -7,7 +7,7 @@ pub mod exchange;
 pub mod sign;
 pub mod wire;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use moi_core::{CtxUpdate, Level, LinkState, Payload, Px, Qty, PAIR_NONE};
 use moi_venue_api::{backoff, FeedCtl};
 use futures_util::{SinkExt, StreamExt};
@@ -193,6 +193,12 @@ struct L2Book<'a> {
     levels: Vec<Vec<Lv<'a>>>,
 }
 #[derive(Deserialize)]
+struct Bbo<'a> {
+    coin: &'a str,
+    time: i64,
+    bbo: Vec<Option<Lv<'a>>>,
+}
+#[derive(Deserialize)]
 struct Lv<'a> {
     px: &'a str,
     sz: &'a str,
@@ -245,7 +251,7 @@ pub async fn run_feed(cfg: HlFeedCfg, ctl: FeedCtl) {
         let started = std::time::Instant::now();
         match session(&cfg, &ctl).await {
             Ok(()) => tracing::warn!("HL WS 正常结束，准备重连"),
-            Err(e) => tracing::warn!("HL WS 断开: {e:#}"),
+            Err(e) => tracing::warn!(attempt, session_ms = started.elapsed().as_millis() as u64, "HL WS 断开: {e:#}"),
         }
         ctl.stats.connected.store(false, Ordering::Relaxed);
         ctl.stats.reconnects.fetch_add(1, Ordering::Relaxed);
@@ -259,9 +265,7 @@ pub async fn run_feed(cfg: HlFeedCfg, ctl: FeedCtl) {
 }
 
 async fn session(cfg: &HlFeedCfg, ctl: &FeedCtl) -> Result<()> {
-    let ws = tokio::time::timeout(Duration::from_secs(10), moi_venue_api::ws_connect(&cfg.ws_url))
-        .await
-        .context("连接超时")??;
+    let ws = moi_venue_api::ws_connect(&cfg.ws_url).await?;
     let (mut tx, mut rx) = ws.split();
     let idx: HashMap<&str, u16> = cfg.coins.iter().map(|(c, i)| (c.as_str(), *i)).collect();
     for (coin, _) in &cfg.coins {
@@ -328,6 +332,13 @@ pub fn parse_frame(text: &str, idx: &HashMap<&str, u16>) -> Result<Option<Parsed
                 payload: Payload::BookSnapshot { bids: levels(&d.levels[0]), asks: levels(&d.levels[1]), nonce: None },
             }))
         }
+        "bbo" => {
+            let d: Bbo = serde_json::from_str(fr.data.ok_or_else(|| anyhow!("无 data"))?.get())?;
+            let Some(&pair) = idx.get(d.coin) else { return Ok(None) };
+            if d.bbo.len() != 2 { bail!("bbo 长度异常"); }
+            let level = |v: &Option<Lv<'_>>| v.as_ref().and_then(|l| Some(Level { px: Px::parse(l.px)?, qty: Qty::parse(l.sz)? }));
+            Ok(Some(Parsed { pair, ts_exch_ms: Some(d.time), payload: Payload::Bbo { bid: level(&d.bbo[0]), ask: level(&d.bbo[1]) } }))
+        }
         "activeAssetCtx" => {
             let d: ActiveCtx = serde_json::from_str(fr.data.ok_or_else(|| anyhow!("无 data"))?.get())?;
             let Some(&pair) = idx.get(d.coin) else { return Ok(None) };
@@ -346,7 +357,7 @@ pub fn parse_frame(text: &str, idx: &HashMap<&str, u16>) -> Result<Option<Parsed
                 }),
             }))
         }
-        // bbo / pong / subscriptionResponse：只作活性证据与录制，不进引擎
+        // pong / subscriptionResponse：只作活性证据与录制，不进引擎
         _ => Ok(None),
     }
 }
@@ -362,6 +373,23 @@ async fn handle(text: &str, now: i64, idx: &HashMap<&str, u16>, ctl: &FeedCtl) -
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn bbo_frame_preserves_source_time_and_empty_side() {
+        let idx = HashMap::from([("io:SNDK", 4)]);
+        let v = json!({"channel":"bbo","data":{"coin":"io:SNDK","time":1794567600289_i64,
+            "bbo":[{"px":"928.25","sz":"0.7043","n":1},null]}});
+        let p = parse_frame(&v.to_string(), &idx).unwrap().unwrap();
+        assert_eq!((p.pair, p.ts_exch_ms), (4, Some(1794567600289)));
+        match p.payload {
+            Payload::Bbo { bid, ask } => {
+                assert_eq!(bid.unwrap().px, Px::parse("928.25").unwrap());
+                assert_eq!(bid.unwrap().qty, Qty::parse("0.7043").unwrap());
+                assert!(ask.is_none());
+            }
+            _ => panic!("不是 BBO"),
+        }
+    }
 
     /// 形状取自 2026-11 对真实接口的实测（主 dex 的 BTC、一个已下架市场、一个只有部分字段的市场）
     fn main_fixture() -> serde_json::Value {

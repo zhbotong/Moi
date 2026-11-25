@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 pub trait BookAccess {
     /// 买入取卖盘（升序），卖出取买盘（降序）
     fn levels(&self, pair: u16, venue: Venue, buy: bool, n: usize) -> Vec<(f64, f64)>;
+    fn trace(&self, _pair: u16) -> [moi_core::BookTrace; 2] { Default::default() }
+    fn tradable(&self, _pair: u16, _venue: Venue, _now_ms: i64) -> bool { true }
     fn taker_fee_bp(&self, pair: u16, venue: Venue) -> f64;
     fn maker_fee_bp(&self, pair: u16, venue: Venue) -> f64;
     fn mid(&self, pair: u16, venue: Venue) -> Option<f64>;
@@ -31,6 +33,8 @@ fn floor_to_step(x: f64, step: f64) -> f64 {
 }
 
 impl BookAccess for moi_strategy::Engine {
+    fn trace(&self, pair: u16) -> [moi_core::BookTrace; 2] { self.execution_books(pair as usize) }
+    fn tradable(&self, pair: u16, venue: Venue, now_ms: i64) -> bool { self.venue_ok(pair as usize, venue, now_ms) }
     fn levels(&self, pair: u16, venue: Venue, buy: bool, n: usize) -> Vec<(f64, f64)> {
         moi_strategy::Engine::levels(self, pair as usize, venue, buy, n)
     }
@@ -131,6 +135,7 @@ struct SimOrder {
     events: Vec<(i64, OrderEventKind)>,
     /// 已经通过对账报告过（再次对账不重复报告，与真实网关一致）
     reconciled: bool,
+    submitted_ms: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -195,6 +200,9 @@ pub struct SimExchange {
     lanes: Vec<LaneId>,
     last_margin_ms: i64,
     pub fills: u64,
+    diagnostics: VecDeque<serde_json::Value>,
+    diagnostics_enabled: bool,
+    diagnostics_dropped: usize,
 }
 
 impl SimExchange {
@@ -216,7 +224,28 @@ impl SimExchange {
             lanes,
             last_margin_ms: 0,
             fills: 0,
+            diagnostics: VecDeque::new(),
+            diagnostics_enabled: false,
+            diagnostics_dropped: 0,
         }
+    }
+
+    pub fn enable_diagnostics(&mut self) { self.diagnostics_enabled = true; }
+
+    pub fn trace_order(&mut self, req: &OrderReq, books: &dyn BookAccess, decision_ms: i64, now_ms: i64, stage: &str, result: serde_json::Value) {
+        if !self.diagnostics_enabled { return; }
+        let mut row = moi_core::diagnostics::execution_trace(req, &books.trace(req.pair), decision_ms, now_ms, stage, result);
+        row["source"] = serde_json::json!("paper");
+        if self.diagnostics.len() == 2048 { self.diagnostics.pop_front(); self.diagnostics_dropped += 1; }
+        self.diagnostics.push_back(row);
+    }
+
+    pub fn take_diagnostics(&mut self) -> Vec<serde_json::Value> {
+        let mut rows: Vec<_> = self.diagnostics.drain(..).collect();
+        if self.diagnostics_dropped > 0 {
+            rows.push(serde_json::json!({"source":"paper", "stage":"overflow", "dropped":std::mem::take(&mut self.diagnostics_dropped)}));
+        }
+        rows
     }
 
     /// 设置某个品种在某所的杠杆（下一次算保证金 / 爆仓价时生效）
@@ -331,7 +360,7 @@ impl SimExchange {
             }
             _ => false,
         };
-        self.orders.insert(req.cid, SimOrder { req: req.clone(), filled: Qty::ZERO, events: vec![], reconciled: false });
+        self.orders.insert(req.cid, SimOrder { req: req.clone(), filled: Qty::ZERO, events: vec![], reconciled: false, submitted_ms: now_ms });
         self.push(now_ms + lat, Item::Arrive(req.clone(), drop));
     }
 
@@ -380,7 +409,7 @@ impl SimExchange {
             let item = self.queue.remove(&(at, seq)).unwrap();
             match item {
                 Item::Emit(o) => out.push(o),
-                Item::Arrive(req, drop) => self.on_arrive(req, drop, at, books),
+                Item::Arrive(req, drop) => self.on_arrive(req, drop, at, now_ms, books),
                 Item::Cancel(cid) => self.on_cancel(cid, at),
             }
         }
@@ -453,6 +482,7 @@ impl SimExchange {
         let cids: Vec<ClientId> = self.resting.keys().copied().collect();
         for cid in cids {
             let r = self.resting[&cid].clone();
+            if !books.tradable(r.req.pair, r.req.venue, now_ms) { continue; }
             if now_ms - r.last_fill_ms < self.cfg.resting_fill_gap_ms {
                 continue;
             }
@@ -504,9 +534,11 @@ impl SimExchange {
         }
     }
 
-    fn on_arrive(&mut self, req: OrderReq, drop_reports: bool, at: i64, books: &dyn BookAccess) {
+    fn on_arrive(&mut self, req: OrderReq, drop_reports: bool, at: i64, evaluated_ms: i64, books: &dyn BookAccess) {
         let rd = self.cfg.report_delay_ms;
         let mut evs: Vec<OrderEventKind> = vec![];
+        let decision_ms = self.orders.get(&req.cid).map_or(at, |o| o.submitted_ms);
+        self.trace_order(&req, books, decision_ms, evaluated_ms, "arrival", serde_json::json!({"scheduled_arrival_ms":at, "depth_haircut":self.cfg.depth_haircut, "qty_step":books.qty_step(req.pair)}));
         // ALO（post-only）：会立即成交的直接拒绝，否则挂在簿上等对手方穿价
         if req.tif == moi_core::trade::Tif::Alo {
             let crosses = books.best(req.pair, req.venue).map_or(false, |(bid, ask)| {
@@ -535,7 +567,10 @@ impl SimExchange {
             }
             return;
         }
-        if self.faults.halted.get(&req.venue).copied().unwrap_or(false) {
+        if !books.tradable(req.pair, req.venue, evaluated_ms) {
+            evs.push(OrderEventKind::Acked);
+            evs.push(OrderEventKind::Done { reason: DoneReason::Expired });
+        } else if self.faults.halted.get(&req.venue).copied().unwrap_or(false) {
             evs.push(OrderEventKind::Rejected { reason: "交易所暂停交易（模拟 LULD/停牌）".into() });
         } else if let Some(i) = self.faults.reject_next.iter().position(|(v, _)| *v == req.venue) {
             let (_, reason) = self.faults.reject_next.remove(i).unwrap();
@@ -594,6 +629,16 @@ impl SimExchange {
             let all = Qty::from_f64(filled) >= req.qty || (req.qty.0 - Qty::from_f64(filled).0) <= 1;
             evs.push(OrderEventKind::Done { reason: if all { DoneReason::Filled } else { DoneReason::Expired } });
         }
+        let filled_qty: f64 = evs.iter().filter_map(|e| if let OrderEventKind::Fill { qty, .. } = e { Some(qty.to_f64()) } else { None }).sum();
+        let rejected = evs.iter().any(|e| matches!(e, OrderEventKind::Rejected { .. }));
+        let levels = books.levels(req.pair, req.venue, req.side == Side::Buy, 40);
+        let at_limit = levels.iter().any(|(px, _)| if req.side == Side::Buy { *px <= req.limit_px.to_f64() + 1e-9 } else { *px >= req.limit_px.to_f64() - 1e-9 });
+        let reducible = self.position(LaneId(req.cid.lane), req.venue, req.pair).0 * -req.side.sign();
+        let outcome = if rejected { "rejected" } else if filled_qty > 0.0 { "filled" }
+            else if !books.tradable(req.pair, req.venue, evaluated_ms) { "stale_book" }
+            else if req.reduce_only && reducible <= 0 { "no_reducible_position" }
+            else if !at_limit { "price_outside_limit" } else { "insufficient_depth_or_step" };
+        self.trace_order(&req, books, decision_ms, evaluated_ms, "response", serde_json::json!({"outcome":outcome, "filled_qty":filled_qty, "scheduled_arrival_ms":at, "reports_dropped":drop_reports}));
         let evs: Vec<(i64, OrderEventKind)> = evs.into_iter().map(|k| (at, k)).collect();
         if let Some(o) = self.orders.get_mut(&req.cid) {
             o.events = evs.clone();
@@ -616,6 +661,55 @@ impl SimExchange {
 mod tests {
     use super::*;
     use moi_core::trade::{Class, Tif};
+
+    #[test]
+    fn arrival_diagnostics_distinguish_price_depth_and_stale_books() {
+        struct Observed { stale: bool, step: f64 }
+        impl BookAccess for Observed {
+            fn levels(&self,p:u16,v:Venue,b:bool,n:usize)->Vec<(f64,f64)> { Books.levels(p,v,b,n) }
+            fn taker_fee_bp(&self,p:u16,v:Venue)->f64 { Books.taker_fee_bp(p,v) }
+            fn maker_fee_bp(&self,p:u16,v:Venue)->f64 { Books.maker_fee_bp(p,v) }
+            fn mid(&self,p:u16,v:Venue)->Option<f64> { Books.mid(p,v) }
+            fn best(&self,p:u16,v:Venue)->Option<(f64,f64)> { Books.best(p,v) }
+            fn qty_step(&self,_:u16)->f64 { self.step }
+            fn tradable(&self,_:u16,_:Venue,_:i64)->bool { !self.stale }
+            fn trace(&self,_:u16)->[moi_core::BookTrace;2] {
+                let b=moi_core::BookTrace { received_ms:Some(0),exchange_ms:Some(0),connected:true,synced:true,stale_after_ms:2000,bids:vec![[100.0,10.0]],asks:vec![[100.02,10.0]] };
+                [b.clone(),b]
+            }
+        }
+        for (limit,stale,step,expected) in [(100.01,false,0.0,"price_outside_limit"),(100.03,false,10.0,"insufficient_depth_or_step"),(100.03,true,0.0,"stale_book")] {
+            let mut x=SimExchange::new(SimConfig {jitter_ms:0,..Default::default()},vec![LaneId(0)]);
+            x.enable_diagnostics();
+            let r=req(Side::Buy,2.0,limit,Venue::Lighter);
+            let books=Observed {stale,step};
+            x.trace_order(&r,&books,0,0,"decision",serde_json::json!({}));
+            x.submit(&r,0);
+            let evs=x.poll(1000,&books);
+            assert!(!evs.iter().any(|e| matches!(e,SimOut::Order(OrderEvent {kind:OrderEventKind::Fill {..},..}))));
+            let traces=x.take_diagnostics();
+            assert_eq!(traces.iter().map(|r|r["stage"].as_str().unwrap()).collect::<Vec<_>>(),vec!["decision","arrival","response"]);
+            assert_eq!(traces[1]["stage_ms"],1000,"book is observed at poll time, not scheduled arrival time");
+            assert_eq!(traces[1]["scheduled_arrival_ms"],400);
+            assert_eq!(traces[2]["outcome"],expected);
+            assert_eq!(traces[2]["source"],"paper");
+        }
+    }
+
+    #[test]
+    fn telemetry_preserves_partial_fill_quantities_and_is_bounded() {
+        let mut x=SimExchange::new(SimConfig {jitter_ms:0,..Default::default()},vec![LaneId(0)]);
+        x.enable_diagnostics();
+        let r=req(Side::Buy,8.0,100.03,Venue::Lighter);
+        x.submit(&r,0); x.poll(1000,&Books);
+        let rows=x.take_diagnostics();
+        assert_eq!(rows.last().unwrap()["filled_qty"],5.0);
+        for _ in 0..2050 { x.trace_order(&r,&Books,0,0,"send",serde_json::json!({})); }
+        let rows=x.take_diagnostics();
+        assert_eq!(rows.len(),2049);
+        assert_eq!(rows.last().unwrap()["dropped"],2);
+        assert!(x.take_diagnostics().is_empty());
+    }
 
     struct Books;
     impl BookAccess for Books {

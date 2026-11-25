@@ -52,13 +52,6 @@ rec_max_gb = 5
 allow_live = false
 # 实盘 Bot 的总名义额上限（美元），压在界面里设的风控限额之上；0 = 不额外限制
 live_max_total_notional_usd = 1000
-# 是否启用试用期。true（默认）= 实盘完成 20 个来回或 72 小时之前，层数钳到 1、单笔名义额钳到 probation_u_usd；
-# false = 不钳制，实盘 Bot 一开始就按策略模板的层数和单笔额跑（总名义额上限 live_max_total_notional_usd 仍然生效）。改了要重启 moid
-require_probation = true
-# 试用期内的单笔名义额上限（美元）。require_probation = false 时用不到
-probation_u_usd = 25
-# 实盘前至少要有多少天的纸面记录（0 = 不要求，不推荐；14 与程序默认值、线上配置一致，示例里不要关掉这两层保护）
-require_paper_days = 14
 # “进入实盘”口令的哈希。生成：  echo '你的口令' | cargo run -p moid -- hash-secret
 # 配了之后武装实盘必须输入口令——登录会话被偷或登录口令泄露之后，这是最后一道挡住直接调 API 启动实盘的东西
 # live_start_secret_hash = "argon2id$m=65536,t=3,p=1$…"

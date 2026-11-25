@@ -2,8 +2,8 @@
 //! 把交易所的回报、持仓与保证金变成 `GwMsg` 送回交易核心。
 //!
 //! 移植自 Top 的 `arb-live`，规则不变：
-//! - 持仓只取交易所持仓流（真相）；下单结果来自 HTTP 响应（HL）或私有订单流（Lighter）；
-//! - 回报丢失由 `Command::Reconcile` 触发的对账补回，并用 `reported` 标记避免与迟到的 HTTP 响应重复计数；
+//! - 持仓只取交易所持仓流（真相）；HL 成交取 userFills 的逐笔价格与真实手续费，Lighter 成交取私有订单流；
+//! - 回报丢失由 `Command::Reconcile` 触发的对账补回，HL 按 tid 去重，Lighter 按累计成交量去重；
 //! - **结果不明的订单（传输错误 / 响应无法识别）一律不下结论、不重发**，只对账；
 //! - 全撤只动 cloid 能还原出本程序前缀、且属于该 lane 的挂单，手工单和别的程序的单不碰。
 //!
@@ -12,7 +12,9 @@
 //! - 私有 WebSocket 经 `moi_venue_api::ws_connect` 建连，和 REST 一样遵守系统代理；
 //! - Lighter 私有流掉线 / HL 持仓轮询连续失败会发 `Alert`，由运行时据此自动暂停。
 //!
-//! **这条路径从未在真实交易所上跑过**：所有测试都用本地 mock 交易所。
+//! 回归测试全部使用本地 mock 交易所，不会发出真实交易。
+
+mod diagnostics;
 
 use anyhow::{anyhow, Result};
 use futures_util::{SinkExt, StreamExt};
@@ -69,7 +71,7 @@ struct OrderLive {
     venue: Venue,
     pair: u16,
     cloid: String,
-    /// 已有一方（HTTP 响应或对账）报告过结果：另一方不再重复报告
+    /// 已处理下单 HTTP 响应；逐笔成交及终态另由 filled / done_sent 去重。
     reported: bool,
     /// 挂单（ALO）：成交与终态都走私有流（userFills / orderUpdates），HTTP 响应只代表“已挂出或被拒”
     via_ws: bool,
@@ -77,8 +79,8 @@ struct OrderLive {
     filled: Qty,
     acked: bool,
     done_sent: bool,
-    /// 私有流报告“已成交”但成交明细还没凑够：等明细到齐（或超时）再发 Done
-    pending_done: Option<(DoneReason, i64)>,
+    /// 终态要求的成交数量。HTTP 可报告部分 IOC；明细凑齐才发终态，不能用估算手续费结算。
+    pending_done: Option<(DoneReason, i64, Qty)>,
 }
 
 /// 启动时从两所拉到的状态
@@ -94,7 +96,7 @@ pub struct StartupSnapshot {
 pub struct GwHealth {
     /// Lighter 私有订单流是否连着（Lighter 下单的结果只来自它）
     pub lighter_stream_up: AtomicBool,
-    /// Hyperliquid 私有流是否连着（只有 E3 挂单才依赖它）
+    /// Hyperliquid 私有流是否连着
     pub hl_stream_up: AtomicBool,
     /// Hyperliquid 持仓轮询正处于“连续失败”（已经发过告警）。轮询成功一次就清掉。运行时据此判断自动暂停的原因是否已经消失
     pub hl_poll_failing: AtomicBool,
@@ -144,6 +146,7 @@ pub struct LiveGateways {
     seen_tids: Arc<Mutex<HashSet<u64>>>,
     dex: String,
     pub health: Arc<GwHealth>,
+    diagnostics: diagnostics::Diagnostics,
 }
 
 fn send(tx: &UnboundedSender<GwMsg>, m: GwMsg) {
@@ -165,13 +168,18 @@ impl LiveGateways {
             seen_tids: Arc::new(Mutex::new(HashSet::new())),
             dex: hl_dex.to_string(),
             health: Arc::new(GwHealth::default()),
+            diagnostics: diagnostics::Diagnostics::default(),
         }
     }
 
     // ---------------------------------------------------------------- 下单
 
-    fn place(&self, req: OrderReq) {
+    fn place(&self, req: OrderReq, decision_ms: i64) {
+        let submitted_ms = now_wall_ms();
+        let diagnostics = self.diagnostics.clone();
+        diagnostics.record(&req, decision_ms, submitted_ms, "decision", serde_json::json!({}));
         let (Some(lane), Some(spec)) = (self.lanes.get(&req.cid.lane).cloned(), self.specs.get(req.pair as usize).cloned()) else {
+            diagnostics.record(&req, decision_ms, now_wall_ms(), "response", serde_json::json!({"outcome":"prepare_error", "message":"lane 或品种没有配置网关"}));
             send(&self.tx, GwMsg::Order(OrderEvent { ts_ms: now_wall_ms(), cid: req.cid, kind: OrderEventKind::Rejected { reason: "lane 或品种没有配置网关".into() } }));
             return;
         };
@@ -180,9 +188,9 @@ impl LiveGateways {
             OrderLive { venue: req.venue, pair: req.pair, cloid: String::new(), reported: false, via_ws: req.tif == moi_core::trade::Tif::Alo && req.venue == Venue::Hyperliquid, qty: req.qty, filled: Qty::ZERO, acked: false, done_sent: false, pending_done: None },
         );
         let (tx, orders) = (self.tx.clone(), self.orders.clone());
-        let (specs, dex) = (self.specs.clone(), self.dex.clone());
         match req.venue {
             Venue::Hyperliquid => {
+                let gw = self.clone();
                 tokio::spawn(async move {
                     let prepared = {
                         let mut g = lane.hl.lock().await;
@@ -191,6 +199,7 @@ impl LiveGateways {
                     let (url, http, body, cloid) = match prepared {
                         Ok(p) => p,
                         Err(e) => {
+                            diagnostics.record(&req, decision_ms, now_wall_ms(), "response", serde_json::json!({"outcome":"sign_error", "message":format!("{e:#}")}));
                             send(&tx, GwMsg::Order(OrderEvent { ts_ms: now_wall_ms(), cid: req.cid, kind: OrderEventKind::Rejected { reason: format!("签名失败: {e:#}") } }));
                             return;
                         }
@@ -198,8 +207,30 @@ impl LiveGateways {
                     if let Some(o) = orders.lock().get_mut(&req.cid) {
                         o.cloid = cloid;
                     }
+                    let sent_ms = now_wall_ms();
+                    diagnostics.record(&req, decision_ms, sent_ms, "send", serde_json::json!({"queue_ms":sent_ms.saturating_sub(submitted_ms)}));
+                    let http_started = std::time::Instant::now();
                     let res = post_prepared(&http, &url, body).await;
                     let ts = now_wall_ms();
+                    let mut response = match &res {
+                        Ok(v) => {
+                            let outcome = match parse_order_response(v) {
+                                Ok(PlaceOutcome::Filled { .. }) => "filled",
+                                Ok(PlaceOutcome::NoFill { .. }) => "no_fill",
+                                Ok(PlaceOutcome::Resting { .. }) => "resting",
+                                Ok(PlaceOutcome::Rejected { .. }) => "rejected",
+                                Err(_) if v.get("status").and_then(|s| s.as_str()) == Some("err") => "rejected",
+                                Err(_) => "invalid_response",
+                            };
+                            serde_json::json!({"outcome":outcome, "response_status":v.get("status"),
+                                "order_status":v.pointer("/response/data/statuses/0"),
+                                "message":v.get("response").and_then(|r| r.as_str())})
+                        }
+                        Err(e) => serde_json::json!({"outcome":"transport_error", "message":format!("{e:#}")}),
+                    };
+                    response["sent_ms"] = sent_ms.into();
+                    response["http_elapsed_ms"] = (http_started.elapsed().as_millis() as u64).into();
+                    diagnostics.record(&req, decision_ms, ts, "response", response);
                     let outcome = match res {
                         Ok(v) => match parse_order_response(&v) {
                             Ok(o) => Ok(o),
@@ -216,7 +247,7 @@ impl LiveGateways {
                             return;
                         }
                     };
-                    // 对账已经报告过结果则不再重复
+                    // 同一 HTTP 结果只处理一次；WS / REST 的成交另按 tid 去重。
                     {
                         let mut g = orders.lock();
                         match g.get_mut(&req.cid) {
@@ -227,24 +258,30 @@ impl LiveGateways {
                     }
                     match outcome {
                         Ok(out) => {
-                            if matches!(out, PlaceOutcome::Resting { .. }) {
-                                if let Some(o) = orders.lock().get_mut(&req.cid) {
-                                    o.acked = true;
-                                }
+                            if let PlaceOutcome::Filled { total_sz, .. } = &out {
+                                // HTTP 的均价经过取整且不含手续费。先接收 userFills 的逐笔价格和实际费用；
+                                // 私有流通常比 HTTP 更早，缺失时主动 REST 对账，按 tid 去重。
+                                let reason = if total_sz.0 >= req.qty.0 { DoneReason::Filled } else { DoneReason::Expired };
+                                gw.expect_hl_fills(req.cid, *total_sz, reason, ts);
+                                gw.reconcile(req.cid);
+                                return;
                             }
                             let via_ws = orders.lock().get(&req.cid).is_some_and(|o| o.via_ws);
-                            let mut filled = false;
                             for ev in outcome_to_events(req.cid, req.qty, &out, ts, spec.fee_a_bp) {
                                 // 挂单的成交与终态只认私有流（带 tid，可去重）；HTTP 响应只说明“已挂出”或“被拒”
                                 if via_ws && !matches!(ev.kind, OrderEventKind::Acked | OrderEventKind::Rejected { .. }) {
                                     continue;
                                 }
-                                filled |= matches!(ev.kind, OrderEventKind::Fill { .. });
+                                let mut orders = orders.lock();
+                                let Some(o) = orders.get_mut(&req.cid) else { continue };
+                                if o.done_sent { continue; }
+                                match ev.kind {
+                                    OrderEventKind::Acked if o.acked => continue,
+                                    OrderEventKind::Acked => o.acked = true,
+                                    OrderEventKind::Done { .. } | OrderEventKind::Rejected { .. } => o.done_sent = true,
+                                    _ => {}
+                                }
                                 send(&tx, GwMsg::Order(ev));
-                            }
-                            // 成交了就立刻校一次持仓：持仓是真相，守护据它判断“另一腿到了没有”，不能等下一个轮询周期
-                            if filled {
-                                nudge_positions(lane.clone(), specs.clone(), tx.clone(), dex.clone());
                             }
                         }
                         Err(msg) => send(&tx, GwMsg::Order(OrderEvent { ts_ms: ts, cid: req.cid, kind: OrderEventKind::Rejected { reason: msg } })),
@@ -253,10 +290,24 @@ impl LiveGateways {
             }
             Venue::Lighter => {
                 tokio::spawn(async move {
+                    let mut sent = None;
                     let res = {
                         let mut g = lane.lt.lock().await;
-                        g.place(&req, spec.lighter).await
+                        g.place_observed(&req, spec.lighter, || {
+                            let ts = now_wall_ms();
+                            diagnostics.record(&req, decision_ms, ts, "send", serde_json::json!({"queue_ms":ts.saturating_sub(submitted_ms)}));
+                            sent = Some((ts, std::time::Instant::now()));
+                        }).await
                     };
+                    let mut response = match &res {
+                        Ok(r) => serde_json::json!({"outcome":if r.ok() {"accepted"} else {"rejected"}, "code":r.code, "message":r.message}),
+                        Err(e) => serde_json::json!({"outcome":if sent.is_some() {"transport_error"} else {"prepare_error"}, "message":format!("{e:#}")}),
+                    };
+                    if let Some((ts, timer)) = sent {
+                        response["sent_ms"] = ts.into();
+                        response["http_elapsed_ms"] = (timer.elapsed().as_millis() as u64).into();
+                    }
+                    diagnostics.record(&req, decision_ms, now_wall_ms(), "response", response);
                     match res {
                         Ok(r) if r.ok() => { /* 已被接受；成交与终态由私有订单流给出 */ }
                         Ok(r) => send(&tx, GwMsg::Order(OrderEvent { ts_ms: now_wall_ms(), cid: req.cid, kind: OrderEventKind::Rejected { reason: format!("sendTx {}: {}", r.code, r.message) } })),
@@ -273,7 +324,7 @@ impl LiveGateways {
     fn cancel(&self, cid: ClientId) {
         let Some(live) = self.orders.lock().get(&cid).cloned() else { return };
         if live.venue != Venue::Hyperliquid {
-            tracing::warn!("Lighter 撤单尚未实现（E3 只在 Hyperliquid 挂单）：{cid:?}");
+            tracing::warn!("Lighter 撤单尚未实现：{cid:?}");
             return;
         }
         let (Some(lane), Some(spec)) = (self.lanes.get(&cid.lane).cloned(), self.specs.get(live.pair as usize).cloned()) else { return };
@@ -345,7 +396,7 @@ impl LiveGateways {
         });
     }
 
-    // ---------------------------------------------------------------- 挂单回报（HL 私有流 / 对账共用）
+    // ---------------------------------------------------------------- 订单回报（HL 私有流 / 对账共用）
 
     /// 订单终态：同一订单只报告一次
     fn finish(&self, cid: ClientId, reason: DoneReason, ts_ms: i64) {
@@ -373,14 +424,27 @@ impl LiveGateways {
         send(&self.tx, GwMsg::Order(OrderEvent { ts_ms, cid, kind: OrderEventKind::Acked }));
     }
 
-    /// 一笔挂单成交（来自 userFills 推送或对账）。按 tid 去重；终态之后迟到的成交照样上报。
+    fn expect_hl_fills(&self, cid: ClientId, qty: Qty, reason: DoneReason, ts: i64) {
+        self.ack(cid, ts);
+        let enough = {
+            let mut orders = self.orders.lock();
+            let Some(o) = orders.get_mut(&cid) else { return };
+            if o.done_sent { return; }
+            o.pending_done = Some((reason, ts, qty));
+            o.filled.0 >= qty.0
+        };
+        if enough { self.finish(cid, reason, ts); }
+    }
+
+    /// 所有 HL 订单共用逐笔真实成交（包括 IOC），按 tid 去重。HTTP 不再生成估算成交。
     fn on_hl_fill(&self, f: &HlFill) {
         let Some(cid) = cid_of(f.cloid.as_deref()) else { return };
         let mut evs = Vec::new();
         {
             let mut g = self.orders.lock();
             let Some(o) = g.get_mut(&cid) else { return }; // 不是本次运行下的单（历史成交快照）
-            if !o.via_ws || !self.seen_tids.lock().insert(f.tid) {
+            if o.venue != Venue::Hyperliquid || !f.cloid.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&o.cloid))
+                || o.filled.0 >= o.qty.0 || !self.seen_tids.lock().insert(f.tid) {
                 return;
             }
             o.filled.0 += f.sz.0;
@@ -390,22 +454,37 @@ impl LiveGateways {
             }
             evs.push(OrderEventKind::Fill { qty: f.sz, px: f.px, fee_usd: f.fee_usd });
             // 之前收到“已成交”但明细没到齐：现在凑够了就补发终态
-            if let Some((reason, _)) = o.pending_done {
-                if o.filled.0 >= o.qty.0 && !o.done_sent {
+            if let Some((reason, _, target)) = o.pending_done {
+                if o.filled.0 >= target.0 && !o.done_sent {
                     o.done_sent = true;
                     o.pending_done = None;
                     evs.push(OrderEventKind::Done { reason });
                 }
+            } else if o.filled.0 >= o.qty.0 && !o.done_sent {
+                o.done_sent = true;
+                evs.push(OrderEventKind::Done { reason: DoneReason::Filled });
+            }
+            // 同一把锁内发布，避免 HTTP/REST 的终态抢在成交消息之前到达 Trader。
+            for kind in evs {
+                send(&self.tx, GwMsg::Order(OrderEvent { ts_ms: f.time_ms, cid, kind }));
             }
         }
-        for kind in evs {
-            send(&self.tx, GwMsg::Order(OrderEvent { ts_ms: f.time_ms, cid, kind }));
+        if let Some(lane) = self.lanes.get(&cid.lane) {
+            nudge_positions(lane.clone(), self.specs.clone(), self.tx.clone(), self.dex.clone());
         }
     }
 
     /// 订单状态变化（orderUpdates 推送）
     fn on_hl_update(&self, u: &HlOrderUpdate) {
         let Some(cid) = cid_of(u.cloid.as_deref()) else { return };
+        if !self.orders.lock().get(&cid).is_some_and(|o| o.venue == Venue::Hyperliquid
+            && u.cloid.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&o.cloid))) { return; }
+        // IOC 的部分成交终态需要 HTTP 的 totalSz 或 REST 成交明细，不能让 WS 的取消
+        // 抢先结束第一腿，随后把迟到成交丢在已删除的意图之外。
+        if self.orders.lock().get(&cid).is_some_and(|o| !o.via_ws) {
+            self.reconcile(cid);
+            return;
+        }
         let ts = if u.ts_ms > 0 { u.ts_ms } else { now_wall_ms() };
         let mut want_reconcile = false;
         match u.status.as_str() {
@@ -421,7 +500,7 @@ impl LiveGateways {
                         true
                     } else {
                         // 状态先于成交明细到达：等明细（userFills 通常紧随其后），超时再对账
-                        o.pending_done = Some((DoneReason::Filled, ts));
+                        o.pending_done = Some((DoneReason::Filled, ts, o.qty));
                         want_reconcile = true;
                         false
                     }
@@ -500,44 +579,23 @@ impl LiveGateways {
                         return;
                     };
                     let ts = now_wall_ms();
-                    if live.via_ws {
-                        // 挂单：成交靠 tid 去重，可以反复对账
-                        for f in fills.iter().filter(|f| cid_of(f.cloid.as_deref()) == Some(cid)) {
-                            gw.on_hl_fill(f);
-                        }
-                        match status {
-                            OrderStatus::Open => gw.ack(cid, ts),
-                            OrderStatus::Filled => {
-                                gw.ack(cid, ts);
-                                gw.finish(cid, DoneReason::Filled, ts);
-                            }
-                            OrderStatus::Canceled => gw.finish(cid, DoneReason::Canceled, ts),
-                            OrderStatus::Unknown | OrderStatus::Other(_) => gw.finish(cid, DoneReason::Expired, ts),
-                        }
+                    for f in fills.iter().filter(|f| cid_of(f.cloid.as_deref()) == Some(cid)) {
+                        gw.on_hl_fill(f);
+                    }
+                    let Some(current) = gw.orders.lock().get(&cid).cloned() else { return };
+                    if current.done_sent { return; }
+                    // 已知 HTTP 成交数量但明细未齐时，不能用一个较早的订单状态结束它。
+                    if let Some((reason, _, target)) = current.pending_done {
+                        if current.filled.0 >= target.0 { gw.finish(cid, reason, ts); }
                         return;
                     }
-                    {
-                        let mut g = gw.orders.lock();
-                        match g.get_mut(&cid) {
-                            Some(o) if o.reported => return,
-                            Some(o) => o.reported = true,
-                            None => {}
-                        }
-                    }
-                    for f in fills.into_iter().filter(|f| cid_of(f.cloid.as_deref()) == Some(cid)) {
-                        if !gw.seen_tids.lock().insert(f.tid) {
-                            continue;
-                        }
-                        send(&gw.tx, GwMsg::Order(OrderEvent { ts_ms: f.time_ms, cid, kind: OrderEventKind::Fill { qty: f.sz, px: f.px, fee_usd: f.fee_usd } }));
-                    }
-                    let done = match status {
-                        OrderStatus::Filled => Some(DoneReason::Filled),
-                        OrderStatus::Open => None,
-                        OrderStatus::Unknown | OrderStatus::Canceled | OrderStatus::Other(_) => Some(DoneReason::Expired),
-                    };
-                    send(&gw.tx, GwMsg::Order(OrderEvent { ts_ms: ts, cid, kind: OrderEventKind::Acked }));
-                    if let Some(d) = done {
-                        send(&gw.tx, GwMsg::Order(OrderEvent { ts_ms: ts, cid, kind: OrderEventKind::Done { reason: d } }));
+                    match status {
+                        OrderStatus::Open => gw.ack(cid, ts),
+                        OrderStatus::Filled => gw.expect_hl_fills(cid, current.qty, DoneReason::Filled, ts),
+                        OrderStatus::Canceled if current.via_ws => gw.finish(cid, DoneReason::Canceled, ts),
+                        // IOC 的 canceled 不带累计成交量；只收到部分明细不能证明已收齐。
+                        // Unknown 也不等于未成交。保留未决订单，等待 HTTP 数量或继续对账。
+                        OrderStatus::Canceled | OrderStatus::Unknown | OrderStatus::Other(_) => {}
                     }
                 });
             }
@@ -552,9 +610,9 @@ impl LiveGateways {
         }
     }
 
-    /// 私有流（重新）连上后，对所有还没结束的挂单补一次对账，找回断线期间漏掉的成交与状态
-    fn reconcile_open_makers(&self, lane: LaneId) {
-        let cids: Vec<ClientId> = self.orders.lock().iter().filter(|(c, o)| c.lane == lane.0 && o.via_ws && !o.done_sent && o.acked).map(|(c, _)| *c).collect();
+    /// 私有流（重新）连上后，对所有还没结束的 HL 订单补一次对账，找回断线期间漏掉的成交与状态
+    fn reconcile_open_hl_orders(&self, lane: LaneId) {
+        let cids: Vec<ClientId> = self.orders.lock().iter().filter(|(c, o)| c.lane == lane.0 && o.venue == Venue::Hyperliquid && !o.done_sent).map(|(c, _)| *c).collect();
         for c in cids {
             self.reconcile(c);
         }
@@ -570,11 +628,12 @@ impl LiveGateways {
             let (l, tx, specs, dex) = (lane.clone(), self.tx.clone(), self.specs.clone(), self.dex.clone());
             let poll_health = self.health.clone();
             tasks.push(tokio::spawn(async move { hl_poll_loop(l, specs, tx, dex, hl_poll, poll_health).await }));
-            let (l, tx, specs, url, health, dex) = (lane.clone(), self.tx.clone(), self.specs.clone(), lt_ws_url.to_string(), self.health.clone(), self.dex.clone());
+            let (l, tx, specs, url) = (lane.clone(), self.tx.clone(), self.specs.clone(), lt_ws_url.to_string());
             let poll_l = l.clone();
             let (poll_specs, poll_tx, poll_health) = (specs.clone(), tx.clone(), self.health.clone());
             tasks.push(tokio::spawn(async move { lighter_poll_loop(poll_l, poll_specs, poll_tx, LT_POLL, poll_health).await }));
-            tasks.push(tokio::spawn(async move { lighter_private_loop(l, specs, tx, url, health, dex).await }));
+            let gw = self.clone();
+            tasks.push(tokio::spawn(async move { lighter_private_loop(gw, l, url).await }));
             let (gw, l, url) = (self.clone(), lane.clone(), hl_ws_url.to_string());
             tasks.push(tokio::spawn(async move { hl_private_loop(gw, l, url).await }));
         }
@@ -605,7 +664,7 @@ impl LiveGateways {
         Ok(self.snapshot().await?.positions)
     }
 
-    /// 为每个 (lane, 启用品种) 设置 Hyperliquid 杠杆；HIP-3 只用全仓，不支持的标的直接拒绝。
+    /// 为每个 (lane, 启用品种) 设置两所杠杆；HIP-3 只用全仓。
     pub async fn setup_leverage(&self, leverage: u32) -> Vec<String> {
         let mut errs = Vec::new();
         for lane in self.lanes.values() {
@@ -620,6 +679,13 @@ impl LiveGateways {
                     Ok(v) if v.get("status").and_then(|x| x.as_str()) == Some("ok") => {}
                     Ok(v) => errs.push(format!("lane {} {} 设置杠杆失败: {v}", lane.id.0, s.coin)),
                     Err(e) => errs.push(format!("lane {} {} 设置杠杆失败: {e:#}", lane.id.0, s.coin)),
+                }
+                drop(g);
+                let mut lt = lane.lt.lock().await;
+                match lt.update_leverage(s.lighter.market_index, leverage).await {
+                    Ok(v) if v.ok() => {}
+                    Ok(v) => errs.push(format!("lane {} {} Lighter 设置杠杆失败: {}", lane.id.0, s.coin, v.message)),
+                    Err(e) => errs.push(format!("lane {} {} Lighter 设置杠杆失败: {e:#}", lane.id.0, s.coin)),
                 }
             }
         }
@@ -658,9 +724,9 @@ impl LiveGateways {
     }
 
     /// 处理一条交易命令（`Place` / `Cancel` / `CancelAll` / `Reconcile`；其它命令网关不管）
-    pub fn handle(&mut self, cmd: &Command, _now_ms: i64) {
+    pub fn handle(&mut self, cmd: &Command, now_ms: i64) {
         match cmd {
-            Command::Place(req) => self.place(req.clone()),
+            Command::Place(req) => self.place(req.clone(), now_ms),
             Command::Reconcile { cid } => self.reconcile(*cid),
             Command::Cancel { cid } => self.cancel(*cid),
             Command::CancelAll { lane, venue, pair } => self.cancel_all(*lane, *venue, *pair),
@@ -686,6 +752,11 @@ impl LiveLink {
 }
 
 impl LiveSink for LiveLink {
+    fn update_books(&mut self, pair: u16, books: [moi_core::BookTrace; 2]) {
+        self.gw.diagnostics.update(pair, books);
+    }
+    fn take_diagnostics(&mut self) -> Vec<serde_json::Value> { self.gw.diagnostics.take() }
+
     fn submit(&mut self, cmd: &Command, now_ms: i64) {
         self.gw.handle(cmd, now_ms);
     }
@@ -731,8 +802,12 @@ async fn fetch_hl_positions(lane: &Lane, specs: &[PairSpec], dex: &str) -> Resul
 }
 
 async fn fetch_lighter_positions(lane: &Lane, specs: &[PairSpec]) -> Result<(Vec<PositionUpdate>, MarginView, Vec<LiqUpdate>, bool)> {
-    let snap = lane.lt.lock().await.account(lane.lighter_account_index).await?;
+    let gateway = lane.lt.lock().await;
+    // REST 没有可用的状态时间时，最多只能证明请求开始时的状态。
+    // 不能把请求途中到达的新 WS 持仓用“响应接收时间更晚”的旧 REST 数据盖回去。
     let ts = now_wall_ms();
+    let snap = gateway.account(lane.lighter_account_index).await?;
+    drop(gateway);
     let ups = specs
         .iter()
         .enumerate()
@@ -761,7 +836,8 @@ fn nudge_positions(lane: Arc<Lane>, specs: Arc<Vec<PairSpec>>, tx: UnboundedSend
             if delay_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
-            match fetch_hl_positions(&lane, &specs, &dex).await {
+            let (hl, lt) = tokio::join!(fetch_hl_positions(&lane, &specs, &dex), poll_lighter_once(&lane, &specs, &tx));
+            match hl {
                 Ok((ups, m, liqs, _)) => {
                     for u in ups {
                         send(&tx, GwMsg::Position(u));
@@ -771,7 +847,7 @@ fn nudge_positions(lane: Arc<Lane>, specs: Arc<Vec<PairSpec>>, tx: UnboundedSend
                 }
                 Err(e) => tracing::warn!("成交后校验 HL 持仓失败: {e:#}"),
             }
-            if let Err(e) = poll_lighter_once(&lane, &specs, &tx).await {
+            if let Err(e) = lt {
                 tracing::warn!("成交后校验 Lighter 持仓失败: {e:#}");
             }
         }
@@ -834,7 +910,7 @@ async fn hl_poll_loop(lane: Arc<Lane>, specs: Arc<Vec<PairSpec>>, tx: UnboundedS
     }
 }
 
-/// HL 私有 WS：`userFills`（挂单成交，带 tid）与 `orderUpdates`（挂出/撤销/拒绝）。断线自动重连，重连后对账。
+/// HL 私有 WS：`userFills`（逐笔成交，带 tid）与 `orderUpdates`（挂出/撤销/拒绝）。断线自动重连，重连后对账。
 async fn hl_private_loop(gw: LiveGateways, lane: Arc<Lane>, url: String) {
     let mut attempt = 0u32;
     loop {
@@ -859,8 +935,8 @@ async fn hl_private_session(gw: &LiveGateways, lane: &Lane, url: &str) -> Result
         w.send(Message::text(serde_json::json!({"method":"subscribe","subscription":{"type":ty,"user":user}}).to_string())).await?;
     }
     gw.health.hl_stream_up.store(true, Ordering::Relaxed);
-    // 断线期间可能漏掉成交或撤单回报：连上后对未结束的挂单补一次对账
-    gw.reconcile_open_makers(lane.id);
+    // 断线期间可能漏掉成交或撤单回报：连上后对未结束的 HL 订单补一次对账
+    gw.reconcile_open_hl_orders(lane.id);
     let mut ping = tokio::time::interval(Duration::from_secs(30));
     loop {
         tokio::select! {
@@ -898,7 +974,8 @@ async fn lighter_poll_loop(lane: Arc<Lane>, specs: Arc<Vec<PairSpec>>, tx: Unbou
     }
 }
 
-async fn lighter_private_loop(lane: Arc<Lane>, specs: Arc<Vec<PairSpec>>, tx: UnboundedSender<GwMsg>, url: String, health: Arc<GwHealth>, dex: String) {
+async fn lighter_private_loop(gw: LiveGateways, lane: Arc<Lane>, url: String) {
+    let (tx, health) = (&gw.tx, &gw.health);
     let mut attempt = 0u32;
     let mut alerted_at: Option<std::time::Instant> = None;
     // 成交跟踪器**跨重连保留**：它记着每笔订单已经报告过多少成交、有没有发过终态。
@@ -907,7 +984,7 @@ async fn lighter_private_loop(lane: Arc<Lane>, specs: Arc<Vec<PairSpec>>, tx: Un
     let mut tracker = FillTracker::default();
     loop {
         let started = std::time::Instant::now();
-        let res = lighter_private_session(&lane, &specs, &tx, &url, &health, &dex, &mut tracker).await;
+        let res = lighter_private_session(&gw, &lane, &url, &mut tracker).await;
         health.lighter_stream_up.store(false, Ordering::Relaxed);
         if let Err(e) = res {
             tracing::warn!("lane {} Lighter 私有流断开: {e:#}", lane.id.0);
@@ -926,7 +1003,8 @@ async fn lighter_private_loop(lane: Arc<Lane>, specs: Arc<Vec<PairSpec>>, tx: Un
     }
 }
 
-async fn lighter_private_session(lane: &Arc<Lane>, specs: &Arc<Vec<PairSpec>>, tx: &UnboundedSender<GwMsg>, url: &str, health: &GwHealth, dex: &str, tracker: &mut FillTracker) -> Result<()> {
+async fn lighter_private_session(gw: &LiveGateways, lane: &Arc<Lane>, url: &str, tracker: &mut FillTracker) -> Result<()> {
+    let (specs, tx, health, dex) = (&gw.specs, &gw.tx, &gw.health, &gw.dex);
     let deadline = now_wall_ms() / 1000 + 6 * 3600; // 令牌最长 8 小时，6 小时后主动重连刷新
     let token = lane.lt.lock().await.auth_token(lane.key_guard, deadline)?;
     let ws = tokio::time::timeout(Duration::from_secs(10), moi_venue_api::ws_connect(url)).await.map_err(|_| anyhow!("连接超时"))??;
@@ -952,7 +1030,11 @@ async fn lighter_private_session(lane: &Arc<Lane>, specs: &Arc<Vec<PairSpec>>, t
                 let now = now_wall_ms();
                 if ty.ends_with("account_all_orders") {
                     for u in parse_ws_orders(&v) {
-                        if u.client_order_index <= 0 { continue; } // 不是本程序下的单
+                        if u.client_order_index <= 0 { continue; }
+                        let cid = ClientId::from_lt(u.client_order_index as u64);
+                        let known = gw.orders.lock().get(&cid).is_some_and(|o| o.venue == Venue::Lighter
+                            && specs.get(o.pair as usize).is_some_and(|s| s.lighter.market_index == i64::from(u.market)));
+                        if !known { continue; } // 手工/其他程序也可能使用非零 client_order_index
                         let fee = specs.iter().find(|s| s.lighter.market_index == i64::from(u.market)).map_or(0.0, |s| s.fee_b_bp);
                         let mut filled = false;
                         for ev in tracker.on_update(&u, now, fee) {
@@ -1034,8 +1116,8 @@ pub async fn build(cfg: GatewayBuild) -> Result<BuiltGateway> {
         Some(n) => gw.setup_leverage(n).await,
         None => vec![],
     };
-    if gw.specs.iter().any(|s| s.enabled && s.asset_id >= 100_000) && !leverage_errors.is_empty() {
-        return Err(anyhow!("HIP-3 全仓杠杆设置失败，拒绝启动：{}", leverage_errors.join("；")));
+    if !leverage_errors.is_empty() {
+        return Err(anyhow!("交易所杠杆设置失败，拒绝启动：{}", leverage_errors.join("；")));
     }
     let health = gw.health.clone();
     let tasks = gw.spawn_private(cfg.hl_poll, &cfg.lt_ws, &cfg.hl_ws);

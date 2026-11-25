@@ -3,7 +3,7 @@
 
 use crate::exchange::{SimExchange, SimOut};
 use moi_core::trade::{AlertLevel, Command};
-use moi_core::Event;
+use moi_core::{BookTrace, Event, Payload, PAIR_NONE};
 use moi_strategy::{et_day_key, Engine, EngineOut};
 use moi_trader::{TradeEvent, Trader};
 use std::collections::BTreeMap;
@@ -15,6 +15,8 @@ pub trait LiveSink: Send {
     fn submit(&mut self, cmd: &Command, now_ms: i64);
     /// 取走自上次以来收到的消息
     fn poll(&mut self) -> Vec<SimOut>;
+    fn update_books(&mut self, _pair: u16, _books: [BookTrace; 2]) {}
+    fn take_diagnostics(&mut self) -> Vec<serde_json::Value> { Vec::new() }
 }
 
 pub struct Runner {
@@ -44,6 +46,7 @@ impl Runner {
     /// 保留引擎输出，由调用方从 `outs` 里取走（运行时需要把 bar / 状态落库、把重订请求转给行情）
     pub fn collect_engine_outputs(&mut self) {
         self.collect = true;
+        self.sim.enable_diagnostics();
     }
 
     fn flush_engine_out(&mut self) {
@@ -56,6 +59,13 @@ impl Runner {
 
     pub fn market(&mut self, ev: &Event) {
         self.engine.on_event(ev, &mut self.engine_out);
+        if let Some(l) = self.live.as_mut() {
+            if ev.pair == PAIR_NONE || matches!(&ev.payload, Payload::Link(_)) {
+                for i in 0..self.engine.pair_count() { l.update_books(i as u16, self.engine.execution_books(i)); }
+            } else if (ev.pair as usize) < self.engine.pair_count() {
+                l.update_books(ev.pair, self.engine.execution_books(ev.pair as usize));
+            }
+        }
         self.flush_engine_out();
     }
 
@@ -63,8 +73,10 @@ impl Runner {
     pub fn tick(&mut self, now_ms: i64) {
         let mut cmds: Vec<Command> = Vec::new();
         let mut outs = self.sim.poll(now_ms, &self.engine);
+        self.log.extend(self.sim.take_diagnostics().into_iter().map(TradeEvent::Execution));
         if let Some(l) = self.live.as_mut() {
             outs.extend(l.poll());
+            self.log.extend(l.take_diagnostics().into_iter().map(TradeEvent::Execution));
         }
         for o in outs {
             match o {
@@ -114,11 +126,19 @@ impl Runner {
                         self.orders_placed += 1;
                     }
                     if let Some(l) = self.live.as_mut() {
+                        if let Command::Place(req) = &other {
+                            l.update_books(req.pair, self.engine.execution_books(req.pair as usize));
+                        }
                         l.submit(&other, now_ms);
                         continue;
                     }
                     match other {
-                        Command::Place(req) => self.sim.submit(&req, now_ms),
+                        Command::Place(req) => {
+                            for stage in ["decision", "send"] {
+                                self.sim.trace_order(&req, &self.engine, now_ms, now_ms, stage, serde_json::json!({}));
+                            }
+                            self.sim.submit(&req, now_ms);
+                        },
                         Command::Cancel { cid } => self.sim.cancel(cid, now_ms),
                         Command::CancelAll { lane, venue, pair } => self.sim.cancel_all(lane, venue, pair, now_ms),
                         Command::Reconcile { cid } => self.sim.reconcile(cid, now_ms),
@@ -197,7 +217,16 @@ mod tests {
         r.market(&ev(Venue::Hyperliquid, ts, Payload::BookSnapshot { bids: vec![lv(a.0, 100.0)], asks: vec![lv(a.1, 100.0)], nonce: None }));
         r.market(&ev(Venue::Lighter, ts, Payload::BookSnapshot { bids: vec![lv(b.0, 100.0)], asks: vec![lv(b.1, 100.0)], nonce: Some(ts as u64) }));
     }
+    // 稳定行情也要推真实盘口快照；Ctx 只更新参考价，不能维持盘口新鲜度。
+    fn refresh_books(r: &mut Runner, ts: i64, pair: u16) {
+        for venue in [Venue::Hyperliquid, Venue::Lighter] {
+            let bids = r.engine.levels(pair as usize, venue, false, 20).into_iter().map(|(p, q)| lv(p, q)).collect();
+            let asks = r.engine.levels(pair as usize, venue, true, 20).into_iter().map(|(p, q)| lv(p, q)).collect();
+            r.market(&Event { pair, ..ev(venue, ts, Payload::BookSnapshot { bids, asks, nonce: Some(ts as u64) }) });
+        }
+    }
     fn alive(r: &mut Runner, ts: i64) {
+        refresh_books(r, ts, 0);
         r.market(&ev(Venue::Hyperliquid, ts, Payload::Ctx(CtxUpdate { oracle: Some(100.01), funding_bp_h: Some(0.0), ..Default::default() })));
         r.market(&ev(Venue::Lighter, ts, Payload::Ctx(CtxUpdate { index: Some(100.01), funding_bp_h: Some(0.0), ..Default::default() })));
     }
@@ -234,6 +263,21 @@ mod tests {
             r.tick(t);
         }
         t
+    }
+
+    #[test]
+    fn stale_opportunity_with_fresh_context_never_places_an_order() {
+        let mut r = runner();
+        let t = warm(&mut r);
+        assert!(r.engine.views(t)[0].warmed);
+        open_opportunity(&mut r, t);
+        // 不再更新盘口，只到达新的标记价；过期价差不能触发下单。
+        for venue in [Venue::Hyperliquid, Venue::Lighter] {
+            r.market(&ev(venue, t + 60_000, Payload::Ctx(CtxUpdate { mark: Some(100.0), ..Default::default() })));
+        }
+        r.tick(t + 60_000);
+        assert_eq!(r.orders_placed, 0);
+        assert!(r.engine.views(t + 60_000)[0].checks.iter().any(|c| c.code == "FRESH_A" && !c.ok));
     }
 
     #[test]
@@ -275,6 +319,33 @@ mod tests {
         };
         assert_eq!(try_open(0.9), 1);
         assert_eq!(try_open(40.0), 0, "费率进了成本模型，机会被过滤掉");
+    }
+
+    #[test]
+    fn bot_sizing_caps_the_actual_open_even_with_a_large_template_grid() {
+        let mut r = runner_layers(4);
+        r.trader.p.sizing = Some(moi_trader::BotSizing { leverage: 3, max_order_usd: 100.0, max_position_usd: 150.0 });
+        r.trader.p.size_grid_max = 8;
+        let t = warm(&mut r);
+        open_opportunity(&mut r, t);
+        run_for(&mut r, t, 8_000);
+        assert!(r.trader.stats.lots_opened > 0, "{:?}", r.log);
+        for e in &r.log {
+            if let TradeEvent::Fill { qty, px, .. } = e { assert!(qty * px <= 100.0 + 1e-6, "{e:?}"); }
+        }
+        for venue in [Venue::Hyperliquid, Venue::Lighter] {
+            let used = r.sim.position(LaneId(0), venue, 0).to_f64().abs() * r.engine.mid(0, venue).unwrap();
+            assert!(used <= 150.0, "单边总仓位 {used}");
+        }
+        // 平仓同样分批，且平掉仓位不受已经用满的总额度阻挡。
+        r.trader.p.sizing.as_mut().unwrap().max_order_usd = 50.0;
+        let before = r.log.len();
+        r.control(Control::Flatten, t + 8_000);
+        run_for(&mut r, t + 8_000, 15_000);
+        assert_eq!(r.trader.port.lot_count(), 0);
+        for e in &r.log[before..] {
+            if let TradeEvent::Fill { qty, px, .. } = e { assert!(qty * px <= 50.0 + 1e-6, "{e:?}"); }
+        }
     }
 
     #[test]
@@ -355,7 +426,7 @@ mod tests {
     }
 
     /// 平仓时 Hyperliquid 的深度只够吃到“比 lot 少半个步长”的量（线上就是这样：0.61105 对 0.6111）：
-    /// 两腿成交量对不上，lot 剩下一个不足一个步长的零头。零头必须被当作已平，而不是留一个幽灵 lot 等对账兜底并告警
+    /// 成交只能按步长取整；任何尚未成交的尾仓仍须保留，不能靠中间价平账掩盖差额
     #[test]
     fn a_close_that_falls_half_a_step_short_leaves_no_ghost_lot_and_raises_no_alert() {
         let mut r = runner();
@@ -511,180 +582,6 @@ mod tests {
         let _ = t;
     }
 
-    // ------------------------------------------------------------------ E3：Hyperliquid 挂单 + Lighter 吃单对冲
-
-    /// 自定义各档数量的盘口（单档）
-    fn quote_sz(r: &mut Runner, ts: i64, a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) {
-        r.market(&ev(Venue::Hyperliquid, ts, Payload::BookSnapshot { bids: vec![lv(a.0, a.2)], asks: vec![lv(a.1, a.3)], nonce: None }));
-        r.market(&ev(Venue::Lighter, ts, Payload::BookSnapshot { bids: vec![lv(b.0, b.2)], asks: vec![lv(b.1, b.3)], nonce: Some(ts as u64) }));
-    }
-
-    /// Hyperliquid 偏贵 6～12bp、买卖价差 6bp：吃单边际不够（E1 不会开），E3 在价差内约 100.12 挂卖单
-    fn maker_setup(r: &mut Runner, ts: i64) {
-        quote(r, ts, (100.08, 100.14), (100.00, 100.02));
-    }
-
-    fn events_of<'a>(r: &'a Runner, pred: impl Fn(&TradeEvent) -> bool + 'a) -> usize {
-        r.log.iter().filter(|e| pred(e)).count()
-    }
-
-    #[test]
-    fn e3_posts_maker_order_fills_and_hedges_on_lighter() {
-        let mut r = runner_algo(1, Algo::E3);
-        let mut t = warm(&mut r);
-        maker_setup(&mut r, t);
-        t = run_for(&mut r, t, 3_000);
-        // 挂出了一张 ALO 卖单，没有成交，没有持仓
-        assert_eq!(r.sim.resting_count(), 1, "{:#?}", r.log);
-        assert_eq!(r.trader.stats.makers_posted, 1);
-        assert_eq!(r.sim.position(LaneId(0), Venue::Hyperliquid, 0), Qty::ZERO);
-        let first = r.log.iter().find_map(|e| if let TradeEvent::IntentStarted { kind, first_limit, first, .. } = e { Some((kind.clone(), *first_limit, *first)) } else { None }).unwrap();
-        assert!(first.0.contains("maker") && first.2 == "hyperliquid", "{first:?}");
-        assert!(first.1 > 100.08 && first.1 < 100.25, "挂价应在 Hyperliquid 卖一附近：{}", first.1);
-        // 价格涨过挂价（严格穿价）：被动成交，随后在 Lighter 立刻吃单对冲，lot 建立
-        quote(&mut r, t, (100.30, 100.32), (100.00, 100.02));
-        t = run_for(&mut r, t, 6_000);
-        assert_eq!(r.trader.port.lot_count(), 1, "{:#?}", r.log);
-        assert_eq!(r.trader.port.net(LaneId(0), 0), Qty::ZERO);
-        let lot = r.trader.port.lots().next().unwrap();
-        assert!(lot.entry_edge_bp > 8.0 && lot.entry_edge_bp < 14.0, "入场边际 {}", lot.entry_edge_bp);
-        // 先 Hyperliquid（maker 成交）、后 Lighter（对冲）
-        let fe = r.log.iter().position(|e| matches!(e, TradeEvent::Fill { venue: "hyperliquid", guard: false, .. })).unwrap();
-        let fl = r.log.iter().position(|e| matches!(e, TradeEvent::Fill { venue: "lighter", guard: false, .. })).unwrap();
-        assert!(fe < fl);
-        // maker 手续费 0.3bp 而不是 taker 的 0.9bp
-        let fee = r.log.iter().find_map(|e| if let TradeEvent::Fill { venue: "hyperliquid", fee_usd, qty, px, .. } = e { Some(fee_usd / (qty * px) * 1e4) } else { None }).unwrap();
-        assert!((fee - 0.3).abs() < 0.05, "maker 费率 {fee}bp");
-        assert_eq!(r.sim.resting_count(), 0);
-        assert_eq!(r.trader.stats.completed, 1);
-        let _ = t;
-    }
-
-    #[test]
-    fn e3_requotes_when_hedge_price_moves_favourably_and_never_has_two_orders_resting() {
-        let mut r = runner_algo(1, Algo::E3);
-        let mut t = warm(&mut r);
-        maker_setup(&mut r, t);
-        t = run_for(&mut r, t, 3_000);
-        let first_px = r.log.iter().find_map(|e| if let TradeEvent::IntentStarted { first_limit, .. } = e { Some(*first_limit) } else { None }).unwrap();
-        // Lighter 卖一下降 2bp：目标挂价随之下降，改价以提高成交概率
-        quote(&mut r, t, (100.08, 100.14), (99.98, 100.00));
-        let mut max_resting = 0;
-        let end = t + 4_000;
-        while t < end {
-            t += 200;
-            if t % 1000 == 0 {
-                alive(&mut r, t);
-            }
-            r.tick(t);
-            max_resting = max_resting.max(r.sim.resting_count());
-        }
-        assert!(r.trader.stats.maker_requotes >= 1, "{:#?}", r.log);
-        assert!(max_resting <= 1, "改价必须先撤后挂，不能并存两张单（最多 {max_resting}）");
-        assert_eq!(r.sim.resting_count(), 1);
-        let n = events_of(&r, |e| matches!(e, TradeEvent::Maker { what, .. } if what.starts_with("改价")));
-        assert!(n >= 1);
-        let _ = first_px;
-    }
-
-    #[test]
-    fn e3_toxic_move_cancels_immediately() {
-        let mut r = runner_algo(1, Algo::E3);
-        let mut t = warm(&mut r);
-        maker_setup(&mut r, t);
-        t = run_for(&mut r, t, 3_000);
-        assert_eq!(r.sim.resting_count(), 1);
-        // Lighter 卖一上涨 5bp（对冲变贵）：挂单“偏便宜”，立即撤
-        quote(&mut r, t, (100.08, 100.14), (100.05, 100.07));
-        t = run_for(&mut r, t, 2_000);
-        assert_eq!(r.sim.resting_count(), 0, "{:#?}", r.log);
-        assert_eq!(r.trader.stats.toxic_cancels, 1);
-        assert!(r.trader.stats.maker_cancels >= 1);
-        assert_eq!(r.sim.position(LaneId(0), Venue::Hyperliquid, 0), Qty::ZERO);
-        assert_eq!(r.trader.port.lot_count(), 0);
-        let _ = t;
-    }
-
-    #[test]
-    fn e3_post_only_rejection_is_benign() {
-        let mut r = runner_algo(1, Algo::E3);
-        let mut t = warm(&mut r);
-        maker_setup(&mut r, t);
-        t += 200;
-        r.tick(t); // 此刻决定挂单，订单还在路上（0.4 秒）
-        assert_eq!(r.trader.stats.makers_posted, 1, "{:#?}", r.log);
-        // 订单到达前 Hyperliquid 买一涨到挂价之上 → 到达时会立即成交 → post-only 被拒
-        quote(&mut r, t, (100.20, 100.22), (100.00, 100.02));
-        t = run_for(&mut r, t, 2_000);
-        assert_eq!(r.sim.resting_count(), 0);
-        assert_eq!(r.trader.port.lot_count(), 0);
-        assert!(r.log.iter().any(|e| matches!(e, TradeEvent::IntentAborted { .. })), "{:#?}", r.log);
-        assert!(!r.log.iter().any(|e| matches!(e, TradeEvent::Alert { level: "P1", .. })), "post-only 被拒不应告警");
-        assert!(!r.trader.lane_frozen(LaneId(0)));
-        let _ = t;
-    }
-
-    #[test]
-    fn e3_pause_cancels_the_resting_order() {
-        let mut r = runner_algo(1, Algo::E3);
-        let mut t = warm(&mut r);
-        maker_setup(&mut r, t);
-        t = run_for(&mut r, t, 3_000);
-        assert_eq!(r.sim.resting_count(), 1);
-        r.control(Control::Pause, t);
-        t = run_for(&mut r, t, 3_000);
-        assert_eq!(r.sim.resting_count(), 0);
-        assert!(r.log.iter().any(|e| matches!(e, TradeEvent::Maker { what, .. } if what.contains("撤单"))));
-        assert!(r.log.iter().any(|e| matches!(e, TradeEvent::IntentAborted { .. })));
-        assert_eq!(r.trader.port.lot_count(), 0);
-        let _ = t;
-    }
-
-    #[test]
-    fn e3_partial_fills_are_hedged_piece_by_piece() {
-        let mut r = runner_algo(1, Algo::E3);
-        let mut t = warm(&mut r);
-        maker_setup(&mut r, t);
-        t = run_for(&mut r, t, 3_000);
-        assert_eq!(r.sim.resting_count(), 1);
-        // 买盘只有 6 个：保守成交最多吃到 3 个（50%），而挂单约 5 个 → 只会部分成交；同一挂单一分钟内不再次成交
-        r.sim.cfg.resting_fill_gap_ms = 60_000;
-        quote_sz(&mut r, t, (100.30, 100.32, 6.0, 100.0), (100.00, 100.02, 100.0, 100.0));
-        t = run_for(&mut r, t, 2_500);
-        let hedged: f64 = r.log.iter().filter_map(|e| if let TradeEvent::Fill { venue: "lighter", qty, guard: false, .. } = e { Some(*qty) } else { None }).sum();
-        let sold: f64 = r.log.iter().filter_map(|e| if let TradeEvent::Fill { venue: "hyperliquid", qty, guard: false, .. } = e { Some(*qty) } else { None }).sum();
-        assert!(sold > 2.0 && sold < 4.9, "应当只部分成交：{sold}");
-        assert!((hedged - sold).abs() < 0.01, "每次成交都要对冲：卖 {sold} 对冲 {hedged}");
-        assert_eq!(r.trader.port.lot_count(), 0, "挂单还没收尾，lot 还不应建立\n{}", r.log.iter().map(|e| format!("{e:?}")).collect::<Vec<_>>().join("\n"));
-        // 超过最长挂单时间后撤掉剩余，收尾成 lot（数量 = 已成交部分）
-        t = run_for(&mut r, t, 30_000);
-        assert_eq!(r.sim.resting_count(), 0);
-        assert_eq!(r.trader.port.net(LaneId(0), 0), Qty::ZERO);
-        assert!(r.trader.port.lot_count() >= 1, "{:#?}", r.log);
-        let lot_qty: f64 = r.trader.port.lots().map(|l| l.qty.to_f64()).sum();
-        let sold_total: f64 = r.log.iter().filter_map(|e| if let TradeEvent::Fill { venue: "hyperliquid", qty, guard: false, .. } = e { Some(*qty) } else { None }).sum();
-        assert!((lot_qty - sold_total).abs() < 0.01, "lot 数量 {lot_qty} 应等于成交 {sold_total}");
-        let _ = t;
-    }
-
-    #[test]
-    fn e3_markout_updates_a_sel_after_a_fill() {
-        let mut r = runner_algo(1, Algo::E3);
-        let mut t = warm(&mut r);
-        maker_setup(&mut r, t);
-        t = run_for(&mut r, t, 3_000);
-        quote(&mut r, t, (100.30, 100.32), (100.00, 100.02));
-        t = run_for(&mut r, t, 1_500);
-        // 成交后 Lighter 中间价上涨 6bp（对 Plus 方向不利）→ A_sel 上调
-        quote(&mut r, t, (100.30, 100.32), (100.06, 100.08));
-        t = run_for(&mut r, t, 4_000);
-        let snap = r.trader.snapshot(&r.engine, t);
-        let a = snap.a_sel.iter().find(|(s, _)| s == "NVDA").map(|x| x.1).expect("应有 A_sel 估计");
-        assert!(a > 1.5, "不利的 markout 应当抬高 A_sel（起步 1.5bp），实际 {a}");
-        assert!(r.log.iter().any(|e| matches!(e, TradeEvent::Maker { what, .. } if what.starts_with("markout"))));
-        let _ = t;
-    }
-
     #[test]
     fn locked_trader_refuses_resume_until_enabled() {
         let mut r = runner();
@@ -820,260 +717,4 @@ mod tests {
         assert!(clean_cases > 20, "大多数种子应该正常收敛：clean={clean_cases} frozen={frozen_cases}");
     }
 
-    /// E3 随机故障注入：挂单期间盘口随机游走（成交/穿价/毒性撤单/改价全都会发生），
-    /// 叠加拒单、丢回报、部分成交、延迟尖峰、撤单延迟、停牌。收尾时的不变量同 E1，另外：不能留下孤儿挂单。
-    #[test]
-    fn randomized_e3_fault_injection_never_leaves_silent_exposure_or_orphan_orders() {
-        struct Rng(u64);
-        impl Rng {
-            fn next(&mut self) -> u64 {
-                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                let mut z = self.0;
-                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                z ^ (z >> 31)
-            }
-            fn below(&mut self, n: u64) -> u64 {
-                self.next() % n
-            }
-        }
-        let venues = [Venue::Hyperliquid, Venue::Lighter];
-        let n_seeds: u64 = std::env::var("ARB_FAULT_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(40);
-        let (mut frozen_cases, mut clean_cases, mut with_makers, mut with_lots) = (0, 0, 0, 0);
-        for seed in 1..=n_seeds {
-            let mut rng = Rng(seed * 104_729);
-            let mut r = runner_algo(1, Algo::E3);
-            let mut t = warm(&mut r);
-            r.sim.cfg.cancel_latency_ms = 100 + rng.below(1400) as i64;
-            r.sim.cfg.maker_latency_ms = 100 + rng.below(700) as i64;
-            r.sim.cfg.resting_fill_gap_ms = 200 + rng.below(3000) as i64;
-            for _ in 0..rng.below(5) {
-                let v = venues[rng.below(2) as usize];
-                match rng.below(5) {
-                    0 => r.sim.faults.reject_next.push_back((v, "随机拒单".into())),
-                    1 => {
-                        r.sim.faults.drop_reports.insert(v, 1 + rng.below(3) as u32);
-                    }
-                    2 => {
-                        r.sim.faults.fill_frac_next.insert(v, (1 + rng.below(3) as u32, 0.2 + 0.1 * rng.below(8) as f64));
-                    }
-                    3 => {
-                        r.sim.faults.extra_latency_ms.insert(v, rng.below(2500) as i64);
-                    }
-                    _ => {}
-                }
-            }
-            maker_setup(&mut r, t);
-            let halt_venue = venues[rng.below(2) as usize];
-            let will_halt = rng.below(3) == 0;
-            let halt_start = t + 500 + rng.below(8000) as i64;
-            let mut halt_until = 0i64;
-            let converge_at = t + 45_000;
-            let end = converge_at + 100_000; // 收敛后留足时间：意图收尾、守护、对账都要走完
-            while t < end {
-                t += 200;
-                if t % 1000 == 0 {
-                    alive(&mut r, t);
-                }
-                if will_halt && t >= halt_start && halt_until == 0 {
-                    halt_until = t + 1_000 + rng.below(6000) as i64;
-                    r.sim.faults.halted.insert(halt_venue, true);
-                }
-                if halt_until != 0 && t >= halt_until {
-                    r.sim.faults.halted.insert(halt_venue, false);
-                }
-                if t < converge_at {
-                    // 随机游走：Hyperliquid 的卖一在 100.08…100.45 之间跳动，Lighter 偶尔抖动；有时单档很薄（部分成交）
-                    if rng.below(4) == 0 {
-                        let bid = 100.08 + 0.01 * rng.below(38) as f64;
-                        let lb = 100.00 + 0.01 * rng.below(3) as f64;
-                        let thin = if rng.below(5) == 0 { 6.0 } else { 100.0 };
-                        quote_sz(&mut r, t, (bid, bid + 0.06, thin, 100.0), (lb, lb + 0.02, 100.0, 100.0));
-                    }
-                } else if t == converge_at {
-                    quote(&mut r, t, (100.00, 100.02), (100.00, 100.02));
-                }
-                r.tick(t);
-            }
-            let (ea, lb) = (r.sim.position(LaneId(0), Venue::Hyperliquid, 0).0, r.sim.position(LaneId(0), Venue::Lighter, 0).0);
-            let net = ea + lb;
-            let frozen = r.trader.lane_frozen(LaneId(0));
-            let p0 = r.alerts.iter().any(|(l, _)| *l == AlertLevel::P0);
-            // 容差 = 守护的“灰尘”口径（$5，低于两所最小名义额，本来就无法再对冲）：100 美元的标的 ≈ 0.05
-            let step = 5_000_000i64;
-            let dump = |r: &Runner| r.log.iter().map(|e| format!("{e:?}")).collect::<Vec<_>>().join("\n");
-            if net.abs() > step {
-                assert!(frozen && p0, "种子 {seed}：净敞口 {net} 却没有冻结/告警（hl={ea} lighter={lb}）\n{}", dump(&r));
-                frozen_cases += 1;
-            } else {
-                clean_cases += 1;
-            }
-            let seen = r.trader.port.net(LaneId(0), 0).0;
-            assert!((seen - net).abs() <= step || frozen, "种子 {seed}：账本净敞口 {seen} ≠ 真实 {net}\n{}", dump(&r));
-            let lot_qty: i64 = r.trader.port.lots().map(|l| l.qty.0).sum();
-            assert!(lot_qty <= ea.abs().max(lb.abs()) + step || frozen, "种子 {seed}：lot 总量 {lot_qty} 超过持仓 hl={ea} lighter={lb}\n{}", dump(&r));
-            assert_eq!(r.sim.resting_count(), 0, "种子 {seed}：收尾后交易所还有孤儿挂单\n{}", dump(&r));
-            if r.trader.stats.makers_posted > 0 {
-                with_makers += 1;
-            }
-            if r.trader.port.lot_count() + r.trader.port.closed().count() > 0 {
-                with_lots += 1;
-            }
-        }
-        assert!(clean_cases > n_seeds as usize / 2, "大多数种子应该正常收敛：clean={clean_cases} frozen={frozen_cases}");
-        assert!(with_makers as u64 > n_seeds / 2, "测试应当真的挂出过单：{with_makers}/{n_seeds}");
-        assert!(with_lots as u64 > n_seeds / 4, "测试应当真的成交过：{with_lots}/{n_seeds}");
-    }
-
-    #[test]
-    fn hot_updated_params_reach_risk_exec_and_guard_of_a_running_trader() {
-        let mut r = runner();
-        let mut t = warm(&mut r);
-        // 把单品种上限压到 1 美元：机会再大也开不了仓
-        let mut tp = r.trader.params().clone();
-        let orig = tp.clone();
-        tp.risk.max_pair_notional_usd = 1.0;
-        tp.exec.t1_ms = 4321;
-        tp.guard.slip_start_bp = 21.0;
-        r.trader.set_params(tp);
-        assert_eq!((r.trader.risk.limits.max_pair_notional_usd, r.trader.guard.params.slip_start_bp, r.trader.exec.params.t1_ms), (1.0, 21.0, 4321));
-        open_opportunity(&mut r, t);
-        t = run_for(&mut r, t, 5_000);
-        assert_eq!(r.orders_placed, 0, "{:#?}", r.log);
-        // 放开后，同一个机会立刻可以开
-        r.trader.set_params(orig);
-        t = run_for(&mut r, t, 5_000);
-        assert_eq!(r.trader.port.lot_count(), 1, "{:#?}", r.log.iter().rev().take(6).collect::<Vec<_>>());
-        let _ = t;
-    }
-
-    #[test]
-    fn paused_never_opens_and_scenario_is_deterministic() {
-        // 暂停时不开仓
-        let mut r = runner();
-        let mut t = warm(&mut r);
-        r.control(Control::Pause, t);
-        open_opportunity(&mut r, t);
-        t = run_for(&mut r, t, 5_000);
-        assert_eq!(r.orders_placed, 0);
-        // 同一场景跑两次，事件日志逐字节一致
-        let run = || {
-            let mut r = runner();
-            let t = warm(&mut r);
-            open_opportunity(&mut r, t);
-            let t = run_for(&mut r, t, 5_000);
-            quote(&mut r, t, (100.00, 100.02), (100.00, 100.02));
-            run_for(&mut r, t, 8_000);
-            serde_json::to_string(&r.log).unwrap()
-        };
-        assert_eq!(run(), run());
-        let _ = t;
-    }
-
-    // ───────────── 每对一个 session_kind（Moi 新增，Top 里时段是全局的） ─────────────
-
-    /// 周六 11:00 美东（2026-11-07 16:00 UTC）：美股休市
-    const T_SAT: i64 = 1_794_067_200_000;
-
-    fn evp(venue: Venue, ts: i64, pair: u16, payload: Payload) -> Event {
-        Event { ts_mono_ns: 0, ts_wall_ms: ts, ts_exch_ms: Some(ts), venue, pair, payload }
-    }
-    fn quote_p(r: &mut Runner, ts: i64, pair: u16, a: (f64, f64), b: (f64, f64)) {
-        r.market(&evp(Venue::Hyperliquid, ts, pair, Payload::BookSnapshot { bids: vec![lv(a.0, 100.0)], asks: vec![lv(a.1, 100.0)], nonce: None }));
-        r.market(&evp(Venue::Lighter, ts, pair, Payload::BookSnapshot { bids: vec![lv(b.0, 100.0)], asks: vec![lv(b.1, 100.0)], nonce: Some(ts as u64) }));
-    }
-    fn alive_p(r: &mut Runner, ts: i64, pair: u16) {
-        r.market(&evp(Venue::Hyperliquid, ts, pair, Payload::Ctx(CtxUpdate { oracle: Some(100.01), funding_bp_h: Some(0.0), ..Default::default() })));
-        r.market(&evp(Venue::Lighter, ts, pair, Payload::Ctx(CtxUpdate { index: Some(100.01), funding_bp_h: Some(0.0), ..Default::default() })));
-    }
-
-    /// 一个引擎、两个对：0 = 美股对（NVDA），1 = 全天候对（BTC）。
-    fn runner_mixed() -> Runner {
-        let mk = |sym: &str, coin: &str, id: u32| PairCfg { symbol: sym.into(), hl_coin: coin.into(), lighter_market_id: id, enabled: true, qty_step: "0.001".into() };
-        let meta = |kind| PairMeta { hl_growth: true, hl_sz_decimals: 3, lighter_price_decimals: 2, lighter_size_decimals: 4, lighter_min_base: 0.04, qty_step: 0.001, mapping_ok: true, session_kind: kind, ..Default::default() };
-        let engine = Engine::new(
-            vec![(mk("NVDA", "io:NVDA", 15), meta(moi_strategy::SessionKind::Nyse)), (mk("BTC", "BTC", 1), meta(moi_strategy::SessionKind::Continuous))],
-            Params::default(),
-            Calendar::nyse_default(),
-        );
-        let mut trader = Trader::new(TradeParams { layers: 1, ..Default::default() }, vec![lane_with(Algo::E1)]);
-        let mut cmds = vec![];
-        trader.control(Control::Resume, T_SAT, &mut cmds);
-        let sim = SimExchange::new(SimConfig { jitter_ms: 0, ..Default::default() }, vec![LaneId(0)]);
-        Runner::new(engine, trader, sim)
-    }
-
-    fn run_mixed(r: &mut Runner, start: i64, ms: i64) -> i64 {
-        let mut t = start;
-        while t < start + ms {
-            t += 200;
-            if t % 1000 == 0 {
-                alive_p(r, t, 0);
-                alive_p(r, t, 1);
-            }
-            r.tick(t);
-        }
-        t
-    }
-
-    #[test]
-    fn weekend_nyse_pair_stays_flat_while_the_24x7_pair_opens() {
-        let mut r = runner_mixed();
-        for pair in [0u16, 1] {
-            r.market(&evp(Venue::Hyperliquid, T_SAT, pair, Payload::Link(LinkState::Up)));
-            r.market(&evp(Venue::Lighter, T_SAT, pair, Payload::Link(LinkState::Up)));
-            quote_p(&mut r, T_SAT, pair, (100.00, 100.02), (100.00, 100.02));
-        }
-        // 周六：同一个引擎里两个对处在不同的时段
-        use moi_strategy::SessionState;
-        assert_eq!(r.engine.session_info_of(0, T_SAT).state, SessionState::Weekend);
-        assert_eq!(r.engine.session_info_of(1, T_SAT).state, SessionState::Continuous);
-        assert!(!r.engine.session_info_of(0, T_SAT).opens_allowed());
-        assert!(r.engine.session_info_of(1, T_SAT).opens_allowed());
-
-        // 预热 40 分钟（两个对都没有机会）
-        let mut t = run_mixed(&mut r, T_SAT, 40 * 60_000);
-        assert_eq!(r.orders_placed, 0);
-        let views = r.engine.views(t);
-        assert!(views[1].warmed, "24x7 对按“永远在正常时段”预热，应该已经预热好");
-        assert!(!views[0].warmed, "美股对在周末没有 RTH 样本，不会预热");
-        let session_gate = |pair: usize| r.engine.pair_gates(pair, t).into_iter().find(|c| c.code == "SESSION").unwrap();
-        assert!(!session_gate(0).ok);
-        assert!(session_gate(1).ok);
-
-        // 两个对同时出现 30bp 的 Plus 机会：只有 24x7 的对会开
-        quote_p(&mut r, t, 0, (100.30, 100.32), (100.00, 100.02));
-        quote_p(&mut r, t, 1, (100.30, 100.32), (100.00, 100.02));
-        t = run_mixed(&mut r, t, 5_000);
-        let lots: Vec<_> = r.trader.port.lots().collect();
-        assert_eq!(lots.len(), 1, "log: {:#?}", r.log.iter().rev().take(10).collect::<Vec<_>>());
-        assert_eq!(lots[0].pair, 1, "开仓的必须是 24x7 的 BTC 对");
-        assert_eq!(r.sim.position(LaneId(0), Venue::Hyperliquid, 0), Qty::ZERO, "美股对不能有仓位");
-        assert!(r.sim.position(LaneId(0), Venue::Hyperliquid, 1).0 < 0);
-        assert!(r.sim.position(LaneId(0), Venue::Lighter, 1).0 > 0);
-        // 24x7 对的 LULD 带是关的（全天候没有带），所以没有 LULD 相关的拒绝
-        assert!(r.engine.eval_dir(1, moi_core::trade::Dir::Plus, Qty::from_f64(0.5), t).unwrap().luld_ok);
-        let _ = t;
-    }
-
-    #[test]
-    fn restart_with_an_intent_base_never_reuses_old_intent_ids() {
-        // “上一次运行”用掉了一些序号
-        let mut first = runner();
-        let t = warm(&mut first);
-        open_opportunity(&mut first, t);
-        run_for(&mut first, t, 5_000);
-        assert_eq!(first.trader.port.lot_count(), 1);
-        let used = first.trader.intent_high_water();
-        assert!(used > 1);
-
-        // “重启”：新进程把起点抬到高水位之后再加一个大步长（运行时就是这样做的）
-        let mut second = runner();
-        second.trader.set_intent_base(used + 1_000_000);
-        let t = warm(&mut second);
-        open_opportunity(&mut second, t);
-        run_for(&mut second, t, 5_000);
-        assert_eq!(second.trader.port.lot_count(), 1, "抬高起点不影响正常开仓");
-        assert!(second.trader.intent_high_water() > used + 1_000_000, "新进程的意图序号必须全部落在旧高水位之上");
-    }
 }

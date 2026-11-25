@@ -82,7 +82,6 @@ function PreviewTable({ strategyId, pairIds, cfg, paper, liveAccounts, botId }: 
   return (
     <div className="hf-preview">
       {Number(cfg.leverage) > data.global_max_leg_leverage && <div className="callout callout-warn">设置的杠杆高于全局风控的每腿杠杆上限 {fmt(data.global_max_leg_leverage, 1)}x；实际名义额会被钳住。要提高上限，请先调整全局风控。</div>}
-      {data.probation && <div className="callout callout-info">实盘试用期生效：每腿金额会先被试用期上限钳住。</div>}
       <div className="tbl-wrap">
         <table className="tbl tbl-sm">
           <thead>
@@ -125,7 +124,7 @@ function PreviewTable({ strategyId, pairIds, cfg, paper, liveAccounts, botId }: 
 }
 
 /** 跨所对冲的配置：持有 / 等待时间范围、杠杆、爆仓距离阈值、每腿最大名义额，加上按标的的预览 */
-export function HedgeFields({ value, onChange, strategyId, pairIds, paper, liveAccounts, botId }: { value: HedgeText; onChange: (next: HedgeText) => void; strategyId: number | null; pairIds: number[]; paper?: PaperCfg; liveAccounts?: { hl: string; lt: string }; botId?: number }) {
+export function HedgeFields({ value, onChange, strategyId, pairIds, paper, liveAccounts, botId, sizingManaged = false }: { sizingManaged?: boolean; value: HedgeText; onChange: (next: HedgeText) => void; strategyId: number | null; pairIds: number[]; paper?: PaperCfg; liveAccounts?: { hl: string; lt: string }; botId?: number }) {
   const set = (k: keyof HedgeText) => (v: string) => onChange({ ...value, [k]: v });
   const range = (label: string, a: keyof HedgeText, b: keyof HedgeText, hint: string) => (
     <Field label={label} hint={hint}>
@@ -155,9 +154,9 @@ export function HedgeFields({ value, onChange, strategyId, pairIds, paper, liveA
       <div className="bf-grid">
         {range('每轮持有', 'hold_min_minutes', 'hold_max_minutes', '每轮在这个范围里随机；下一次资金费结算有利且快到整点时会推迟一次')}
         {range('平仓后等待', 'wait_min_minutes', 'wait_max_minutes', '每轮随机，等完再开下一轮')}
-        {one('杠杆', 'leverage', '倍', '不设上限，但每个标的会被交易所上限和爆仓阈值往下钳（见下表）')}
+        {!sizingManaged && one('杠杆', 'leverage', '倍', '不设上限，但每个标的会被交易所上限和爆仓阈值往下钳（见下表）')}
         {one('爆仓距离阈值', 'liq_threshold_pct', '%', '某条腿离爆仓低于它就两腿等比减仓；低于一半就整轮平掉')}
-        {one('每腿最大名义额（必填）', 'max_leg_usd', '美元', '实际还受两所可用余额、爆仓距离和全局风控限制，取最小')}
+        {!sizingManaged && one('每腿最大名义额（必填）', 'max_leg_usd', '美元', '实际还受两所可用余额、爆仓距离和全局风控限制，取最小')}
       </div>
       {problem && <div className="callout callout-warn">{problem}</div>}
       <PreviewTable strategyId={strategyId} pairIds={pairIds} cfg={value} paper={paper} liveAccounts={liveAccounts} botId={botId} />

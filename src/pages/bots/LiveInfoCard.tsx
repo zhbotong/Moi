@@ -8,29 +8,11 @@ import type { Bot } from './types';
 
 const TIER = { standard: 'Standard', plus: 'Plus', premium: 'Premium' } as const;
 
-/** 实盘 Bot 的详情卡：试用期、网关状态、做过的钳制、启动对账的问题、实盘配置 */
+/** 实盘 Bot 的详情卡：网关状态、做过的钳制、启动对账的问题、实盘配置 */
 export function LiveInfoCard({ bot, onChanged }: { bot: Bot; onChanged: () => Promise<void> | void }) {
   const l = bot.live;
   if (bot.mode !== 'live' || !l) return null;
-  const p = l.probation;
   const st = l.status;
-
-  const clear = async () => {
-    const ok = await confirm({
-      title: '解除试用期？',
-      description: '之后层数和单笔名义额由策略模板决定（不再钳到 1 层 / 小额）。下次启动生效。这是一个带审计的显式操作。',
-      confirmText: '解除试用期',
-      danger: true,
-    });
-    if (!ok) return;
-    try {
-      await api.post(`/api/bots/${bot.id}/live/clear-probation`, { confirm: true });
-      toast.success('试用期已解除，下次启动生效');
-    } catch (e) {
-      toast.error({ title: '没能解除', description: errorMessage(e) });
-    }
-    await onChanged();
-  };
 
   const forget = async () => {
     const ok = await confirm({
@@ -52,28 +34,6 @@ export function LiveInfoCard({ bot, onChanged }: { bot: Bot; onChanged: () => Pr
   return (
     <Card title="实盘" extra={<Badge tone="bad">LIVE</Badge>}>
       <dl className="kv bd-kv">
-        <dt>试用期</dt>
-        <dd>
-          {p.active ? (
-            <>
-              <Badge tone="warn">试用中</Badge>　已完成 {p.round_trips} / {p.need_round_trips} 个实盘来回
-              {p.hours_live != null && <span className="muted">，实盘已运行 {p.hours_live.toFixed(1)} / {p.need_hours} 小时</span>}
-              <div className="muted lc-note">试用期内层数钳到 1、单笔名义额钳到小额。满 {p.need_round_trips} 个来回或 {p.need_hours} 小时后才可以解除。</div>
-              <div className="lc-btn">
-                <Button size="sm" disabled={!p.can_clear || bot.state === 'running'} onClick={() => void clear()}>
-                  解除试用期
-                </Button>
-              </div>
-            </>
-          ) : !p.required ? (
-            <>
-              <Badge tone="warn">未启用</Badge>
-              <div className="muted lc-note">配置文件里 require_probation = false：层数和单笔名义额直接按策略模板跑，不会被钳到 1 层 / 小额（总名义额上限仍然生效）。</div>
-            </>
-          ) : (
-            <Badge tone="neutral">已解除</Badge>
-          )}
-        </dd>
         <dt>实盘配置</dt>
         <dd className="mono-sm">
           账户 #{l.config.hl_account_id}（HL）· #{l.config.lt_account_id}（Lighter · {TIER[l.config.lt_tier]}）· API key 开仓 #{l.config.key_open} / 守护 #{l.config.key_guard} · 杠杆 {l.config.leverage}×{bot.kind === 'hedge' ? '（每轮按标的设置，HIP-3 全仓）' : l.config.set_leverage ? '（主 dex 启动时设置；HIP-3 全仓）' : '（主 dex 不改；HIP-3 启动时设置全仓）'}
@@ -93,8 +53,6 @@ export function LiveInfoCard({ bot, onChanged }: { bot: Bot; onChanged: () => Pr
         )}
         <dt>首次实盘</dt>
         <dd>{l.config.live_since ? fmtTime(l.config.live_since) : <span className="muted">还没有</span>}</dd>
-        <dt>纸面履历</dt>
-        <dd>{l.paper_days == null ? <span className="muted">没有纸面运行记录</span> : `第一次纸面启动在 ${l.paper_days.toFixed(1)} 天前`}</dd>
         {st && (
           <>
             <dt>私有流</dt>

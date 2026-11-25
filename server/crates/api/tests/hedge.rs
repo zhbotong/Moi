@@ -87,8 +87,9 @@ async fn a_hedge_bot_can_be_configured_for_live_when_the_global_gate_is_open() {
     let (status, bot) = e.post("/api/bots", json!({"name":"实盘对冲", "strategy_id":strategy["id"], "mode":"live", "algo":"e1", "first_leg":"hyperliquid", "pairs":[{"pair_id":pair}], "hedge":hedge_cfg()})).await;
     assert_eq!(status, StatusCode::OK, "{bot}");
     assert_eq!((bot["mode"].as_str(), bot["kind"].as_str()), (Some("live"), Some("hedge")));
-    let (bad, _) = e.post("/api/bots", json!({"name":"错误算法", "strategy_id":strategy["id"], "mode":"paper", "algo":"e3", "pairs":[{"pair_id":pair}], "hedge":hedge_cfg()})).await;
-    assert_eq!(bad, StatusCode::UNPROCESSABLE_ENTITY);
+    let (bad, body) = e.post("/api/bots", json!({"name":"错误算法", "strategy_id":strategy["id"], "mode":"paper", "algo":"e3", "pairs":[{"pair_id":pair}], "hedge":hedge_cfg()})).await;
+    assert_eq!(bad, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "invalid_algo");
 }
 
 fn hedge_cfg() -> Value {

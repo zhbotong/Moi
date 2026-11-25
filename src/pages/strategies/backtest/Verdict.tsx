@@ -59,7 +59,6 @@ export function Verdict({ r, job }: { r: Report; job: JobDetail }) {
       note: `来自回测 #${job.id}（${job.strategy_name} v${job.strategy_version}）`,
       strategy_id: job.strategy_id,
       version: job.strategy_version,
-      algo: job.config.algo,
       pairs: job.config.pairs.map((p) => ({ pair_id: p.pair_id, kind: p.session_kind })),
       paper: job.config.paper,
       fromBacktest: job.id,
@@ -110,7 +109,7 @@ export function Verdict({ r, job }: { r: Report; job: JobDetail }) {
         r.trades > 0 && <p className="muted bd-foot">没有触发上面这些统计提醒——这不等于可以上实盘。</p>
       )}
       <p className="muted bd-foot">
-        这里<b>没有「能上实盘」的合格线</b>：样本要多长、回撤多大能接受，由你来定，上面的提醒只是帮你看样本够不够、有没有明显的坑。实盘前后端还要求纸面至少跑够规定的天数，而且实盘路径从未在真实交易所上跑过。
+        这里<b>没有「能上实盘」的合格线</b>：样本要多长、回撤多大能接受，由你来定，上面的提醒只是帮你看样本够不够、有没有明显的坑。注意：实盘路径从未在真实交易所上跑过。
       </p>
     </Card>
   );

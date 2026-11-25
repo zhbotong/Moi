@@ -1,5 +1,5 @@
 //! 实盘接口集成测试：真实 HTTP + SQLite（内存库）+ 本地 mock 交易所（只有 REST，没有 WebSocket）。
-//! 覆盖：配置闸门、预检、武装（确认语 / 口令 / token 单次且绑定配置）、启动、账户独占、试用期、上锁策略。
+//! 覆盖：配置闸门、预检、武装（确认语 / 口令 / token 单次且绑定配置）、启动、账户独占、上锁策略。
 //!
 //! **没有任何测试碰过真实交易所。** 实盘 Bot 的运行时行为（对账、冻结、自动暂停、整条下单链路）在 moi-runtime 的
 //! `tests/live*.rs` 里测。
@@ -82,6 +82,10 @@ async fn start_mock(m: M) -> String {
         .route("/exchange", post(exchange))
         .route("/api/v1/account", get(lt_account))
         .route("/api/v1/nextNonce", get(|| async { Json(json!({"code": 200, "nonce": 7})) }))
+        .route("/api/v1/sendTx", post(|body: String| async move {
+            assert!(body.contains("tx_type=20"), "启动测试只能设置杠杆：{body}");
+            Json(json!({"code": 200, "tx_hash": "mock-leverage"}))
+        }))
         .route("/api/v1/orderBookOrders", get(|| async { Json(json!({"bids": [{"price": "100.00"}], "asks": [{"price": "100.02"}]})) }))
         .with_state(m);
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -123,7 +127,7 @@ async fn env(live: Option<LiveCfg>, real_signer: bool) -> Env {
 }
 
 fn open_cfg() -> LiveCfg {
-    LiveCfg { allow: true, max_total_notional_usd: 1000.0, require_probation: true, probation_u_usd: 25.0, require_paper_days: 0, start_secret_hash: None, auto_resume_secs: 30 }
+    LiveCfg { allow: true, max_total_notional_usd: 1000.0, start_secret_hash: None, auto_resume_secs: 30 }
 }
 
 impl Env {
@@ -235,12 +239,11 @@ async fn live_is_closed_by_default_at_every_entry_point() {
     let paper = e.post("/api/bots", json!({"name": "P", "strategy_id": sid, "pairs": [{"pair_id": pair}]})).await.1["id"].as_i64().unwrap();
     let (s, b) = e.patch(&format!("/api/bots/{paper}"), json!({"mode": "live"})).await;
     assert_eq!((s, err_code(&b)), (StatusCode::FORBIDDEN, "live_disabled"));
-    // 配置 / 预检 / 武装 / 解除试用期：403，而且是同一个说明
+    // 配置 / 预检 / 武装：403，而且是同一个说明
     for (m, path, body) in [
         (Method::PUT, format!("/api/bots/{paper}/live"), json!({"hl_account_id": hl, "lt_account_id": lt, "key_open": 4, "key_guard": 5})),
         (Method::POST, format!("/api/bots/{paper}/live/preflight"), json!({})),
         (Method::POST, format!("/api/bots/{paper}/live/arm"), json!({"confirm": "LIVE P"})),
-        (Method::POST, format!("/api/bots/{paper}/live/clear-probation"), json!({"confirm": true})),
     ] {
         let (s, b) = e.call(m, &path, Some(body)).await;
         assert_eq!((s, err_code(&b)), (StatusCode::FORBIDDEN, "live_disabled"), "{path}: {b}");
@@ -281,11 +284,11 @@ async fn live_config_is_validated_and_stopped_bots_may_share_accounts() {
     let (s, d) = e.delete(&format!("/api/accounts/{hl}")).await;
     assert_eq!(s, StatusCode::CONFLICT, "{d}");
     assert!(d["error"]["message"].as_str().unwrap().contains("L1"), "{d}");
-    // E3 不能当实盘
-    assert_eq!(err_code(&e.post("/api/bots", json!({"name": "L3", "strategy_id": sid, "mode": "live", "algo": "e3", "pairs": [{"pair_id": pair}]})).await.1), "live_algo_not_allowed");
-    assert_eq!(err_code(&e.patch(&format!("/api/bots/{b1}"), json!({"algo": "e3"})).await.1), "live_algo_not_allowed");
-    // 切回纸面后才能改成 E3，然后删掉实盘配置
-    assert_eq!(e.patch(&format!("/api/bots/{b1}"), json!({"mode": "paper", "algo": "e3"})).await.0, StatusCode::OK);
+    // 旧算法不能用于创建或更新 Bot。
+    assert_eq!(err_code(&e.post("/api/bots", json!({"name": "L3", "strategy_id": sid, "mode": "live", "algo": "e3", "pairs": [{"pair_id": pair}]})).await.1), "invalid_algo");
+    assert_eq!(err_code(&e.patch(&format!("/api/bots/{b1}"), json!({"algo": "e3"})).await.1), "invalid_algo");
+    // 切回纸面后可以删除实盘配置。
+    assert_eq!(e.patch(&format!("/api/bots/{b1}"), json!({"mode": "paper"})).await.0, StatusCode::OK);
     assert_eq!(e.delete(&format!("/api/bots/{b1}/live")).await.0, StatusCode::OK);
     assert_eq!(e.delete(&format!("/api/accounts/{hl}")).await.0, StatusCode::CONFLICT, "L2 仍引用这个账户");
     assert_eq!(e.patch(&format!("/api/bots/{b2}"), json!({"mode": "paper"})).await.0, StatusCode::OK);
@@ -341,25 +344,20 @@ async fn preflight_checks_every_gate_and_fails_closed() {
     for name in ["保险库", "算法", "Lighter 签名库", "已有持仓", "Hyperliquid 权益", "Lighter 权益", "签名演练 · Hyperliquid", "签名演练 · Lighter key #4（开仓）", "匹配对 NVDA", "价差复检 NVDA", "本机时钟 · Hyperliquid"] {
         assert_ne!(check(&p, name)["status"], "fail", "{name}: {}", check(&p, name));
     }
-    assert_eq!(check(&p, "纸面履历")["status"], "skip", "require_paper_days = 0 时跳过");
+    assert!(!p["checks"].to_string().contains("纸面履历"), "预检不再检查纸面履历：{p}");
+    assert!(!p["checks"].to_string().contains("试用期"), "预检不再有试用期钳制：{p}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn preflight_blocks_on_stray_positions_low_equity_missing_paper_history_and_a_locked_vault() {
-    let e = env(Some(LiveCfg { require_paper_days: 14, ..open_cfg() }), true).await;
+async fn preflight_blocks_on_stray_positions_low_equity_and_a_locked_vault() {
+    let e = env(Some(open_cfg()), true).await;
     let (hl, lt, pair, sid) = e.setup().await;
     let bot = e.live_bot("L", (hl, lt), pair, sid).await;
     let url = format!("/api/bots/{bot}/live/preflight");
-    // 没有纸面履历：硬阻断
+    // 不需要纸面履历，直接可以通过预检
     let (_, p) = e.post(&url, json!({})).await;
-    assert!(failed_names(&p).contains(&"纸面履历".to_string()), "{p}");
-    // 记一个“3 天前第一次纸面启动”：还是不够；20 天前：够
-    e.store.lock().set_setting(&format!("paper_first_start:{bot}"), &(moi_core::now_wall_ms() - 3 * 86_400_000).to_string()).unwrap();
-    let (_, p) = e.post(&url, json!({})).await;
-    assert!(check(&p, "纸面履历")["detail"].as_str().unwrap().contains("才 3."), "{p}");
-    e.store.lock().set_setting(&format!("paper_first_start:{bot}"), &(moi_core::now_wall_ms() - 20 * 86_400_000).to_string()).unwrap();
-    let (_, p) = e.post(&url, json!({})).await;
-    assert_eq!((check(&p, "纸面履历")["status"].clone(), p["ok"].clone()), (json!("ok"), json!(true)), "{p}");
+    assert_eq!(p["ok"], json!(true), "{p}");
+    assert!(!p["checks"].to_string().contains("纸面履历"), "{p}");
 
     // 权益不足：总名义额上限 1000 ÷ 3 × 1.5 = 500
     *e.mock.hl_equity.lock() = 200.0;
@@ -428,12 +426,11 @@ async fn arming_needs_the_exact_phrase_and_the_secret_and_the_token_is_single_us
     // 而且作废的 token 已经被消耗掉了，不能再用
     assert_eq!(err_code(&start(json!({"live_token": token})).await.1), "live_token_invalid");
 
-    // 重新武装 → 启动成功：以暂停状态运行，试用期钳制生效
+    // 重新武装 → 启动成功：以暂停状态运行
     let token = arm(json!({"confirm": phrase, "secret": "my-live-secret"})).await.1["live_token"].as_str().unwrap().to_string();
     let (s, b) = start(json!({"live_token": token.clone()})).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!((b["mode"].clone(), b["state"].clone(), b["summary"]["paused"].clone()), (json!("live"), json!("running"), json!(true)));
-    assert_eq!(b["live"]["probation"]["active"], true);
     assert!(b["live"]["config"]["live_since"].as_i64().is_some());
     // 已经在运行：再启动是 409，而且不会消耗 token、也不会再建一套网关
     assert_eq!(err_code(&start(json!({"live_token": token.clone()})).await.1), "bot_running");
@@ -471,93 +468,6 @@ async fn the_vault_cannot_be_locked_under_a_running_live_bot_unless_it_is_stoppe
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(e.get("/api/vault").await.1["unlocked"], false);
     assert!(e.rt.running_live_bots().is_empty());
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn probation_is_cleared_only_explicitly_and_only_after_20_round_trips_or_72_hours() {
-    let e = env(Some(open_cfg()), true).await;
-    let (hl, lt, pair, sid) = e.setup().await;
-    let bot = e.live_bot("L", (hl, lt), pair, sid).await;
-    let url = format!("/api/bots/{bot}/live/clear-probation");
-    let (_, b) = e.get(&format!("/api/bots/{bot}")).await;
-    assert_eq!((b["live"]["probation"]["active"].clone(), b["live"]["probation"]["can_clear"].clone(), b["live"]["probation"]["need_round_trips"].clone()), (json!(true), json!(false), json!(20)));
-    assert_eq!(err_code(&e.post(&url, json!({"confirm": false})).await.1), "confirm_required");
-    let (s, c) = e.post(&url, json!({"confirm": true})).await;
-    assert_eq!((s, err_code(&c)), (StatusCode::CONFLICT, "probation_not_met"));
-    // 19 个来回：还不行；20 个：可以
-    e.store.lock().add_live_round_trips(bot, 19).unwrap();
-    assert_eq!(err_code(&e.post(&url, json!({"confirm": true})).await.1), "probation_not_met");
-    e.store.lock().add_live_round_trips(bot, 1).unwrap();
-    let (_, b) = e.get(&format!("/api/bots/{bot}")).await;
-    assert_eq!(b["live"]["probation"]["can_clear"], true);
-    assert_eq!(e.post(&url, json!({"confirm": true})).await.0, StatusCode::OK);
-    assert_eq!(err_code(&e.post(&url, json!({"confirm": true})).await.1), "probation_over");
-    assert!(e.get("/api/audit").await.1["audit"].to_string().contains("bot.live.probation.clear"));
-    // 解除之后预检里不再有“试用期钳制”的单笔额说明
-    let (_, p) = e.post(&format!("/api/bots/{bot}/live/preflight"), json!({})).await;
-    assert!(!p["checks"].to_string().contains("（试用期）"), "{p}");
-
-    // 72 小时：用另一个 Bot 验证按时间满足
-    let b2 = e.post("/api/bots", json!({"name": "L2", "strategy_id": sid, "mode": "live", "pairs": [{"pair_id": pair}]})).await.1["id"].as_i64().unwrap();
-    e.store.lock().delete_bot_live(bot).unwrap();
-    assert_eq!(e.put(&format!("/api/bots/{b2}/live"), json!({"hl_account_id": hl, "lt_account_id": lt, "key_open": 4, "key_guard": 5})).await.0, StatusCode::OK);
-    e.store.lock().mark_live_since(b2, moi_core::now_wall_ms() - 73 * 3_600_000).unwrap();
-    assert_eq!(e.post(&format!("/api/bots/{b2}/live/clear-probation"), json!({"confirm": true})).await.0, StatusCode::OK);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn require_probation_false_turns_the_probation_clamps_off_and_there_is_nothing_to_clear() {
-    // 对照：默认开着试用期时，预检会说明单笔额被钳了
-    let on = env(Some(open_cfg()), true).await;
-    let (hl, lt, pair, sid) = on.setup().await;
-    let bot = on.live_bot("L", (hl, lt), pair, sid).await;
-    let (_, p) = on.post(&format!("/api/bots/{bot}/live/preflight"), json!({})).await;
-    assert!(p["checks"].to_string().contains("（试用期）"), "{p}");
-
-    let e = env(Some(LiveCfg { require_probation: false, ..open_cfg() }), true).await;
-    let (hl, lt, pair, sid) = e.setup().await;
-    let bot = e.live_bot("L", (hl, lt), pair, sid).await;
-    let (_, b) = e.get(&format!("/api/bots/{bot}")).await;
-    assert_eq!((b["live"]["probation"]["required"].clone(), b["live"]["probation"]["active"].clone(), b["live"]["probation"]["can_clear"].clone()), (json!(false), json!(false), json!(false)));
-    // 预检里没有“试用期钳制”的单笔额说明
-    let (_, p) = e.post(&format!("/api/bots/{bot}/live/preflight"), json!({})).await;
-    assert!(!p["checks"].to_string().contains("（试用期）"), "{p}");
-    // 没有试用期可解除
-    e.store.lock().add_live_round_trips(bot, 20).unwrap();
-    let (s, c) = e.post(&format!("/api/bots/{bot}/live/clear-probation"), json!({"confirm": true})).await;
-    assert_eq!((s, err_code(&c)), (StatusCode::CONFLICT, "probation_disabled"));
-    // 界面读到的全局配置
-    let (_, r) = e.get("/api/runtime").await;
-    assert_eq!(r["live"]["require_probation"], false, "{r}");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_first_paper_start_is_recorded_for_the_preflight_track_record() {
-    let e = env(Some(open_cfg()), true).await;
-    let (_hl, _lt, pair, sid) = e.setup().await;
-    let paper = e.post("/api/bots", json!({"name": "P", "strategy_id": sid, "pairs": [{"pair_id": pair, "session_kind": "24x7"}]})).await.1["id"].as_i64().unwrap();
-    assert_eq!(e.post(&format!("/api/bots/{paper}/start"), json!({})).await.0, StatusCode::OK);
-    let key = format!("paper_first_start:{paper}");
-    let first = moi_runtime_wait(&e, &key).await;
-    // 重启纸面 Bot 不会刷新“第一次”
-    assert_eq!(e.post(&format!("/api/bots/{paper}/stop"), json!({})).await.0, StatusCode::OK);
-    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-    assert_eq!(e.post(&format!("/api/bots/{paper}/start"), json!({})).await.0, StatusCode::OK);
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    assert_eq!(e.store.lock().get_setting(&key).unwrap().and_then(|v| v.parse::<i64>().ok()), Some(first));
-    let (_, b) = e.get(&format!("/api/bots/{paper}")).await;
-    assert!(b["live"].is_null(), "纸面 Bot 没有实盘信息");
-    e.rt.shutdown();
-}
-
-async fn moi_runtime_wait(e: &Env, key: &str) -> i64 {
-    for _ in 0..50 {
-        if let Some(v) = e.store.lock().get_setting(key).unwrap().and_then(|v| v.parse::<i64>().ok()) {
-            return v;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    panic!("没有记录纸面首次启动时间");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

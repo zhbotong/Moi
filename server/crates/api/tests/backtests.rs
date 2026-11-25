@@ -117,6 +117,7 @@ async fn requests_are_validated_and_say_why_when_recording_is_unavailable() {
     assert_eq!((s, b["available"].clone(), b["enabled"].clone()), (StatusCode::OK, json!(false), json!(false)));
     // 参数校验（先于“有没有录制”之外的检查都由服务端给出原因）
     assert_eq!(err_code(&e.post("/api/backtests", req(json!({"algo": "e9"}))).await.1), "invalid_backtest");
+    assert_eq!(err_code(&e.post("/api/backtests", req(json!({"algo": "e3"}))).await.1), "invalid_backtest");
     assert_eq!(err_code(&e.post("/api/backtests", req(json!({"first_leg": "x"}))).await.1), "invalid_backtest");
     // 没排进任何作业
     assert_eq!(e.get("/api/backtests").await.1["jobs"].as_array().unwrap().len(), 0);
@@ -169,7 +170,7 @@ async fn recorder_switch_persists_and_jobs_are_listed_read_and_deleted() {
 
     // 直接在库里放几个作业，验证读 / 列表 / 过滤 / 删除
     let sid2 = strategy(&e, "另一个").await;
-    let (done, queued, other) = {
+    let (done, queued, other, retired) = {
         let s = e.store.lock();
         let cfg = json!({"pairs": [{"pair_id": p, "symbol": "NVDA", "session_kind": "nyse"}], "from_ms": 1000, "to_ms": 5000}).to_string();
         let a = s.create_backtest_job(sid, "模板", 1, r#"{"strategy":{}}"#, &cfg, 10).unwrap();
@@ -177,12 +178,16 @@ async fn recorder_switch_persists_and_jobs_are_listed_read_and_deleted() {
         s.finish_backtest_job(a.id, "done", None, Some(&json!({"frames": 100, "trades": 2, "net_usd": 3.5, "equity_curve": [[1, 0.0], [2, 3.5]]}).to_string()), 12).unwrap();
         let b = s.create_backtest_job(sid, "模板", 1, "{}", &cfg, 20).unwrap();
         let c = s.create_backtest_job(sid2, "另一个", 1, "{}", "{}", 30).unwrap();
-        (a.id, b.id, c.id)
+        let retired = s.create_backtest_job(sid, "模板", 1, "{}", r#"{"algo":"e3"}"#, 40).unwrap();
+        (a.id, b.id, c.id, retired.id)
     };
     let (s, l) = e.get("/api/backtests").await;
     assert_eq!(s, StatusCode::OK);
     let jobs = l["jobs"].as_array().unwrap();
     assert_eq!(jobs.iter().map(|j| j["id"].as_i64().unwrap()).collect::<Vec<_>>(), vec![other, queued, done], "新的在前");
+    assert_eq!(e.get("/api/backtests?limit=1").await.1["jobs"][0]["id"], json!(other));
+    assert_eq!(e.get(&format!("/api/backtests/{retired}")).await.0, StatusCode::NOT_FOUND);
+    assert!(e.store.lock().get_backtest_job(retired).unwrap().is_some());
     assert!(jobs.iter().all(|j| j.get("report").is_none() && j.get("params_json").is_none()), "列表不带报告和参数快照");
     let d = jobs.iter().find(|j| j["id"] == json!(done)).unwrap();
     assert_eq!((d["status"].clone(), d["summary"]["trades"].clone(), d["summary"]["net_usd"].clone(), d["config"]["pairs"][0]["symbol"].clone()), (json!("done"), json!(2), json!(3.5), json!("NVDA")));

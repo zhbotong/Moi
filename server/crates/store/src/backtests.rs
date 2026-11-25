@@ -108,7 +108,11 @@ impl Store {
 
     /// 列表（不带报告）。`strategy_id` 为空 = 全部。新的在前。
     pub fn list_backtest_jobs(&self, strategy_id: Option<i64>, limit: usize) -> Result<Vec<BacktestJob>> {
-        let mut st = self.conn.prepare(&format!("SELECT {COLS} FROM backtest_jobs WHERE (?1 IS NULL OR strategy_id = ?1) ORDER BY id DESC LIMIT ?2"))?;
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {COLS} FROM backtest_jobs WHERE (?1 IS NULL OR strategy_id = ?1) \
+             AND CASE WHEN json_valid(config_json) THEN COALESCE(json_extract(config_json, '$.algo'), 'e1') = 'e1' ELSE 1 END \
+             ORDER BY id DESC LIMIT ?2"
+        ))?;
         let rows = st.query_map(params![strategy_id, limit as i64], job_of)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }

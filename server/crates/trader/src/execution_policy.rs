@@ -1,0 +1,120 @@
+//! Pre-trade cost bounds and retry pacing. Neither policy can postpone an owned hedge.
+use super::*;
+use moi_core::Px;
+
+/// Conservative per-unit proceeds from closing a slice, including actual entry fees.
+/// Positive accrued funding is not spent again after a partial close.
+fn close_net_unit(l: &Lot, a: f64, b: f64, fees: (f64, f64)) -> f64 {
+    let gross = match l.dir {
+        Dir::Plus => l.px_a_open - a + b - l.px_b_open,
+        Dir::Minus => a - l.px_a_open + l.px_b_open - b,
+    };
+    let q = l.qty_open.to_f64().max(1e-9);
+    gross - l.fees_usd / q - (a * fees.0 + b * fees.1) / 1e4 + l.funding_bp.min(0.0) / 1e4 * l.notional_open_usd / q
+}
+
+pub(super) fn profit_limit(p: &TradeParams, l: &Lot, eng: &Engine, first: Venue, qty: Qty, normal: f64, now: i64) -> Option<(Px, serde_json::Value)> {
+    let second = other(first);
+    let (a_side, b_side) = l.dir.close_sides();
+    let first_side = if first == Venue::Hyperliquid { a_side } else { b_side };
+    let second_side = if second == Venue::Hyperliquid { a_side } else { b_side };
+    let current_first = eng.vwap(l.pair as usize, first, first_side == Side::Buy, qty)?;
+    let current_second = eng.vwap(l.pair as usize, second, second_side == Side::Buy, qty)?;
+    let sigma = eng.sigma_1s(l.pair as usize).max(0.0);
+    let hedge_slip = p.exec.hedge_slip_floor_bp.max(p.exec.hedge_slip_sigma_mult * sigma);
+    let latency_buffer = sigma * ((p.latency_hl_ms + p.latency_lighter_ms).max(0) as f64 / 1000.0).sqrt();
+    let reserve = hedge_slip + latency_buffer;
+    let second_bound = current_second * (1.0 + if second_side == Side::Buy { reserve } else { -reserve } / 1e4);
+    let (fa, fb) = eng.pair_fees(l.pair as usize);
+    let fees = (fa.taker_bp, fb.taker_bp);
+    // The decaying target triggers a take-profit decision; p_floor is the minimum
+    // acceptable net return after consuming the execution budget.
+    let trigger_target_bp = p
+        .p_floor_bp
+        .max(p.p0_bp * (-((now - l.open_ts).max(0) as f64 / 60_000.0) / p.tau_decay_min).exp());
+    let target_bp = p.p_floor_bp;
+    let floor_unit = target_bp / 1e4 * l.notional_open_usd / l.qty_open.to_f64().max(1e-9);
+    // An earlier slice may have slipped beyond its budget. Carry its shortfall
+    // into the remaining quantity instead of calling a loss-making final lot a TP.
+    let past_net = if l.close_qty > 0.0 {
+        close_net_unit(l, l.close_a_cost / l.close_qty, l.close_b_cost / l.close_qty, (0.0, 0.0)) * l.close_qty - l.close_fees_usd
+    } else {
+        0.0
+    };
+    let carried_shortfall = (floor_unit * l.close_qty - past_net).max(0.0);
+    let target_unit = floor_unit + carried_shortfall / l.qty.to_f64().max(1e-9);
+    let net = |px| {
+        if first == Venue::Hyperliquid {
+            close_net_unit(l, px, second_bound, fees)
+        } else {
+            close_net_unit(l, second_bound, px, fees)
+        }
+    };
+    let slope = net(1.0) - net(0.0);
+    if slope.abs() < 1e-9 || second_bound <= 0.0 {
+        return None;
+    }
+    let bound = (target_unit - net(0.0)) / slope;
+    let limit = if first_side == Side::Buy { normal.min(bound) } else { normal.max(bound) };
+    if !limit.is_finite() || limit <= 0.0 {
+        return None;
+    }
+    let rounded = EngQuotes(eng).rule(l.pair, first).round(limit, first_side);
+    // Budget must leave an executable first leg at the observed depth; never submit a
+    // knowingly non-marketable IOC merely to report another no-fill.
+    if (first_side == Side::Buy && rounded.to_f64() < current_first - 1e-9) || (first_side == Side::Sell && rounded.to_f64() > current_first + 1e-9) {
+        return None;
+    }
+    let planned = net(rounded.to_f64()) * qty.to_f64();
+    if planned + 1e-8 < target_unit * qty.to_f64() {
+        return None;
+    }
+    Some((
+        rounded,
+        serde_json::json!({"stage":"close_budget", "lot":l.id, "pair":l.pair,
+        "qty":qty.to_f64(), "trigger_target_bp":trigger_target_bp, "target_bp":target_bp, "target_usd":target_unit * qty.to_f64(),
+        "planned_net_usd":planned, "carried_shortfall_usd":carried_shortfall, "hedge_slip_bp":hedge_slip, "latency_buffer_bp":latency_buffer,
+        "first_limit":rounded.to_f64(), "second_price_bound":second_bound}),
+    ))
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct NoFillRetry {
+    pub failures: u32,
+    pub last_ms: i64,
+    pub limit: f64,
+    pub qty: i64,
+}
+
+impl NoFillRetry {
+    pub fn record(&mut self, now: i64, spec: &IntentSpec) {
+        if now - self.last_ms > 60_000 {
+            self.failures = 0;
+        }
+        self.failures = self.failures.saturating_add(1);
+        self.last_ms = now;
+        self.limit = spec.first_limit.to_f64();
+        self.qty = spec.qty.0;
+    }
+
+    pub fn permits(&self, now: i64, spec: &IntentSpec) -> bool {
+        let age = now.saturating_sub(self.last_ms);
+        if age < 1500 {
+            return false;
+        }
+        let delay = (1500i64.saturating_mul(1 << self.failures.min(4))).min(15_000);
+        let changed = self.limit > 0.0
+            && ((spec.first_limit.to_f64() / self.limit).ln().abs() * 1e4 >= 1.0
+                || (spec.qty.0 as f64 - self.qty as f64).abs() >= self.qty.max(1) as f64 * 0.1);
+        age >= delay || changed
+    }
+}
+
+/// Separate opening direction and ordinary closing retries; safety exits never enter this map.
+pub(super) fn retry_key(spec: &IntentSpec) -> Option<(LaneId, u16, u8)> {
+    match &spec.kind {
+        IntentKind::Open { .. } if spec.mode == ExecMode::Taker => Some((spec.lane, spec.pair, if spec.dir == Dir::Plus { 0 } else { 1 })),
+        IntentKind::Close { reason, .. } if reason == "take-profit" => Some((spec.lane, spec.pair, if spec.dir == Dir::Plus { 2 } else { 3 })),
+        _ => None,
+    }
+}

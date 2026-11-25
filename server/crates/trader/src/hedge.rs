@@ -633,7 +633,7 @@ impl Trader {
             for pair in 0..eng.pair_count() as u16 {
                 if self.exec.busy(lane.id, pair)
                     || self.exec.has_pending_orders(lane.id, pair, now_ms)
-                    || self.guard.exposed(lane.id, pair)
+                    || (self.guard.exposed(lane.id, pair) && !self.guard.is_frozen(lane.id, pair))
                     || self.port.pos(lane.id, Venue::Hyperliquid, pair).0 != 0
                     || self.port.pos(lane.id, Venue::Lighter, pair).0 != 0 {
                     return false;
@@ -1211,6 +1211,11 @@ impl Trader {
         // 剩下的不够再分一片就一起吃掉，免得留个零头
         if remaining.0 - q.0 < r.min_qty.0 && remaining <= depth {
             q = remaining;
+        }
+        q = crate::decide::capped_qty(&self.p, eng, pair, q, self.bot_order_room(eng));
+        if q < r.min_qty {
+            set_wait(h, Some("Bot 单笔金额或单边总仓位剩余额度不足最小下单量".into()), now_ms + 1000);
+            return;
         }
         let Some(edge) = Self::open_edge_bp(eng, pair, r.dir, q) else {
             set_wait(h, Some("盘口深度不够这一片".into()), now_ms + 1000);

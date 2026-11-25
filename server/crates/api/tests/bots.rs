@@ -4,7 +4,7 @@ mod common;
 
 use moi_api::{serve_on, ApiState, CatalogCfg, MockSignerFactory};
 use moi_runtime::Runtime;
-use moi_store::{NewMarket, NewPair, NewSource, Store};
+use moi_store::{BotPatch, NewMarket, NewPair, NewSource, Store};
 use moi_strategy::Calendar;
 use parking_lot::Mutex;
 use reqwest::{Method, StatusCode};
@@ -123,10 +123,10 @@ async fn bot_crud_validation_and_live_is_refused() {
     e.patch(&format!("/api/strategies/{sid2}"), json!({"archived": true})).await;
     assert_eq!(err_code(&e.post("/api/bots", json!({"name": "x", "strategy_id": sid2, "pairs": [{"pair_id": p1}]})).await.1), "strategy_archived");
 
-    // 停止状态下可以改配置；换匹配对、改算法、改纸面参数
-    let (s, u) = e.patch(&format!("/api/bots/{id}"), json!({"name": "b1x", "algo": "e3", "paper": {"init_equity_usd": 8000.0}, "pairs": [{"pair_id": p2}]})).await;
+    // 停止状态下可以换匹配对、改纸面参数
+    let (s, u) = e.patch(&format!("/api/bots/{id}"), json!({"name": "b1x", "paper": {"init_equity_usd": 8000.0}, "pairs": [{"pair_id": p2}]})).await;
     assert_eq!(s, StatusCode::OK, "{u}");
-    assert_eq!((u["name"].clone(), u["algo"].clone(), u["paper"]["init_equity_usd"].clone(), u["pairs"].as_array().unwrap().len()), (json!("b1x"), json!("e3"), json!(8000.0), 1));
+    assert_eq!((u["name"].clone(), u["algo"].clone(), u["paper"]["init_equity_usd"].clone(), u["pairs"].as_array().unwrap().len()), (json!("b1x"), json!("e1"), json!(8000.0), 1));
     // 被 Bot 用着：模板删不掉、匹配对解除不了，并且说清楚是谁在用
     let (s, d) = e.delete(&format!("/api/strategies/{sid}")).await;
     assert_eq!((s, err_code(&d)), (StatusCode::CONFLICT, "in_use"));
@@ -139,6 +139,29 @@ async fn bot_crud_validation_and_live_is_refused() {
     assert_eq!(e.delete(&format!("/api/bots/{id}")).await.0, StatusCode::OK);
     assert_eq!(e.get(&format!("/api/bots/{id}")).await.0, StatusCode::NOT_FOUND);
     assert_eq!(e.delete(&format!("/api/strategies/{sid}")).await.0, StatusCode::OK, "Bot 删了，模板才能删");
+}
+
+#[tokio::test]
+async fn removed_maker_bots_are_unavailable_in_the_api_and_kept_in_storage() {
+    let e = env_with(true).await;
+    let sid = strategy(&e, "模板").await;
+    let pair = e.make_pair("NVDA", "", 15);
+    let mut request = json!({"name": "旧 Bot", "strategy_id": sid, "pairs": [{"pair_id": pair}]});
+    request["algo"] = json!("e3");
+    assert_eq!(err_code(&e.post("/api/bots", request.clone()).await.1), "invalid_algo");
+    request["algo"] = json!("e1");
+    let (status, bot) = e.post("/api/bots", request).await;
+    assert_eq!(status, StatusCode::OK, "{bot}");
+    let id = bot["id"].as_i64().unwrap();
+    let route = format!("/api/bots/{id}");
+    assert_eq!(err_code(&e.patch(&route, json!({"algo": "e3"})).await.1), "invalid_algo");
+    e.store.lock().update_bot(id, &BotPatch { algo: Some("e3".into()), ..Default::default() }, 20).unwrap();
+    assert!(e.get("/api/bots").await.1.as_array().unwrap().is_empty());
+    assert_eq!(e.get(&route).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(e.post(&format!("{route}/start"), json!({})).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(e.store.lock().get_bot(id).unwrap().unwrap().algo, "e3");
+    assert_eq!(e.get("/api/arcus-maker").await.0, StatusCode::NOT_FOUND);
+    assert!(e.get("/api/runtime").await.1.get("arcus").is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -372,4 +395,32 @@ async fn alerts_collect_alert_level_events_of_every_bot_with_names_and_symbols()
     assert_eq!((rows[0]["symbol"].clone(), rows[0]["data"]["Alert"]["msg"].clone()), (Value::Null, json!("已自动暂停开仓")));
     // limit
     assert_eq!(e.get("/api/alerts?limit=1").await.1["alerts"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bot_sizing_is_persisted_validated_and_independent_of_the_template() {
+    let e = env_with(true).await;
+    let pair = e.make_pair("io:NVDA", "io", 15);
+    let sid = strategy(&e, "shared").await;
+    let sizing = json!({"leverage": 5, "max_order_usd": 100.0, "max_position_usd": 800.0});
+    let body = json!({"name": "sized", "strategy_id": sid, "pairs": [{"pair_id": pair}], "sizing": sizing});
+    let (status, bot) = e.post("/api/bots", body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{bot}");
+    assert_eq!(bot["sizing"], sizing);
+    let id = bot["id"].as_i64().unwrap();
+    assert_eq!(e.get(&format!("/api/bots/{id}")).await.1["sizing"], sizing);
+    let mut invalid = body;
+    invalid["name"] = json!("invalid");
+    invalid["sizing"]["max_position_usd"] = json!(50);
+    assert_eq!(err_code(&e.post("/api/bots", invalid).await.1), "invalid_sizing");
+    let updated = json!({"leverage": 2, "max_order_usd": 50.0, "max_position_usd": 300.0});
+    let (status, bot) = e.patch(&format!("/api/bots/{id}"), json!({"sizing": updated})).await;
+    assert_eq!(status, StatusCode::OK, "{bot}");
+    assert_eq!(bot["sizing"], updated);
+    let template = e.store.lock().get_strategy(sid).unwrap().unwrap();
+    let params: Value = serde_json::from_str(&template.params_json).unwrap();
+    assert_eq!(params["strategy"]["u_usd"], json!(500.0));
+    let (status, _) = e.patch(&format!("/api/bots/{id}"), json!({"sizing": {"leverage": 0, "max_order_usd": 50, "max_position_usd": 300}})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(e.get(&format!("/api/bots/{id}")).await.1["sizing"], updated);
 }

@@ -66,7 +66,7 @@ export function RuntimeCard({ runtime, onChanged }: { runtime: RuntimeStatus; on
           {runtime.live?.allow ? (
             <>
               <p className="rk-none">
-                <Badge tone="bad">已开放</Badge>　配置文件里 <code>allow_live = true</code>。总名义额上限 ${runtime.live.max_total_notional_usd ?? '—'}（压在风控限额之上）· {runtime.live.require_probation === false ? '试用期已关闭（不钳制层数和单笔额）' : `试用期单笔额 ≤ $${runtime.live.probation_u_usd ?? '—'}`} · 实盘前纸面至少 {runtime.live.require_paper_days ?? 0} 天
+                <Badge tone="bad">已开放</Badge>　配置文件里 <code>allow_live = true</code>。总名义额上限 ${runtime.live.max_total_notional_usd ?? '—'}（压在风控限额之上）
                 {runtime.live.secret_required ? ' · 启动需要口令' : ' · 没有设置启动口令'}。
               </p>
               <p className="muted rk-none">实盘路径从未在真实交易所上跑过。{(runtime.live_bots ?? []).length > 0 ? `现在有 ${(runtime.live_bots ?? []).length} 个实盘 Bot 在运行。` : ''}</p>

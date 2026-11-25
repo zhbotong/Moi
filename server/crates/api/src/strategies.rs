@@ -285,6 +285,12 @@ pub struct RollbackReq {
     confirm_live: bool,
 }
 
+fn active_history_changes(raw: &str) -> Vec<Change> {
+    let mut changes: Vec<Change> = serde_json::from_str(raw).unwrap_or_default();
+    changes.retain(|change| hotparams::meta_of(&change.path).is_some());
+    changes
+}
+
 /// 回滚当前版本的那次变更：把它改过的参数恢复成旧值，作为一个新版本（历史里留痕）
 pub async fn params_rollback(State(st): State<ApiState>, ConnectInfo(remote): Remote, Path(id): Path<i64>, ApiJson(req): ApiJson<RollbackReq>) -> ApiResult<Json<Value>> {
     let row = load_strategy(&st, id).await?;
@@ -293,9 +299,9 @@ pub async fn params_rollback(State(st): State<ApiState>, ConnectInfo(remote): Re
     }
     let version = row.version;
     let last = db(&st, move |s| s.strategy_history_at(id, version)).await?.ok_or_else(|| ApiError::unprocessable("no_rollback", "没有可回滚的变更"))?;
-    let changes: Vec<Change> = serde_json::from_str(&last.changes_json).unwrap_or_default();
+    let changes = active_history_changes(&last.changes_json);
     if changes.is_empty() {
-        return Err(ApiError::unprocessable("no_rollback", "这个版本是创建时的初始版本，没有可回滚的变更"));
+        return Err(ApiError::unprocessable("no_rollback", "这个版本没有可回滚的变更"));
     }
     let patch = hotparams::rollback_patch(&changes);
     apply_patch(&st, remote, id, patch, req.expect_version, format!("回滚 v{version}"), req.confirm_live).await
@@ -322,7 +328,7 @@ pub async fn history(State(st): State<ApiState>, Path(id): Path<i64>, Query(q): 
     let rows: Vec<HistoryRow> = db(&st, move |s| s.strategy_history(id, limit)).await?;
     Ok(Json(
         rows.into_iter()
-            .map(|r| HistoryOut { version: r.version, ts: r.ts, actor: r.actor, note: r.note, changes: serde_json::from_str(&r.changes_json).unwrap_or_default() })
+            .map(|r| HistoryOut { version: r.version, ts: r.ts, actor: r.actor, note: r.note, changes: active_history_changes(&r.changes_json) })
             .collect(),
     ))
 }
@@ -430,12 +436,7 @@ fn live_cfg_json(rt: &moi_runtime::Runtime) -> Value {
     json!({
         "allow": c.allow,
         "max_total_notional_usd": c.max_total_notional_usd,
-        "require_probation": c.require_probation,
-        "probation_u_usd": c.probation_u_usd,
-        "require_paper_days": c.require_paper_days,
         "auto_resume_secs": c.auto_resume_secs,
         "secret_required": c.start_secret_hash.is_some(),
-        "probation_round_trips": moi_runtime::PROBATION_ROUND_TRIPS,
-        "probation_hours": moi_runtime::PROBATION_HOURS,
     })
 }
