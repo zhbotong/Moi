@@ -211,6 +211,14 @@ impl Engine {
     pub fn session_kind(&self, i: usize) -> SessionKind {
         self.pairs[i].meta.session_kind
     }
+    /// 结合策略配置判断该时段是否允许开仓（保留 LULD 保护与盘外估计器）。
+    pub fn session_opens_allowed(&self, info: SessionInfo) -> bool {
+        info.opens_allowed_with(self.p.weekend_opens.allows())
+    }
+    /// 结合策略配置返回该时段的单笔规模倍数。
+    pub fn session_size_mult(&self, info: SessionInfo) -> f64 {
+        info.state.size_mult_with(self.p.off_hours_size_mult, self.p.weekend_opens.allows())
+    }
 
     /// Hyperliquid 在非交易时段的 LULD 带：基准是收盘时最后一个预言机值，带宽 ±1/Λ；会穿过边界的订单被拒绝。
     fn luld_state(&self, pr: &PairRt, mid_a: f64, info: SessionInfo) -> LuldState {
@@ -699,7 +707,7 @@ impl Engine {
         let sigma_x = pr.est.sigma_x(p);
         let sigma_1s = pr.est.sigma_1s();
         let c = cost::cost(p, &CostInputs { fees_a, fees_b, s_exit, sigma_1s, carry_rate_bp_h: carry_rate });
-        let mult = info.state.threshold_mult();
+        let mult = info.state.threshold_mult_with(p.off_hours_threshold_mult);
         let th = cost::thresholds(p, c.total, sigma_x, mult);
         let mu = pr.est.mu;
         // 开仓边际：M⁺ = e⁺ − μ，M⁻ = e⁻ + μ
@@ -765,11 +773,15 @@ impl Engine {
         let x_mid = q.map(|q| q.x);
         let dev = x_mid.map(|x| (x - est.mu).abs());
         push!("SANITY", dev.map_or(false, |d| d <= p.sanity_bp), format!("abs(x−μ)={} / 上限 {}bp", fmt1(dev), p.sanity_bp));
-        push!(
-            "SESSION",
-            info.opens_allowed(),
-            format!("{}{}", info.state.as_str(), if info.close_only_window { "（开收盘窗口，只平不开）" } else { "" }),
-        );
+        let sess_ok = self.session_opens_allowed(info);
+        let sess_note = if info.close_only_window {
+            "（开收盘窗口，只平不开）"
+        } else if matches!(info.state, SessionState::Weekend | SessionState::Holiday) && p.weekend_opens.allows() {
+            "（允许周末开仓，保留 LULD 保护）"
+        } else {
+            ""
+        };
+        push!("SESSION", sess_ok, format!("{}{}", info.state.as_str(), sess_note));
         let min_ok = q.map_or(false, |q| q.qty.to_f64() >= pr.meta.lighter_min_base && q.notional >= p.min_notional_usd);
         push!(
             "MIN_SIZE",
@@ -861,7 +873,7 @@ impl Engine {
                 mapping_note: pr.meta.mapping_note.clone(),
             },
             session: info.state.as_str(),
-            opens_allowed: info.opens_allowed(),
+            opens_allowed: self.session_opens_allowed(info),
             close_only_window: info.close_only_window,
             x_mid_bp: x_mid,
             mu_bp: est.mu,
@@ -1314,6 +1326,30 @@ mod tests {
         let mut n = engine_kind(SessionKind::Nyse, 25);
         feed_books(&mut n, T_SAT, &mut out);
         assert_eq!(n.session_info_of(0, T_SAT).state, SessionState::Weekend);
+        assert!(!n.session_opens_allowed(n.session_info_of(0, T_SAT)));
+        // 打开 weekend_opens：周六允许按盘外倍数开仓，但仍保留 NYSE 周末时段语义与 LULD 保护
+        let mut p_wk = Params::default();
+        p_wk.weekend_opens = crate::WeekendOpens::On;
+        p_wk.off_hours_threshold_mult = 1.25;
+        p_wk.off_hours_size_mult = 0.6;
+        let cfg = PairCfg { symbol: "NVDA".into(), hl_coin: "io:NVDA".into(), lighter_market_id: 15, enabled: true, qty_step: "0.001".into() };
+        let meta = PairMeta { hl_growth: true, hl_max_leverage: 25, lighter_min_base: 0.04, qty_step: 0.001, mapping_ok: true, session_kind: SessionKind::Nyse, ..Default::default() };
+        let mut wk = Engine::new(vec![(cfg, meta)], p_wk, Calendar::nyse_default());
+        let mut out = vec![];
+        feed_books(&mut wk, T0, &mut out);
+        wk.on_tick(T0 + 1000, &mut out); // 记下收盘预言机价 100.0
+        feed_books(&mut wk, T_SAT, &mut out);
+        let info = wk.session_info_of(0, T_SAT);
+        assert_eq!(info.state, SessionState::Weekend);
+        assert!(wk.session_opens_allowed(info));
+        assert_eq!(wk.session_size_mult(info), 0.6);
+        assert!(wk.pair_gates(0, T_SAT).iter().find(|c| c.code == "SESSION").unwrap().ok);
+        // 周六 HL 价格贴近 LULD 下沿（96.5 vs [96, 104]）：Plus（卖 A）依然被 LULD 保护拦住
+        set_hl(&mut wk, T_SAT + 100, "96.49", "96.51", &mut out);
+        let q = Qty::parse("5").unwrap();
+        assert!(!wk.eval_dir(0, Dir::Plus, q, T_SAT + 100).unwrap().luld_ok);
+        assert!(wk.eval_dir(0, Dir::Minus, q, T_SAT + 100).unwrap().luld_ok);
+        assert_eq!(wk.eval_dir(0, Dir::Minus, q, T_SAT + 100).unwrap().session_mult, 1.25);
         let d = n.eval_dir(0, Dir::Plus, q, T_SAT).unwrap();
         assert_eq!(d.session_mult, 1.5);
         assert!(!d.luld_ok);

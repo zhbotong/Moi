@@ -13,7 +13,7 @@
 //! 手续费表要重启的原因：实盘网关在启动时按它记账（成交手续费），中途改了会让“决策用的费率”和“记账用的费率”对不上。
 
 use crate::{HedgeParams, TradeParams};
-use moi_strategy::Params;
+use moi_strategy::{Params, WeekendOpens};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -30,13 +30,19 @@ pub struct ParamSet {
 
 impl ParamSet {
     /// 新建策略模板用的起步值：在 `Params::default()` 基础上，盘口最少档数取设计文档要求的 3，
-    /// 行情新鲜度上限放宽到适配美股永续盘外低频推送的起步值（Hyperliquid 12s / Lighter 8s）。
-    /// （`Params::default()` 保留较严的原值以兼容单档/短时夹具测试，见 `Params::min_book_levels`。）
+    /// 行情新鲜度上限适配美股永续盘外低频推送（Hyperliquid 12s / Lighter 8s），
+    /// 开启美股周末开仓（同时保留 LULD 保护与盘外估计器）、启用 HL 止盈 Maker-First（3s），
+    /// 并按事件驱动唤醒后的真实对冲耗时校准 `tau_s` 与单边往返延迟。
     pub fn template() -> Self {
         let mut s = ParamSet { strategy: Params::default(), trade: TradeParams::default(), hedge: HedgeParams::default() };
         s.strategy.min_book_levels = 3;
         s.strategy.stale_a_ms = 12_000;
         s.strategy.stale_b_ms = 8_000;
+        s.strategy.weekend_opens = WeekendOpens::On;
+        s.strategy.tau_s = 0.8;
+        s.trade.latency_hl_ms = 400;
+        s.trade.latency_lighter_ms = 250;
+        s.trade.exec.maker_tp_ms = 3_000;
         s
     }
 }
@@ -78,6 +84,7 @@ const fn m(path: &'static str, label: &'static str, unit: &'static str, group: &
 }
 
 const TIERS: &[&str] = &["standard", "plus", "premium"];
+const OFF_ON: &[&str] = &["off", "on"];
 
 /// 全部可调参数。顺序就是界面上的显示顺序；`every_param_leaf_has_meta` 测试保证它与真实参数一一对应。
 pub const PARAMS: &[ParamMeta] = &[
@@ -122,6 +129,9 @@ pub const PARAMS: &[ParamMeta] = &[
     m("strategy.depth_slip_bp", "深度口径（距最优价）", "bp", "gates", 1.0, 100.0, true),
     m("strategy.depth_frac", "深度占比上限", "比例", "gates", 0.05, 0.6, true),
     m("strategy.open_close_window_min", "开盘后 / 收盘前只平不开窗口", "分钟", "gates", 0.0, 30.0, true),
+    ParamMeta { choices: Some(OFF_ON), ..m("strategy.weekend_opens", "美股周末 / 节假日允许开仓（保留 LULD 保护）", "", "gates", 0.0, 0.0, true) },
+    m("strategy.off_hours_threshold_mult", "非交易时段开仓阈值倍数", "倍", "gates", 1.0, 3.0, true),
+    m("strategy.off_hours_size_mult", "非交易时段单笔规模倍数", "倍", "gates", 0.0, 1.0, true),
     m("strategy.min_notional_usd", "最小名义额", "美元", "gates", 1.0, 100.0, true),
     m("strategy.luld_edge_frac", "LULD 带边禁开阈值", "比例", "gates", 0.001, 0.1, true),
     m("strategy.min_book_levels", "每边订单簿最少档数", "档", "gates", 1.0, 20.0, false),
@@ -149,6 +159,7 @@ pub const PARAMS: &[ParamMeta] = &[
     m("trade.exec.hedge_slip_sigma_mult", "对冲滑点 σ 倍数", "倍", "exec", 0.0, 10.0, true),
     m("trade.exec.cover_max_ms", "在途订单视为“覆盖”的最长时间", "毫秒", "exec", 500.0, 10_000.0, true),
     m("trade.exec.guard_watch_ms", "守护订单无终态多久转未知并对账", "毫秒", "exec", 500.0, 10_000.0, true),
+    m("trade.exec.maker_tp_ms", "止盈 HL 被动挂单等待时间（0=纯吃单）", "毫秒", "exec", 0.0, 15_000.0, true),
     // ── 对冲守护
     m("trade.mismatch_freeze_ms", "持仓与 lot 不一致多久后冻结", "毫秒", "guard", 2000.0, 120_000.0, true),
     m("trade.t_grace_standard_ms", "守护容忍时间（Standard）", "毫秒", "guard", 100.0, 5000.0, true),
@@ -208,6 +219,7 @@ pub const PARAMS: &[ParamMeta] = &[
     m("trade.risk.stop_floor_bp", "止损线下限", "bp", "risk", 5.0, 200.0, true),
     m("trade.risk.stop_sigma_mult", "止损线 σ 倍数", "倍", "risk", 1.0, 20.0, true),
     m("trade.risk.stop_cooldown_ms", "止损后该方向的冷却时间", "毫秒", "risk", 0.0, 3_600_000.0, true),
+    m("trade.risk.stop_confirm_ms", "止损防插针持续确认时间（0=立即）", "毫秒", "risk", 0.0, 30_000.0, true),
 ];
 
 pub fn meta_of(path: &str) -> Option<&'static ParamMeta> {

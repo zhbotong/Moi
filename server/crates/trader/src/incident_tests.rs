@@ -653,3 +653,213 @@ fn guard_refuses_sub_10_usd_non_full_hl_order_instead_of_looping_rejects() {
     assert!(t.guard.is_frozen(LaneId(0), 0), "应直接冻结等待人工处理");
 }
 
+#[test]
+fn profit_limit_includes_pro_rata_positive_funding_and_maker_tp_uses_alo() {
+    let (_, e) = setup();
+    let mut p = Portfolio::new();
+    // setup() 为非 growth HL（taker=9bp / maker=3bp）；价差持平时无资金费必被拦截，
+    // 累计 +15bp 正向资金费按比例计入后应能通过止盈预算，不再被卡死。
+    let id = p.open_lot(OpenFill {
+        lane: LaneId(0), pair: 0, dir: Dir::Plus, layer: 0,
+        qty: Qty::from_f64(2.0), px_a: 850.0, px_b: 850.0, fees_usd: 0.0,
+        ts: T - 60_000, expected_margin_bp: 15.0, mu_bp: 0.0,
+    });
+    assert!(execution_policy::profit_limit(&TradeParams::default(), p.lot(id).unwrap(), &e, Venue::Hyperliquid, Qty::from_f64(1.0), 851.0, T).is_none());
+    p.lot_mut(id).unwrap().funding_bp = 15.0;
+    let l = p.lot(id).unwrap();
+    let (taker_px, trace) = execution_policy::profit_limit(&TradeParams::default(), l, &e, Venue::Hyperliquid, Qty::from_f64(1.0), 851.0, T).unwrap();
+    assert_eq!(trace["mode"], "taker");
+    assert!(taker_px.to_f64() >= 850.0);
+
+    // 宽盘口下 Maker 止盈：挂 HL 买一（不穿卖一）且满足净利下限
+    let mut e2 = e;
+    e2.on_event(&Event {
+        ts_wall_ms: T, ts_mono_ns: 0, ts_exch_ms: Some(T), venue: Venue::Hyperliquid, pair: 0,
+        payload: Payload::BookSnapshot {
+            bids: vec![Level { px: Px::from_f64(849.8), qty: Qty::from_f64(50.0) }],
+            asks: vec![Level { px: Px::from_f64(850.2), qty: Qty::from_f64(50.0) }],
+            nonce: None,
+        },
+    }, &mut vec![]);
+    let (maker_px, mtrace) = execution_policy::profit_limit_maker(&TradeParams::default(), l, &e2, Qty::from_f64(1.0), T).unwrap();
+    assert_eq!(mtrace["mode"], "maker");
+    assert!(maker_px.to_f64() <= 849.8 + 1e-9 && maker_px.to_f64() < 850.2, "HL Buy ALO 必须严格不穿卖一: {}", maker_px.to_f64());
+}
+
+#[test]
+fn stop_confirm_filters_brief_wick_and_soft_time_stop_defers_for_positive_carry() {
+    use moi_core::CtxUpdate;
+    use moi_risk::RiskLimits;
+    let (mut t, mut e) = setup();
+    t.p.risk.stop_confirm_ms = 2_500;
+    t.risk.limits.stop_confirm_ms = 2_500;
+    let id = t.port.open_lot(OpenFill {
+        lane: LaneId(0), pair: 0, dir: Dir::Plus, layer: 0,
+        qty: Qty::from_f64(1.0), px_a: 850.0, px_b: 850.0, fees_usd: 0.0,
+        ts: T - 60_000, expected_margin_bp: 10.0, mu_bp: 0.0,
+    });
+    positions(&mut t, -1.0, 1.0, T);
+    let feed_wick = |e: &mut Engine, ts: i64, nonce: u64| {
+        e.on_event(&Event {
+            ts_wall_ms: ts, ts_mono_ns: 0, ts_exch_ms: Some(ts), venue: Venue::Hyperliquid, pair: 0,
+            payload: Payload::BookSnapshot {
+                bids: vec![Level { px: Px::from_f64(852.1), qty: Qty::from_f64(50.0) }],
+                asks: vec![Level { px: Px::from_f64(852.2), qty: Qty::from_f64(50.0) }],
+                nonce: None,
+            },
+        }, &mut vec![]);
+        e.on_event(&Event {
+            ts_wall_ms: ts, ts_mono_ns: 0, ts_exch_ms: Some(ts), venue: Venue::Lighter, pair: 0,
+            payload: Payload::BookSnapshot {
+                bids: vec![Level { px: Px::from_f64(849.99), qty: Qty::from_f64(50.0) }],
+                asks: vec![Level { px: Px::from_f64(850.01), qty: Qty::from_f64(50.0) }],
+                nonce: Some(nonce),
+            },
+        }, &mut vec![]);
+    };
+    // 1) 瞬间插针亏损 -25bp（刚过 -20bp 止损线，未达 2× 止损线）：前 2s 内不砍仓
+    feed_wick(&mut e, T, 2);
+    let mut out1 = vec![];
+    t.decide_closes(T, &e, &mut out1);
+    assert!(out1.is_empty(), "首次触及止损线未满 stop_confirm_ms 不应立刻平仓");
+    feed_wick(&mut e, T + 1_500, 3);
+    t.decide_closes(T + 1_500, &e, &mut out1);
+    assert!(out1.is_empty(), "1.5s < 2.5s 仍在确认窗口内");
+    // 持续满 2.5s 后确认止损
+    feed_wick(&mut e, T + 2_600, 4);
+    t.decide_closes(T + 2_600, &e, &mut out1);
+    assert!(out1.iter().any(|c| matches!(c, Command::Place(_))), "持续超过 2.5s 应触发止损");
+
+    // 2) 时间止损软化：持仓满 24h，但净资金费率显著有利（+2bp/h > 0.3bp/h）且未深套时暂缓强平
+    let t2 = T + 3_000;
+    let mut p2 = Portfolio::new();
+    let id2 = p2.open_lot(OpenFill {
+        lane: LaneId(0), pair: 0, dir: Dir::Plus, layer: 0,
+        qty: Qty::from_f64(1.0), px_a: 850.0, px_b: 850.0, fees_usd: 0.0,
+        ts: t2 - 25 * 3_600_000, expected_margin_bp: 10.0, mu_bp: 0.0,
+    });
+    e.on_event(&Event {
+        ts_wall_ms: t2, ts_mono_ns: 0, ts_exch_ms: Some(t2), venue: Venue::Hyperliquid, pair: 0,
+        payload: Payload::BookSnapshot {
+            bids: vec![Level { px: Px::from_f64(850.0), qty: Qty::from_f64(50.0) }],
+            asks: vec![Level { px: Px::from_f64(850.05), qty: Qty::from_f64(50.0) }],
+            nonce: None,
+        },
+    }, &mut vec![]);
+    e.on_event(&Event {
+        ts_wall_ms: t2, ts_mono_ns: 0, ts_exch_ms: None, venue: Venue::Hyperliquid, pair: 0,
+        payload: Payload::Ctx(CtxUpdate { funding_bp_h: Some(2.0), ..Default::default() }),
+    }, &mut vec![]);
+    let info = e.session_info_of(0, t2);
+    assert_eq!(decide::decide_close(&TradeParams::default(), &RiskLimits::default(), p2.lot(id2).unwrap(), &e, t2, info), None, "高正 carry 应暂缓时间止损");
+    // 超过 2× 最大持有（49h）时硬上限兜底仍平仓
+    let id3 = p2.open_lot(OpenFill {
+        lane: LaneId(0), pair: 0, dir: Dir::Plus, layer: 0,
+        qty: Qty::from_f64(1.0), px_a: 850.0, px_b: 850.0, fees_usd: 0.0,
+        ts: t2 - 49 * 3_600_000, expected_margin_bp: 10.0, mu_bp: 0.0,
+    });
+    assert_eq!(decide::decide_close(&TradeParams::default(), &RiskLimits::default(), p2.lot(id3).unwrap(), &e, t2, info), Some("time-stop"));
+    let _ = id;
+}
+
+#[test]
+fn anti_lock_blocks_opposite_open_and_cross_pair_ranks_by_excess_margin() {
+    use moi_core::CtxUpdate;
+    use moi_strategy::SessionKind;
+    let mut sp = Params::default();
+    sp.warmup_samples = 1;
+    sp.warmup_rth_secs = 0.0;
+    sp.u_usd = 500.0;
+    sp.m_min = 2.0;
+    let cfgs = ["AAA", "BBB"].into_iter().enumerate().map(|(idx, sym)| {
+        let cfg = PairCfg { symbol: sym.into(), hl_coin: format!("io:{sym}"), lighter_market_id: 10 + idx as u32, enabled: true, qty_step: "0.01".into() };
+        let meta = PairMeta { hl_growth: true, qty_step: 0.01, lighter_min_base: 0.01, mapping_ok: true, session_kind: SessionKind::Continuous, ..Default::default() };
+        (cfg, meta)
+    }).collect();
+    let mut e = Engine::new(cfgs, sp, Calendar::nyse_default());
+    e.on_event(&Event { ts_wall_ms: T - 5000, ts_mono_ns: 0, ts_exch_ms: None, venue: Venue::Hyperliquid, pair: 0, payload: Payload::Link(LinkState::Up) }, &mut vec![]);
+    e.on_event(&Event { ts_wall_ms: T - 5000, ts_mono_ns: 0, ts_exch_ms: None, venue: Venue::Lighter, pair: 0, payload: Payload::Link(LinkState::Up) }, &mut vec![]);
+    for pair in [0u16, 1u16] {
+        for (venue, px) in [(Venue::Hyperliquid, 100.0), (Venue::Lighter, 100.0)] {
+            e.on_event(&Event {
+                ts_wall_ms: T - 2000, ts_mono_ns: 0, ts_exch_ms: Some(T - 2000), venue, pair,
+                payload: Payload::BookSnapshot {
+                    bids: vec![Level { px: Px::from_f64(px), qty: Qty::from_f64(1000.0) }],
+                    asks: vec![Level { px: Px::from_f64(px + 0.01), qty: Qty::from_f64(1000.0) }],
+                    nonce: Some(1),
+                },
+            }, &mut vec![]);
+            e.on_event(&Event {
+                ts_wall_ms: T - 2000, ts_mono_ns: 0, ts_exch_ms: None, venue, pair,
+                payload: Payload::Ctx(CtxUpdate { oracle: Some(100.0), index: Some(100.0), mark: Some(100.0), ..Default::default() }),
+            }, &mut vec![]);
+        }
+    }
+    e.on_tick(T - 1000, &mut vec![]); // 预热两个品种，μ ≈ 0
+
+    // 品种 0（AAA）边际 +15bp，品种 1（BBB）边际 +45bp；全局总名义额上限只够开 1 笔（$600）
+    for (pair, hl_px) in [(0u16, 100.15), (1u16, 100.45)] {
+        e.on_event(&Event {
+            ts_wall_ms: T, ts_mono_ns: 0, ts_exch_ms: Some(T), venue: Venue::Hyperliquid, pair,
+            payload: Payload::BookSnapshot {
+                bids: vec![Level { px: Px::from_f64(hl_px), qty: Qty::from_f64(1000.0) }],
+                asks: vec![Level { px: Px::from_f64(hl_px + 0.01), qty: Qty::from_f64(1000.0) }],
+                nonce: None,
+            },
+        }, &mut vec![]);
+        e.on_event(&Event {
+            ts_wall_ms: T, ts_mono_ns: 0, ts_exch_ms: Some(T), venue: Venue::Lighter, pair,
+            payload: Payload::BookSnapshot {
+                bids: vec![Level { px: Px::from_f64(99.99), qty: Qty::from_f64(1000.0) }],
+                asks: vec![Level { px: Px::from_f64(100.00), qty: Qty::from_f64(1000.0) }],
+                nonce: Some(2),
+            },
+        }, &mut vec![]);
+    }
+    let mut tp = TradeParams::default();
+    tp.size_grid_max = 1;
+    tp.risk.max_total_notional_usd = 600.0;
+    let lane = LaneCfg {
+        id: LaneId(0), name: "l".into(), group: 0, tier: LighterTier::Standard, algo: Algo::E1, first_leg: FirstLeg::Hyperliquid, enabled: true,
+        hl_account: "0xA".into(), hl_signer: "0xB".into(), lighter_l1: "0xC".into(), lighter_account_index: 1, bucket_hl: 0, bucket_lighter: 1,
+    };
+    let mut t = Trader::new(tp, vec![lane]);
+    t.control(Control::Resume, T, &mut vec![]);
+    for pair in [0u16, 1u16] {
+        for v in [Venue::Hyperliquid, Venue::Lighter] {
+            t.on_position(&PositionUpdate { ts_ms: T, lane: LaneId(0), venue: v, pair, size: Qty::ZERO });
+            t.on_margin(LaneId(0), v, MarginView { equity_usd: 10_000.0, margin_used_usd: 0.0, available_usd: 10_000.0 });
+        }
+    }
+    let mut out = vec![];
+    t.decide_opens(T, &e, &mut out);
+    let opened: Vec<u16> = out.iter().filter_map(|c| if let Command::Place(r) = c { Some(r.pair) } else { None }).collect();
+    assert_eq!(opened, vec![1], "额度只够一笔时应优先把额度分给超额边际更高的品种 1（BBB）而非排在前面的品种 0（AAA）");
+
+    // 防对锁测试：品种 0 持有 Minus 仓位，即使出现 Plus 强信号也不得再开 Plus 对锁仓
+    let mut tp2 = TradeParams::default();
+    tp2.size_grid_max = 1;
+    let lane2 = LaneCfg {
+        id: LaneId(0), name: "l".into(), group: 0, tier: LighterTier::Standard, algo: Algo::E1, first_leg: FirstLeg::Hyperliquid, enabled: true,
+        hl_account: "0xA".into(), hl_signer: "0xB".into(), lighter_l1: "0xC".into(), lighter_account_index: 1, bucket_hl: 0, bucket_lighter: 1,
+    };
+    let mut t2 = Trader::new(tp2, vec![lane2]);
+    t2.control(Control::Resume, T, &mut vec![]);
+    t2.port.open_lot(OpenFill {
+        lane: LaneId(0), pair: 0, dir: Dir::Minus, layer: 0,
+        qty: Qty::from_f64(1.0), px_a: 100.0, px_b: 100.0, fees_usd: 0.0,
+        ts: T - 5000, expected_margin_bp: 10.0, mu_bp: 0.0,
+    });
+    for pair in [0u16, 1u16] {
+        for v in [Venue::Hyperliquid, Venue::Lighter] {
+            t2.on_position(&PositionUpdate { ts_ms: T, lane: LaneId(0), venue: v, pair, size: Qty::ZERO });
+            t2.on_margin(LaneId(0), v, MarginView { equity_usd: 10_000.0, margin_used_usd: 0.0, available_usd: 10_000.0 });
+        }
+    }
+    let mut out2 = vec![];
+    t2.decide_opens(T, &e, &mut out2);
+    let pairs2: Vec<u16> = out2.iter().filter_map(|c| if let Command::Place(r) = c { Some(r.pair) } else { None }).collect();
+    assert_eq!(pairs2, vec![1], "持有 Minus 仓位的品种 0 不得再开 Plus 对锁仓");
+}
+
+

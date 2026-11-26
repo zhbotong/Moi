@@ -7,6 +7,23 @@ use crate::cost::Fees;
 /// Lighter 账户等级：定义在 `moi-core`（与 `moi-accounts` 共用同一个类型）。
 pub use moi_core::LighterTier;
 
+/// 美股时段（`nyse`）在周末/节假日是否允许开仓。
+/// 设为 `on` 时仍保留 NYSE 日历语义：非交易时段继续启用盘外估计器与 Hyperliquid LULD 保护，
+/// 避免直接改成 `24x7` 把美股 LULD 带保护一并关掉。
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WeekendOpens {
+    #[default]
+    Off,
+    On,
+}
+
+impl WeekendOpens {
+    pub fn allows(self) -> bool {
+        self == Self::On
+    }
+}
+
 /// 两家交易所的手续费表（bp，每一笔、每一边；**负数 = 返佣**）。
 ///
 /// 默认值是 Top 设计文档的起步值，**不是你账户的真实费率**：交易所的实际费率取决于 14 天成交量档位、
@@ -150,6 +167,12 @@ pub struct Params {
     pub depth_frac: f64,
     /// 开盘后 / 收盘前只平不开的窗口（分钟）
     pub open_close_window_min: u32,
+    /// 美股时段（`nyse`）周末/节假日是否允许开仓（保留 LULD 保护与盘外估计器）
+    pub weekend_opens: WeekendOpens,
+    /// 非交易时段（盘前/盘后/夜盘/允许开仓时的周末）开仓阈值倍数（默认 1.5）
+    pub off_hours_threshold_mult: f64,
+    /// 非交易时段单笔规模倍数（默认 0.5）
+    pub off_hours_size_mult: f64,
     /// 最小名义额（美元）
     pub min_notional_usd: f64,
     /// 非交易时段距 Hyperliquid LULD 带边小于该比例（默认 1%）：该方向不开仓，估计器也丢弃这个采样
@@ -195,6 +218,9 @@ impl Default for Params {
             depth_slip_bp: 10.0,
             depth_frac: 0.30,
             open_close_window_min: 2,
+            weekend_opens: WeekendOpens::Off,
+            off_hours_threshold_mult: 1.5,
+            off_hours_size_mult: 0.5,
             min_notional_usd: 10.0,
             luld_edge_frac: 0.01,
             min_book_levels: 1,

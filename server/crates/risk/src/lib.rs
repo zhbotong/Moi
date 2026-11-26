@@ -51,6 +51,8 @@ pub struct RiskLimits {
     pub stop_floor_bp: f64,
     pub stop_sigma_mult: f64,
     pub stop_cooldown_ms: i64,
+    /// 止损防插针确认时长（毫秒）：亏损须持续达到止损线超过该时长才执行（单次 ≥ 2× 止损线时立即止损；0 = 立即）
+    pub stop_confirm_ms: i64,
 }
 impl Default for RiskLimits {
     fn default() -> Self {
@@ -73,6 +75,7 @@ impl Default for RiskLimits {
             stop_floor_bp: 20.0,
             stop_sigma_mult: 4.0,
             stop_cooldown_ms: 15 * 60_000,
+            stop_confirm_ms: 2_500,
         }
     }
 }

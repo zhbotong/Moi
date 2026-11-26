@@ -38,10 +38,11 @@ pub struct IntentSpec {
     pub mode: ExecMode,
 }
 
-/// 两腿依次以 IOC 执行
+/// 第一腿执行模式：Taker（双边 IOC）或 Maker（第一腿 Post-Only ALO 挂单，成交后第二腿 IOC 对冲）
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ExecMode {
     Taker,
+    Maker,
 }
 
 impl IntentSpec {
@@ -97,7 +98,8 @@ pub struct Intent {
     pub first_cid: ClientId,
     pub second_cid: Option<ClientId>,
     pub hedge_qty: Qty,
-
+    /// Maker 挂单是否已发出撤单指令（防重复撤单）
+    pub cancel_sent: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -127,10 +129,12 @@ pub struct ExecParams {
     pub cover_max_ms: i64,
     /// 守护订单多久没有终态就转为未知并对账
     pub guard_watch_ms: i64,
+    /// 止盈平仓在 Hyperliquid 第一腿使用 Post-Only（Maker）挂单的等待上限（毫秒；0 = 关闭，纯 IOC）
+    pub maker_tp_ms: i64,
 }
 impl Default for ExecParams {
     fn default() -> Self {
-        Self { t1_ms: 2500, t2_ms: 2500, hedge_slip_floor_bp: 15.0, hedge_slip_sigma_mult: 3.0, cover_max_ms: 3000, guard_watch_ms: 2500 }
+        Self { t1_ms: 2500, t2_ms: 2500, hedge_slip_floor_bp: 15.0, hedge_slip_sigma_mult: 3.0, cover_max_ms: 3000, guard_watch_ms: 2500, maker_tp_ms: 0 }
     }
 }
 
@@ -138,6 +142,8 @@ impl Default for ExecParams {
 enum TimerKind {
     T1,
     T2,
+    /// Maker 第一腿挂单等待超时：超时即发撤单并启动 T1 撤单确认看门狗
+    MakerTimeout,
     /// 订单结果未知时，每隔一段时间重新对账（订单可能很晚才到达交易所）
     Recon(ClientId),
     /// 守护订单的看门狗：超时仍没有终态就转 Unknown 并对账
@@ -265,12 +271,41 @@ impl Exec {
         out.push(Command::Timer { at_ms, token });
     }
 
-    /// 开始一个意图：发第一腿 IOC。
+    /// 仍在挂单中（且尚未发撤单）的 Maker 平仓意图：返回 `(intent_id, lot_id)`
+    pub fn resting_maker_closes(&self) -> Vec<(u64, u64)> {
+        self.intents
+            .values()
+            .filter_map(|i| match &i.spec.kind {
+                IntentKind::Close { lot, .. } if i.state == IntentState::First && i.spec.mode == ExecMode::Maker && !i.cancel_sent => Some((i.id, *lot)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 主动撤掉一笔仍在挂单中的 Maker 第一腿（用于止损/强平/行情变化时立刻退出挂单）
+    pub fn cancel_resting_maker(&mut self, id: u64, now_ms: i64, out: &mut Vec<Command>) -> bool {
+        let Some(cid) = self.intents.get_mut(&id).and_then(|it| {
+            if it.state == IntentState::First && it.spec.mode == ExecMode::Maker && !it.cancel_sent {
+                it.cancel_sent = true;
+                Some(it.first_cid)
+            } else {
+                None
+            }
+        }) else {
+            return false;
+        };
+        out.push(Command::Cancel { cid });
+        self.timer(now_ms + self.params.t1_ms, id, TimerKind::T1, out);
+        true
+    }
+
+    /// 开始一个意图：Taker 发第一腿 IOC，Maker 发第一腿 Post-Only（ALO）。
     pub fn start(&mut self, spec: IntentSpec, now_ms: i64, out: &mut Vec<Command>) -> u64 {
         let id = self.next_intent;
         self.next_intent += 1;
         let cid = ClientId { lane: spec.lane.0, intent: id, leg: 0, attempt: 0 };
         let class = if spec.is_close() { Class::Close } else { Class::Open };
+        let tif = if spec.mode == ExecMode::Maker { Tif::Alo } else { Tif::Ioc };
         let req = OrderReq {
             cid,
             venue: spec.first,
@@ -278,17 +313,21 @@ impl Exec {
             side: spec.side_on(spec.first),
             qty: spec.qty,
             limit_px: spec.first_limit,
-            tif: Tif::Ioc,
+            tif,
             reduce_only: spec.is_close(),
             class,
             expire_ms: None,
         };
         self.orders.insert(cid, OrderRec::new(req.clone(), now_ms));
         out.push(Command::Place(req));
-        self.timer(now_ms + self.params.t1_ms, id, TimerKind::T1, out);
+        if spec.mode == ExecMode::Maker {
+            self.timer(now_ms + self.params.maker_tp_ms.max(500), id, TimerKind::MakerTimeout, out);
+        } else {
+            self.timer(now_ms + self.params.t1_ms, id, TimerKind::T1, out);
+        }
         self.intents.insert(
             id,
-            Intent { id, spec, state: IntentState::First, created_ms: now_ms, legs: Default::default(), first_cid: cid, second_cid: None, hedge_qty: Qty::ZERO },
+            Intent { id, spec, state: IntentState::First, created_ms: now_ms, legs: Default::default(), first_cid: cid, second_cid: None, hedge_qty: Qty::ZERO, cancel_sent: false },
         );
         id
     }
@@ -351,6 +390,10 @@ impl Exec {
                 acc.fees_usd += fee;
             }
             res.push(ExecOut::Fill { intent: intent_id, lane, pair, venue, side, qty, px, fee_usd: fee, guard: leg == 2, ts_ms: ev.ts_ms });
+            // Maker 挂单发生部分成交且尚未终结时，立刻撤掉剩余挂单，尽快进入对冲腿，避免长时间单腿敞口
+            if !terminal && leg == 0 {
+                let _ = self.cancel_resting_maker(intent_id, now_ms, out);
+            }
         }
         if let OrderState::Rejected = self.orders.get(&ev.cid).map(|o| o.state).unwrap_or(OrderState::New) {
             res.push(ExecOut::Rejected { intent: intent_id, venue, reason: reject.clone().unwrap_or_default() });
@@ -377,7 +420,9 @@ impl Exec {
         let actual = rec.filled;
         let filled = Qty((actual.0 / step.0.max(1)) * step.0.max(1));
         if actual.0 == 0 {
-            let reason = rec.reject_reason.clone().unwrap_or_else(|| "第一腿未成交".into());
+            let reason = rec.reject_reason.clone().unwrap_or_else(|| {
+                if spec.mode == ExecMode::Maker { "挂单超时已撤".into() } else { "第一腿未成交".into() }
+            });
             self.intents.get_mut(&id).unwrap().state = IntentState::Aborted;
             res.push(ExecOut::Aborted { intent: id, reason });
             return;
@@ -465,6 +510,9 @@ impl Exec {
         }
         let Some(state) = self.intents.get(&id).map(|i| i.state) else { return };
         match (kind, state) {
+            (TimerKind::MakerTimeout, IntentState::First) => {
+                let _ = self.cancel_resting_maker(id, now_ms, out);
+            }
             (TimerKind::T1, IntentState::First) => {
                 // 第一腿结果未知：不重发，立即对账；守护按持仓判断是否有敞口
                 let cid = self.intents[&id].first_cid;
@@ -614,5 +662,48 @@ mod tests {
         let c = ClientId { lane: 3, intent: 3_000_000_123, leg: 1, attempt: 2 };
         assert_eq!(ClientId::from_lt(c.to_lt()), c);
         assert_eq!(ClientId::from_hl(c.to_hl([1, 2, 3, 4, 5])), Some(c));
+    }
+
+    struct StubQuotes;
+    impl Quotes for StubQuotes {
+        fn vwap(&self, _pair: u16, _venue: Venue, _buy: bool, _q: Qty) -> Option<f64> { Some(100.0) }
+        fn best(&self, _pair: u16, _venue: Venue) -> Option<(f64, f64)> { Some((99.9, 100.1)) }
+        fn sigma_1s(&self, _pair: u16) -> f64 { 0.0 }
+        fn rule(&self, _pair: u16, _venue: Venue) -> PriceRule { PriceRule::Lt { price_decimals: 2 } }
+        fn qty_step(&self, _pair: u16) -> Qty { Qty::from_f64(0.01) }
+    }
+
+    #[test]
+    fn maker_first_places_alo_cancels_on_partial_or_timeout_and_hedges_fill() {
+        use moi_core::trade::{DoneReason, OrderEventKind};
+        let mut e = Exec::new(ExecParams { maker_tp_ms: 2000, ..ExecParams::default() });
+        let spec = IntentSpec {
+            lane: LaneId(0), pair: 0, dir: Dir::Plus,
+            kind: IntentKind::Close { lot: 7, reason: "take-profit".into() },
+            qty: Qty::from_f64(2.0), first: Venue::Hyperliquid, first_limit: Px::from_f64(99.9), mode: ExecMode::Maker,
+        };
+        // 1) 超时撤单
+        let mut out = vec![];
+        let id1 = e.start(spec.clone(), 1000, &mut out);
+        let req1 = out.iter().find_map(|c| if let Command::Place(r) = c { Some(r.clone()) } else { None }).unwrap();
+        assert_eq!(req1.tif, Tif::Alo);
+        let tok1 = out.iter().find_map(|c| if let Command::Timer { at_ms, token } = c { assert_eq!(*at_ms, 3000); Some(*token) } else { None }).unwrap();
+        let mut out2 = vec![]; let mut res = vec![];
+        e.on_timer(tok1, 3000, &mut out2, &mut res);
+        assert!(out2.iter().any(|c| matches!(c, Command::Cancel { cid } if *cid == req1.cid)));
+        e.on_order_event(&OrderEvent { ts_ms: 3100, cid: req1.cid, kind: OrderEventKind::Done { reason: DoneReason::Canceled } }, 3100, &StubQuotes, &mut out2, &mut res);
+        assert!(res.iter().any(|r| matches!(r, ExecOut::Aborted { intent, reason } if *intent == id1 && reason == "挂单超时已撤")));
+
+        // 2) 部分成交立刻撤剩余挂单，终结后马上发对冲腿 IOC
+        let mut out3 = vec![];
+        let id2 = e.start(spec, 4000, &mut out3);
+        let req2 = out3.iter().find_map(|c| if let Command::Place(r) = c { Some(r.clone()) } else { None }).unwrap();
+        let mut out4 = vec![]; let mut res2 = vec![];
+        e.on_order_event(&OrderEvent { ts_ms: 4200, cid: req2.cid, kind: OrderEventKind::Fill { qty: Qty::from_f64(0.5), px: Px::from_f64(99.9), fee_usd: 0.01 } }, 4200, &StubQuotes, &mut out4, &mut res2);
+        assert!(out4.iter().any(|c| matches!(c, Command::Cancel { cid } if *cid == req2.cid)), "部分成交应立刻撤单");
+        e.on_order_event(&OrderEvent { ts_ms: 4250, cid: req2.cid, kind: OrderEventKind::Done { reason: DoneReason::Canceled } }, 4250, &StubQuotes, &mut out4, &mut res2);
+        let hedge = out4.iter().find_map(|c| if let Command::Place(r) = c { Some(r.clone()) } else { None }).expect("应发第二腿 IOC 对冲");
+        assert_eq!((hedge.venue, hedge.tif, hedge.qty), (Venue::Lighter, Tif::Ioc, Qty::from_f64(0.5)));
+        assert_eq!(e.intent(id2).unwrap().state, IntentState::Hedge);
     }
 }

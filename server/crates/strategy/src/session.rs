@@ -66,17 +66,22 @@ impl SessionState {
     }
     /// 开仓阈值倍数（附录 D.2）
     pub fn threshold_mult(self) -> f64 {
-        match self {
-            SessionState::Rth | SessionState::Continuous => 1.0,
-            _ => 1.5,
-        }
+        self.threshold_mult_with(1.5)
+    }
+    /// 按配置的盘外倍数计算开仓阈值倍数
+    pub fn threshold_mult_with(self, off_mult: f64) -> f64 {
+        if self.is_rth() { 1.0 } else { off_mult }
     }
     /// 仓位上限倍数
     pub fn size_mult(self) -> f64 {
+        self.size_mult_with(0.5, false)
+    }
+    /// 按配置的盘外仓位倍数与周末开关计算仓位倍数
+    pub fn size_mult_with(self, off_mult: f64, allow_weekend: bool) -> f64 {
         match self {
             SessionState::Rth | SessionState::Continuous => 1.0,
-            SessionState::Pre | SessionState::Post | SessionState::Ovn => 0.5,
-            SessionState::Weekend | SessionState::Holiday => 0.0,
+            SessionState::Pre | SessionState::Post | SessionState::Ovn => off_mult,
+            SessionState::Weekend | SessionState::Holiday => if allow_weekend { off_mult } else { 0.0 },
         }
     }
 }
@@ -132,7 +137,11 @@ impl SessionInfo {
     }
     /// 新开仓是否允许（不含其他风控）
     pub fn opens_allowed(&self) -> bool {
-        !self.close_only_window && !matches!(self.state, SessionState::Weekend | SessionState::Holiday)
+        self.opens_allowed_with(false)
+    }
+    /// 新开仓是否允许（可显式放行周末/节假日，同时保留 NYSE LULD 保护与盘外估计器）
+    pub fn opens_allowed_with(&self, allow_weekend: bool) -> bool {
+        !self.close_only_window && (allow_weekend || !matches!(self.state, SessionState::Weekend | SessionState::Holiday))
     }
 }
 

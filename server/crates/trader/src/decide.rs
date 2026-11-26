@@ -137,28 +137,44 @@ pub fn pick_first(lane: &LaneCfg, eng: &Engine, pair: u16, dir: Dir, is_close: b
     }
 }
 
-/// lot 的平仓决策：止损 > 时间止损 > 止盈（结合 x−μ 均值回归程度与时间衰减，资金费有利时在整点前推迟）。
-pub fn decide_close(p: &TradeParams, limits: &RiskLimits, l: &Lot, eng: &Engine, now_ms: i64, info: SessionInfo) -> Option<&'static str> {
+/// 计算一个 lot 当前的即时净盈亏（bp）与止损线（bp），供平仓决策和止损防插针确认共用。
+pub fn lot_pnl_and_stop(l: &Lot, eng: &Engine, limits: &RiskLimits) -> Option<(f64, f64)> {
     let i = l.pair as usize;
     let eps = eng.close_cost_bp(i, l.dir, l.qty)?;
     let (fa, fb) = eng.pair_fees(i);
     let est_close_fee_bp = fa.taker_bp + fb.taker_bp;
     let fees_open_bp = l.fees_usd / l.notional_open_usd.max(1e-9) * 1e4;
-    // pnl_lot = e_open − ε_close + 累计资金费 − 已付手续费 − 预计平仓手续费
     let pnl = l.entry_edge_bp - eps + l.funding_bp - fees_open_bp - est_close_fee_bp;
-    let age_ms = now_ms - l.open_ts;
     let stop = limits.s_stop(eng.sigma_x(i));
+    Some((pnl, stop))
+}
+
+/// lot 的平仓决策：止损 > 时间止损（有利资金费可适度延展）> 止盈（结合 x−μ 均值回归程度与时间衰减，资金费有利时在整点前推迟）。
+pub fn decide_close(p: &TradeParams, limits: &RiskLimits, l: &Lot, eng: &Engine, now_ms: i64, info: SessionInfo) -> Option<&'static str> {
+    let i = l.pair as usize;
+    let (pnl, stop) = lot_pnl_and_stop(l, eng, limits)?;
+    let age_ms = now_ms - l.open_ts;
     if pnl <= -stop {
         return Some("stop");
     }
-    // 时间止损：RTH 开的 lot 最长 24 小时；非交易时段开的 lot 持有到下一个开盘后 30 分钟
-    // 开仓当时这一对处在什么时段：按这一对自己的时段规则判断（全天候的对永远算正常时段）
+    let (fa_r, fb_r) = eng.funding_bp_h(i);
+    let rate = match l.dir {
+        Dir::Plus => fa_r - fb_r,
+        Dir::Minus => fb_r - fa_r,
+    };
+    // 时间止损：RTH 开的 lot 最长 h_max_rth_hours；非交易时段开的 lot 持有到下一个开盘后 N 分钟。
+    // 若当前净资金费明显有利且未深套，则软化时间止损（最多延长至 2× h_max_rth_hours），避免在正 carry 仓位上强行吃点差割肉。
     let opened_rth = eng.session_info_of(i, l.open_ts).state.is_rth();
-    if opened_rth {
-        if age_ms as f64 >= p.h_max_rth_hours * 3_600_000.0 {
-            return Some("time-stop");
-        }
-    } else if info.state.is_rth() && info.mins_since_open.map_or(false, |m| m >= p.off_hours_exit_after_open_min) && age_ms > 3_600_000 {
+    let time_due = if opened_rth {
+        age_ms as f64 >= p.h_max_rth_hours * 3_600_000.0
+    } else {
+        info.state.is_rth() && info.mins_since_open.map_or(false, |m| m >= p.off_hours_exit_after_open_min) && age_ms > 3_600_000
+    };
+    let carry_favors_hold = p.funding_defer_min_bp_h > 0.0
+        && rate > p.funding_defer_min_bp_h
+        && pnl > -stop / 2.0
+        && (age_ms as f64) < p.h_max_rth_hours * 2.0 * 3_600_000.0;
+    if time_due && !carry_favors_hold {
         return Some("time-stop");
     }
     let age_min = age_ms as f64 / 60_000.0;
@@ -184,11 +200,6 @@ pub fn decide_close(p: &TradeParams, limits: &RiskLimits, l: &Lot, eng: &Engine,
             }
         }
         // 资金费感知：下一个整点资金费对该 lot 有利，且离整点不远 → 推迟到整点之后（不得违反止损）
-        let (fa_r, fb_r) = eng.funding_bp_h(i);
-        let rate = match l.dir {
-            Dir::Plus => fa_r - fb_r,
-            Dir::Minus => fb_r - fa_r,
-        };
         let minutes_to_hour = 60 - ((now_ms / 60_000) % 60);
         if rate > p.funding_defer_min_bp_h && minutes_to_hour <= p.funding_defer_window_min && pnl > -stop / 2.0 {
             return None;

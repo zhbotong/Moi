@@ -2,15 +2,15 @@
 use super::*;
 use moi_core::Px;
 
-/// Conservative per-unit proceeds from closing a slice, including actual entry fees.
-/// Positive accrued funding is not spent again after a partial close.
+/// Conservative per-unit proceeds from closing a slice, including actual entry fees
+/// and pro-rata accrued funding (divided by `qty_open`, so slices sum to exactly 1x funding).
 fn close_net_unit(l: &Lot, a: f64, b: f64, fees: (f64, f64)) -> f64 {
     let gross = match l.dir {
         Dir::Plus => l.px_a_open - a + b - l.px_b_open,
         Dir::Minus => a - l.px_a_open + l.px_b_open - b,
     };
     let q = l.qty_open.to_f64().max(1e-9);
-    gross - l.fees_usd / q - (a * fees.0 + b * fees.1) / 1e4 + l.funding_bp.min(0.0) / 1e4 * l.notional_open_usd / q
+    gross - l.fees_usd / q - (a * fees.0 + b * fees.1) / 1e4 + l.funding_bp / 1e4 * l.notional_open_usd / q
 }
 
 pub(super) fn profit_limit(p: &TradeParams, l: &Lot, eng: &Engine, first: Venue, qty: Qty, normal: f64, now: i64) -> Option<(Px, serde_json::Value)> {
@@ -21,9 +21,11 @@ pub(super) fn profit_limit(p: &TradeParams, l: &Lot, eng: &Engine, first: Venue,
     let current_first = eng.vwap(l.pair as usize, first, first_side == Side::Buy, qty)?;
     let current_second = eng.vwap(l.pair as usize, second, second_side == Side::Buy, qty)?;
     let sigma = eng.sigma_1s(l.pair as usize).max(0.0);
-    // 止盈预算使用常态补腿滑点预留（tp_hedge_reserve_bp）+ 延迟波动缓冲，不再扣除极端保护限价 hedge_slip_floor_bp
+    // 止盈预算使用常态补腿滑点预留（tp_hedge_reserve_bp）+ 第二腿往返延迟波动缓冲
+    // （第一腿已有自身限价保护，敞口风险仅在第二腿对冲往返期间）
     let hedge_slip = p.tp_hedge_reserve_bp.max(0.0);
-    let latency_buffer = sigma * ((p.latency_hl_ms + p.latency_lighter_ms).max(0) as f64 / 1000.0).sqrt();
+    let second_lat_ms = if second == Venue::Hyperliquid { p.latency_hl_ms } else { p.latency_lighter_ms };
+    let latency_buffer = sigma * (second_lat_ms.max(0) as f64 / 1000.0).sqrt();
     let reserve = hedge_slip + latency_buffer;
     let second_bound = current_second * (1.0 + if second_side == Side::Buy { reserve } else { -reserve } / 1e4);
     let (fa, fb) = eng.pair_fees(l.pair as usize);
@@ -72,10 +74,60 @@ pub(super) fn profit_limit(p: &TradeParams, l: &Lot, eng: &Engine, first: Venue,
     }
     Some((
         rounded,
-        serde_json::json!({"stage":"close_budget", "lot":l.id, "pair":l.pair,
+        serde_json::json!({"stage":"close_budget", "mode":"taker", "lot":l.id, "pair":l.pair,
         "qty":qty.to_f64(), "trigger_target_bp":trigger_target_bp, "target_bp":target_bp, "target_usd":target_unit * qty.to_f64(),
         "planned_net_usd":planned, "carried_shortfall_usd":carried_shortfall, "hedge_slip_bp":hedge_slip, "latency_buffer_bp":latency_buffer,
         "first_limit":rounded.to_f64(), "second_price_bound":second_bound}),
+    ))
+}
+
+/// Hyperliquid 第一腿被动挂单（Post-Only ALO）止盈定价：
+/// 挂在 HL 本侧盘口最优价（买挂买一、卖挂卖一），严格不穿越对手盘且按 HL Maker 费率 + Lighter Taker 费率满足净利下限。
+pub(super) fn profit_limit_maker(p: &TradeParams, l: &Lot, eng: &Engine, qty: Qty, now: i64) -> Option<(Px, serde_json::Value)> {
+    let first = Venue::Hyperliquid;
+    let second = Venue::Lighter;
+    let (first_side, second_side) = l.dir.close_sides();
+    let (bid, ask) = eng.best_bid_ask(l.pair as usize, first)?;
+    if !(bid > 0.0 && ask > bid) {
+        return None;
+    }
+    let current_second = eng.vwap(l.pair as usize, second, second_side == Side::Buy, qty)?;
+    let sigma = eng.sigma_1s(l.pair as usize).max(0.0);
+    let hedge_slip = p.tp_hedge_reserve_bp.max(0.0);
+    let latency_buffer = sigma * (p.latency_lighter_ms.max(0) as f64 / 1000.0).sqrt();
+    let reserve = hedge_slip + latency_buffer;
+    let second_bound = current_second * (1.0 + if second_side == Side::Buy { reserve } else { -reserve } / 1e4);
+    let (fa, fb) = eng.pair_fees(l.pair as usize);
+    let fees = (fa.maker_bp, fb.taker_bp);
+    let trigger_target_bp = p
+        .p_floor_bp
+        .max(p.p0_bp * (-((now - l.open_ts).max(0) as f64 / 60_000.0) / p.tau_decay_min).exp());
+    let target_bp = p.p_floor_bp;
+    let floor_unit = target_bp / 1e4 * l.notional_open_usd / l.qty_open.to_f64().max(1e-9);
+    let past_net = if l.close_qty > 0.0 {
+        close_net_unit(l, l.close_a_cost / l.close_qty, l.close_b_cost / l.close_qty, (0.0, 0.0)) * l.close_qty - l.close_fees_usd
+    } else {
+        0.0
+    };
+    let carried_shortfall = (floor_unit * l.close_qty - past_net).max(0.0);
+    let target_unit = floor_unit + carried_shortfall / l.qty.to_f64().max(1e-9);
+    let passive_raw = if first_side == Side::Buy { bid } else { ask };
+    let rounded = EngQuotes(eng).rule(l.pair, first).round(passive_raw, first_side);
+    let rpx = rounded.to_f64();
+    // 严格校验 Post-Only 不穿盘
+    if (first_side == Side::Buy && rpx >= ask - 1e-9) || (first_side == Side::Sell && rpx <= bid + 1e-9) {
+        return None;
+    }
+    let planned = close_net_unit(l, rpx, second_bound, fees) * qty.to_f64();
+    if planned + 1e-8 < target_unit * qty.to_f64() {
+        return None;
+    }
+    Some((
+        rounded,
+        serde_json::json!({"stage":"close_budget", "mode":"maker", "lot":l.id, "pair":l.pair,
+        "qty":qty.to_f64(), "trigger_target_bp":trigger_target_bp, "target_bp":target_bp, "target_usd":target_unit * qty.to_f64(),
+        "planned_net_usd":planned, "carried_shortfall_usd":carried_shortfall, "hedge_slip_bp":hedge_slip, "latency_buffer_bp":latency_buffer,
+        "first_limit":rpx, "second_price_bound":second_bound}),
     ))
 }
 

@@ -12,6 +12,6 @@ pub mod view;
 
 pub use engine::{DirEval, Engine, EngineOut, PairMeta};
 pub use micro::MicroView;
-pub use params::{FeeTable, LighterTier, Params};
+pub use params::{FeeTable, LighterTier, Params, WeekendOpens};
 pub use session::{et_day_key, Calendar, CalendarCoverage, CoverageState, SessionInfo, SessionKind, SessionState};
 pub use view::{Bar, PairView};

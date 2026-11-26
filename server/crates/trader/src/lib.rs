@@ -147,6 +147,10 @@ pub struct Trader {
     recent_open_lots: std::collections::VecDeque<(u64, u64)>,
     /// 本轮敞口中已明确触发“最小下单额/最小数量”拒单的 (lane, pair, venue)，守护不再反复撞墙
     min_order_rejected: std::collections::HashSet<(LaneId, u16, Venue)>,
+    /// 止损防插针确认：记录每个 lot 连续触及止损线的起始时间
+    stop_breach_since: HashMap<u64, i64>,
+    /// Maker 止盈挂单超时或 Post-Only 被拒后的短期回退冷却（lot_id -> 截止时间），期间改用 IOC 止盈
+    maker_fallback_until: HashMap<u64, i64>,
 }
 
 fn venue_str(v: Venue) -> &'static str {
@@ -196,6 +200,8 @@ impl Trader {
             hl_external_positions: false,
             recent_open_lots: std::collections::VecDeque::new(),
             min_order_rejected: std::collections::HashSet::new(),
+            stop_breach_since: HashMap::new(),
+            maker_fallback_until: HashMap::new(),
         }
     }
 
@@ -563,6 +569,10 @@ impl Trader {
                             }
                         }
                         if let IntentKind::Close { lot, .. } = it.spec.kind {
+                            if it.spec.mode == ExecMode::Maker {
+                                // Maker 止盈挂单超时或 Post-Only 穿盘被拒：短期切回 IOC，避免止盈一直空转
+                                self.maker_fallback_until.insert(lot, now_ms + 15_000);
+                            }
                             if let Some(l) = self.port.lot_mut(lot) {
                                 l.closing = false;
                             }
@@ -859,6 +869,27 @@ impl Trader {
     // ---------------------------------------------------------------- 平仓
 
     fn decide_closes(&mut self, now_ms: i64, eng: &Engine, out: &mut Vec<Command>) {
+        // 监控仍在挂单中的 Maker 止盈：一旦进入强平、触及止损/时间止损或不再满足止盈条件，立刻撤单
+        for (intent_id, lot_id) in self.exec.resting_maker_closes() {
+            let should_cancel = if self.flatten_now() || self.risk.must_flatten() {
+                true
+            } else if let Some(l) = self.port.lot(lot_id) {
+                let r = decide::decide_close(&self.p, &self.risk.limits, l, eng, now_ms, eng.session_info_of(l.pair as usize, now_ms));
+                !matches!(r, Some("take-profit"))
+            } else {
+                true
+            };
+            if should_cancel {
+                let mut cmds = Vec::new();
+                if self.exec.cancel_resting_maker(intent_id, now_ms, &mut cmds) {
+                    self.route(cmds, now_ms, out);
+                }
+            }
+        }
+        // 清理已结算 lot 的状态
+        self.stop_breach_since.retain(|id, _| self.port.lot(*id).is_some());
+        self.maker_fallback_until.retain(|id, until| *until > now_ms && self.port.lot(*id).is_some());
+
         let ids: Vec<u64> = self.port.lots().filter(|l| !l.closing).map(|l| l.id).collect();
         let mut closes: Vec<(u64, &'static str)> = Vec::new();
         for id in ids {
@@ -868,7 +899,27 @@ impl Trader {
             } else {
                 decide::decide_close(&self.p, &self.risk.limits, &l, eng, now_ms, eng.session_info_of(l.pair as usize, now_ms))
             };
-            if let Some(r) = reason {
+            let confirmed = match reason {
+                Some("stop") if self.risk.limits.stop_confirm_ms > 0 => {
+                    let severe = decide::lot_pnl_and_stop(&l, eng, &self.risk.limits)
+                        .is_some_and(|(pnl, stop)| pnl <= -2.0 * stop);
+                    if severe {
+                        Some("stop")
+                    } else {
+                        let since = *self.stop_breach_since.entry(id).or_insert(now_ms);
+                        if now_ms - since >= self.risk.limits.stop_confirm_ms {
+                            Some("stop")
+                        } else {
+                            None
+                        }
+                    }
+                }
+                other => {
+                    self.stop_breach_since.remove(&id);
+                    other
+                }
+            };
+            if let Some(r) = confirmed {
                 closes.push((id, r));
             }
         }
@@ -968,26 +1019,41 @@ impl Trader {
             }
         }
         let Some(eps) = eng.close_cost_bp(l.pair as usize, l.dir, qty) else { return false };
-        let (sf, ss) = {
-            let (a, b) = l.dir.close_sides();
-            if first == Venue::Hyperliquid { (a, b) } else { (b, a) }
-        };
-        let Some(other_vwap) = eng.vwap(l.pair as usize, second, ss == Side::Buy, qty) else { return false };
-        let lim = first_leg_close_limit(l.dir, first, other_vwap, eps + tol_bp);
-        let (first_limit, budget) = if reason == "take-profit" {
-            let Some((price, trace)) = execution_policy::profit_limit(&self.p, &l, eng, first, qty, lim, now_ms) else {
-                let key = (l.lane, l.pair);
-                if self.close_budget_notice.get(&key).map_or(true, |last| now_ms - last >= 30_000) {
-                    self.close_budget_notice.insert(key, now_ms);
-                    self.events.push(TradeEvent::Execution(serde_json::json!({"stage":"close_budget_blocked", "stage_ms":now_ms,
-                        "lane":l.lane.0, "pair":l.pair, "lot":lot_id, "qty":qty.to_f64(),
-                        "reason":"cannot_validate_executable_net_floor", "target_bp":self.p.p_floor_bp})));
-                }
-                return false;
+        // 非紧急止盈且启用了 Maker-First（maker_tp_ms > 0）时，优先在 Hyperliquid 挂 Post-Only 顶档单省掉半点差与 Taker 费，
+        // 成交后 Lighter 立刻 IOC 对冲；若挂单超时或被拒则短期回退为普通 IOC 止盈，绝不卡死。
+        let try_maker = reason == "take-profit"
+            && self.p.exec.maker_tp_ms > 0
+            && self.maker_fallback_until.get(&lot_id).is_none_or(|&until| now_ms >= until);
+        let (first, first_limit, mode, budget) = if let Some((price, trace)) = try_maker
+            .then(|| execution_policy::profit_limit_maker(&self.p, &l, eng, qty, now_ms))
+            .flatten()
+        {
+            (Venue::Hyperliquid, price, ExecMode::Maker, Some(trace))
+        } else {
+            let (sf, ss) = {
+                let (a, b) = l.dir.close_sides();
+                if first == Venue::Hyperliquid { (a, b) } else { (b, a) }
             };
-            (price, Some(trace))
-        } else { (EngQuotes(eng).rule(l.pair, first).round(lim, sf), None) };
-        let spec = IntentSpec { lane: l.lane, pair: l.pair, dir: l.dir, kind: IntentKind::Close { lot: lot_id, reason: reason.to_string() }, qty, first, first_limit, mode: ExecMode::Taker };
+            let Some(other_vwap) = eng.vwap(l.pair as usize, second, ss == Side::Buy, qty) else { return false };
+            let lim = first_leg_close_limit(l.dir, first, other_vwap, eps + tol_bp);
+            let (first_limit, budget) = if reason == "take-profit" {
+                let Some((price, trace)) = execution_policy::profit_limit(&self.p, &l, eng, first, qty, lim, now_ms) else {
+                    let key = (l.lane, l.pair);
+                    if self.close_budget_notice.get(&key).map_or(true, |last| now_ms - last >= 30_000) {
+                        self.close_budget_notice.insert(key, now_ms);
+                        self.events.push(TradeEvent::Execution(serde_json::json!({"stage":"close_budget_blocked", "stage_ms":now_ms,
+                            "lane":l.lane.0, "pair":l.pair, "lot":lot_id, "qty":qty.to_f64(),
+                            "reason":"cannot_validate_executable_net_floor", "target_bp":self.p.p_floor_bp})));
+                    }
+                    return false;
+                };
+                (price, Some(trace))
+            } else {
+                (EngQuotes(eng).rule(l.pair, first).round(lim, sf), None)
+            };
+            (first, first_limit, ExecMode::Taker, budget)
+        };
+        let spec = IntentSpec { lane: l.lane, pair: l.pair, dir: l.dir, kind: IntentKind::Close { lot: lot_id, reason: reason.to_string() }, qty, first, first_limit, mode };
         if self.start_intent(spec, now_ms, None, None, out) {
             if let Some(mut trace) = budget {
                 if let Some(TradeEvent::IntentStarted { intent, .. }) = self.events.last() { trace["intent"] = serde_json::json!(intent); }
@@ -1074,16 +1140,18 @@ impl Trader {
     }
 
     fn decide_opens(&mut self, now_ms: i64, eng: &Engine, out: &mut Vec<Command>) {
+        // 第一轮：跨品种收集所有满足条件的最优开仓候选
+        let mut all_cands: Vec<(u16, Dir, decide::OpenChoice, f64)> = Vec::new();
         for pair in 0..eng.pair_count() as u16 {
             if !eng.pair_enabled(pair as usize) || self.risk.pair_disabled(pair) {
                 continue;
             }
-            // 时段是每一对自己的：美股对在周末不能开，同一个 bot 里的全天候对照常可以开
+            // 时段是每一对自己的：美股对保留 NYSE 日历与 LULD 保护，周末是否允许开仓由策略参数控制
             let info = eng.session_info_of(pair as usize, now_ms);
-            if !info.opens_allowed() {
+            if !eng.session_opens_allowed(info) {
                 continue;
             }
-            let size_mult = info.state.size_mult();
+            let size_mult = eng.session_size_mult(info);
             if size_mult <= 0.0 {
                 continue;
             }
@@ -1097,6 +1165,10 @@ impl Trader {
             let ranked = rank_lanes(&self.lanes, &stats, Algo::E1);
             let mut cand: Vec<(Dir, decide::OpenChoice)> = Vec::new();
             for dir in Dir::ALL {
+                // 同品种防对锁：存在反向未平 lot 时不开相反方向新仓，先平旧仓再反手
+                if self.port.layer_count(pair, dir.opposite()) > 0 {
+                    continue;
+                }
                 let layer = self.port.layer_count(pair, dir);
                 if layer >= self.p.layers_max(eng) || self.port.in_cooldown(pair, dir, now_ms) {
                     continue;
@@ -1135,11 +1207,54 @@ impl Trader {
                     }
                 }
             }
-            // 两个方向都满足时，取分数高者（同一品种一次只发一个意图）
+            // 同一品种最多保留一个最优方向
             cand.sort_by(|a, b| b.1.score.partial_cmp(&a.1.score).unwrap_or(std::cmp::Ordering::Equal));
             if let Some((dir, ch)) = cand.into_iter().next() {
-                self.open_from_choice(pair, dir, ch, now_ms, eng, out);
+                all_cands.push((pair, dir, ch, size_mult));
             }
+        }
+        // 第二轮：跨品种按单位名义额超额净利 `(margin_bp - threshold_bp)` 降序优先分配仓位与保证金
+        all_cands.sort_by(|a, b| {
+            let ea = a.2.margin_bp - a.2.threshold_bp;
+            let eb = b.2.margin_bp - b.2.threshold_bp;
+            eb.partial_cmp(&ea)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.2.score.partial_cmp(&a.2.score).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        let multi = all_cands.len() > 1;
+        for (idx, (pair, dir, mut ch, size_mult)) in all_cands.into_iter().enumerate() {
+            if multi && idx > 0 {
+                // 前面高边际品种可能已经占用了全局名义额/保证金/单边总仓位：按最新剩余空间复检（允许自动缩量）
+                let lane_id = ch.lane.unwrap();
+                let room = self.bot_order_room(eng);
+                let mut sizing_params = self.p.clone();
+                if let Some(s) = &mut sizing_params.sizing { s.max_order_usd = room; }
+                let rt = &self.rt[&lane_id];
+                let pair_now = self.port.notional_usd(Some(lane_id), Some(pair)) + self.inflight_open_notional_usd(eng, Some(lane_id), Some(pair));
+                let total_now = self.port.notional_usd(None, None) + self.inflight_open_notional_usd(eng, None, None);
+                let lane_now = self.port.notional_usd(Some(lane_id), None) + self.inflight_open_notional_usd(eng, Some(lane_id), None);
+                let margin_leverage = self.p.sizing.as_ref().map(|s| s.leverage as f64);
+                let ctx_base = |add: f64| OpenCtx {
+                    lane: lane_id,
+                    pair,
+                    dir,
+                    add_notional_usd: add,
+                    pair_notional_usd: pair_now,
+                    total_notional_usd: total_now,
+                    net_delta_after_usd: self.global_net_delta_usd(eng),
+                    lane_notional_after_usd: lane_now + add,
+                    margin_a: rt.margin_a.clone(),
+                    margin_b: rt.margin_b.clone(),
+                    margin_leverage,
+                };
+                let risk = &self.risk;
+                let edge_mult = risk.threshold_mult(pair);
+                let Some(rechecked) = decide::best_open(&sizing_params, eng, pair, dir, ch.layer, size_mult, edge_mult, now_ms, |add| risk.can_open(&ctx_base(add))) else {
+                    continue;
+                };
+                ch = rechecked.with_lane(lane_id);
+            }
+            self.open_from_choice(pair, dir, ch, now_ms, eng, out);
         }
     }
 
