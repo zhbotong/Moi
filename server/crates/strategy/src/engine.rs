@@ -13,9 +13,12 @@ use moi_book::{Book, DeltaError, LighterBook, Side};
 use moi_core::trade::Dir;
 use moi_core::{bp_ln, BookTrace, CtxUpdate, Event, FeedCmd, LinkState, PairCfg, Payload, Qty, Venue, SCALE};
 
-/// HL 的整本快照在线上约每 12 秒一次；超过此年龄就不再确认深度完整。
+/// HL 整本快照新鲜度的下限（15 秒）；实际阈值按 `max(15s, 3 × stale_a_ms)` 随参数放宽，
+/// 避免用户调大 `stale_a_ms` 后仍被写死的 15 秒卡住。
 /// 较新的 BBO 会叠加到最近一次整本快照上刷新顶档并保留一致的深档，但整本快照超龄仍拦截交易。
 const HL_DEPTH_STALE_MS: i64 = 15_000;
+/// 交易所公有行情 WS 整所判活窗口：任一品种收到盘口或上下文帧即视为连接活跃。
+const VENUE_FEED_ALIVE_MS: i64 = 30_000;
 
 /// 启动引导阶段从两所元数据得到的静态信息
 #[derive(Clone, Debug, Default)]
@@ -114,6 +117,8 @@ pub struct Engine {
     cal: Calendar,
     link_a: bool,
     link_b: bool,
+    venue_rx_a: Option<i64>,
+    venue_rx_b: Option<i64>,
     health: EngineHealth,
 }
 
@@ -161,11 +166,25 @@ impl Engine {
                 }
             })
             .collect();
-        Self { pairs, p, cal, link_a: false, link_b: false, health: EngineHealth::default() }
+        Self { pairs, p, cal, link_a: false, link_b: false, venue_rx_a: None, venue_rx_b: None, health: EngineHealth::default() }
     }
 
     pub fn params(&self) -> &Params {
         &self.p
+    }
+    /// Hyperliquid 整本快照的新鲜度上限（毫秒）：至少 15 秒，并随 `stale_a_ms` 按 3 倍放宽。
+    pub fn hl_depth_stale_ms(&self) -> i64 {
+        HL_DEPTH_STALE_MS.max(self.p.stale_a_ms.saturating_mul(3))
+    }
+    /// 某所公有行情 WS 最近是否仍在收帧（任意品种的盘口或上下文均计入）。
+    /// 用于区分“连接断流”与“连接正常但单品种清淡暂无盘口变动”。
+    pub fn venue_feed_alive(&self, venue: Venue, now_ms: i64) -> bool {
+        let (link, rx, stale) = match venue {
+            Venue::Hyperliquid => (self.link_a, self.venue_rx_a, self.p.stale_a_ms),
+            Venue::Lighter => (self.link_b, self.venue_rx_b, self.p.stale_b_ms),
+        };
+        let limit = VENUE_FEED_ALIVE_MS.max(stale);
+        link && rx.is_some_and(|t| now_ms - t <= limit)
     }
     pub fn health(&self) -> EngineHealth {
         let mut h = self.health.clone();
@@ -234,6 +253,10 @@ impl Engine {
                     Venue::Lighter => self.link_b = *st == LinkState::Up,
                 }
                 if *st == LinkState::Down {
+                    match venue {
+                        Venue::Hyperliquid => self.venue_rx_a = None,
+                        Venue::Lighter => self.venue_rx_b = None,
+                    }
                     for pr in &mut self.pairs {
                         match venue {
                             Venue::Hyperliquid => { pr.a.clear(); pr.a_bbo = None; pr.alive_a = None; pr.book_recv_a = None; pr.book_exch_a = None; pr.bbo_recv_a = None; pr.bbo_exch_a = None; }
@@ -243,6 +266,10 @@ impl Engine {
                 }
             }
             (payload, venue) => {
+                match venue {
+                    Venue::Hyperliquid => self.venue_rx_a = Some(ev.ts_wall_ms),
+                    Venue::Lighter => self.venue_rx_b = Some(ev.ts_wall_ms),
+                }
                 let Some(pr) = self.pairs.get_mut(ev.pair as usize) else { return };
                 let applied = match (payload, venue) {
                     (Payload::BookSnapshot { bids, asks, .. }, Venue::Hyperliquid) => {
@@ -412,7 +439,7 @@ impl Engine {
         let pr = &self.pairs[i];
         if !(self.link_a && self.link_b)
             || !self.fresh(pr.alive_a, now_ms, self.p.stale_a_ms)
-            || pr.a_depth_age(now_ms).is_none_or(|age| age > HL_DEPTH_STALE_MS)
+            || pr.a_depth_age(now_ms).is_none_or(|age| age > self.hl_depth_stale_ms())
             || !self.fresh(pr.alive_b, now_ms, self.p.stale_b_ms)
             || !Self::books_ok(pr, self.p.min_book_levels)
         {
@@ -629,7 +656,7 @@ impl Engine {
     pub fn venue_ok(&self, i: usize, venue: Venue, now_ms: i64) -> bool {
         let pr = &self.pairs[i];
         match venue {
-            Venue::Hyperliquid => self.link_a && self.fresh(pr.alive_a, now_ms, self.p.stale_a_ms) && pr.a_depth_age(now_ms).is_some_and(|age| age <= HL_DEPTH_STALE_MS) && !pr.a_quote().is_one_sided() && !pr.a_quote().is_crossed(),
+            Venue::Hyperliquid => self.link_a && self.fresh(pr.alive_a, now_ms, self.p.stale_a_ms) && pr.a_depth_age(now_ms).is_some_and(|age| age <= self.hl_depth_stale_ms()) && !pr.a_quote().is_one_sided() && !pr.a_quote().is_crossed(),
             Venue::Lighter => self.link_b && self.fresh(pr.alive_b, now_ms, self.p.stale_b_ms) && pr.b.is_synced() && !pr.b.book.is_one_sided() && !pr.b.book.is_crossed(),
         }
     }
@@ -709,11 +736,20 @@ impl Engine {
                 checks.push(Check { code: $code, ok: $ok, detail: $detail })
             };
         }
-        push!("LINK", self.link_a && self.link_b, format!("Hyperliquid={} Lighter={}", self.link_a, self.link_b));
-        push!("FRESH_A", self.fresh(pr.alive_a, now_ms, p.stale_a_ms), format!("{:?}ms / 上限 {}ms", age_a, p.stale_a_ms));
+        let hl_alive = self.venue_feed_alive(Venue::Hyperliquid, now_ms);
+        let lt_alive = self.venue_feed_alive(Venue::Lighter, now_ms);
+        let fresh_a = self.fresh(pr.alive_a, now_ms, p.stale_a_ms);
+        let depth_limit = self.hl_depth_stale_ms();
         let depth_age = pr.a_depth_age(now_ms);
-        push!("DEPTH_A_FRESH", depth_age.is_some_and(|age| age <= HL_DEPTH_STALE_MS), format!("{:?}ms / 上限 {}ms", depth_age, HL_DEPTH_STALE_MS));
-        push!("FRESH_B", self.fresh(pr.alive_b, now_ms, p.stale_b_ms), format!("{:?}ms / 上限 {}ms", age_b, p.stale_b_ms));
+        let depth_a_fresh = depth_age.is_some_and(|age| age <= depth_limit);
+        let fresh_b = self.fresh(pr.alive_b, now_ms, p.stale_b_ms);
+        let quiet_note = |ok: bool, feed_alive: bool, what: &str| {
+            if !ok && feed_alive { format!("（连接活跃，{what}暂无变动）") } else { String::new() }
+        };
+        push!("LINK", self.link_a && self.link_b, format!("Hyperliquid={} Lighter={}", self.link_a, self.link_b));
+        push!("FRESH_A", fresh_a, format!("{:?}ms / 上限 {}ms{}", age_a, p.stale_a_ms, quiet_note(fresh_a, hl_alive, "盘口")));
+        push!("DEPTH_A_FRESH", depth_a_fresh, format!("{:?}ms / 上限 {}ms{}", depth_age, depth_limit, quiet_note(depth_a_fresh, hl_alive, "整本盘口")));
+        push!("FRESH_B", fresh_b, format!("{:?}ms / 上限 {}ms{}", age_b, p.stale_b_ms, quiet_note(fresh_b, lt_alive, "盘口")));
         let (ba, bb) = (pr.a.len(), pr.b.book.len());
         push!(
             "BOOK",
@@ -971,6 +1007,35 @@ mod tests {
             e.on_event(&ev(venue, T0 + 60_000, Payload::Ctx(CtxUpdate { mark: Some(101.0), ..Default::default() })), &mut out);
             assert!(!fresh_gate(&e, venue, T0 + 60_000), "标记价不能给旧盘口续命");
         }
+    }
+
+    #[test]
+    fn depth_freshness_scales_with_stale_a_ms_and_venue_feed_tracks_quiet_books() {
+        let mut p = Params::default();
+        p.stale_a_ms = 12_000;
+        let cfg = PairCfg { symbol: "NVDA".into(), hl_coin: "io:NVDA".into(), lighter_market_id: 15, enabled: true, qty_step: "0.001".into() };
+        let meta = PairMeta { hl_growth: true, lighter_min_base: 0.04, qty_step: 0.001, mapping_ok: true, ..Default::default() };
+        let mut e = Engine::new(vec![(cfg, meta)], p, Calendar::nyse_default());
+        let mut out = vec![];
+        feed_books(&mut e, T0, &mut out);
+        assert_eq!(e.hl_depth_stale_ms(), 36_000);
+        // 25s 后仍有新 BBO，放宽后的 DEPTH_A_FRESH（36s）应放行；超过 36s 后仍应拦截
+        let bbo = |ts| ev(Venue::Hyperliquid, ts, Payload::Bbo { bid: Some(lv("100.10", "10")), ask: Some(lv("100.12", "10")) });
+        e.on_event(&bbo(T0 + 25_000), &mut out);
+        assert!(e.pair_gates(0, T0 + 25_000).iter().find(|c| c.code == "DEPTH_A_FRESH").unwrap().ok);
+        assert!(e.venue_ok(0, Venue::Hyperliquid, T0 + 25_000));
+        e.on_event(&bbo(T0 + 37_000), &mut out);
+        let depth = e.pair_gates(0, T0 + 37_000).into_iter().find(|c| c.code == "DEPTH_A_FRESH").unwrap();
+        assert!(!depth.ok);
+        assert!(depth.detail.contains("上限 36000ms") && depth.detail.contains("连接活跃"), "{}", depth.detail);
+        assert!(e.venue_feed_alive(Venue::Hyperliquid, T0 + 37_000));
+        // 整所持续无任何帧超过 30s 后判定连接不再活跃
+        assert!(!e.venue_feed_alive(Venue::Hyperliquid, T0 + 70_000));
+        // 仅收到上下文帧时：整所仍判活，但旧盘口仍不放行交易
+        e.on_event(&ev(Venue::Hyperliquid, T0 + 70_000, Payload::Ctx(CtxUpdate { mark: Some(100.1), ..Default::default() })), &mut out);
+        assert!(e.venue_feed_alive(Venue::Hyperliquid, T0 + 70_000));
+        let fresh_a = e.pair_gates(0, T0 + 70_000).into_iter().find(|c| c.code == "FRESH_A").unwrap();
+        assert!(!fresh_a.ok && fresh_a.detail.contains("连接活跃，盘口暂无变动"), "{}", fresh_a.detail);
     }
 
     #[test]

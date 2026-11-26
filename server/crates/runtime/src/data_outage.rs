@@ -18,14 +18,18 @@ impl DataOutages {
     pub fn clear(&mut self, pair: i64) {
         self.pairs.remove(&pair);
     }
+    #[cfg(test)]
     pub fn observe(&mut self, pair: i64, symbol: &str, issue: Option<&str>, now: i64) -> Option<TradeEvent> {
+        self.observe_after(pair, symbol, issue, now, 30_000)
+    }
+    pub fn observe_after(&mut self, pair: i64, symbol: &str, issue: Option<&str>, now: i64, alert_after_ms: i64) -> Option<TradeEvent> {
         if let Some(issue) = issue {
             let e = self.pairs.entry(pair).or_insert(Episode {
                 since: now,
                 ..Default::default()
             });
             e.healthy_since = None;
-            if now - e.since >= 30_000 && e.last_alert.map_or(true, |t| now - t >= 300_000) {
+            if now - e.since >= alert_after_ms && e.last_alert.map_or(true, |t| now - t >= 300_000) {
                 e.last_alert = Some(now);
                 return Some(TradeEvent::Alert {
                     level: "P1",
@@ -98,5 +102,16 @@ mod tests {
         assert!(m.observe(2, "B", Some("断线"), 340_000).is_some());
         m.clear(2);
         assert!(m.observe(2, "B", Some("断线"), 350_000).is_none(), "re-enabled pairs start a new episode");
+    }
+    #[test]
+    fn quiet_market_uses_longer_threshold_while_dead_feed_escalates_immediately() {
+        let mut m = DataOutages::default();
+        assert!(m.observe_after(1, "NVDA", Some("FRESH_A 盘口暂无变动"), 0, 180_000).is_none());
+        assert!(m.observe_after(1, "NVDA", Some("FRESH_A 盘口暂无变动"), 60_000, 180_000).is_none());
+        // 连接真正停流后阈值切回 30s，立即触发告警
+        assert!(matches!(
+            m.observe_after(1, "NVDA", Some("FRESH_A 断流"), 61_000, 30_000),
+            Some(TradeEvent::Alert { level: "P1", .. })
+        ));
     }
 }

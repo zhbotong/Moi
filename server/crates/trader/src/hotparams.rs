@@ -29,11 +29,14 @@ pub struct ParamSet {
 }
 
 impl ParamSet {
-    /// 新建策略模板用的起步值：Top 的默认值，只有一处不同——盘口最少档数取设计文档要求的 3
-    /// （`Params::default()` 取 1 是为了让 Top 带过来的单档夹具测试照常成立，见 `Params::min_book_levels`）。
+    /// 新建策略模板用的起步值：在 `Params::default()` 基础上，盘口最少档数取设计文档要求的 3，
+    /// 行情新鲜度上限放宽到适配美股永续盘外低频推送的起步值（Hyperliquid 12s / Lighter 8s）。
+    /// （`Params::default()` 保留较严的原值以兼容单档/短时夹具测试，见 `Params::min_book_levels`。）
     pub fn template() -> Self {
         let mut s = ParamSet { strategy: Params::default(), trade: TradeParams::default(), hedge: HedgeParams::default() };
         s.strategy.min_book_levels = 3;
+        s.strategy.stale_a_ms = 12_000;
+        s.strategy.stale_b_ms = 8_000;
         s
     }
 }
@@ -114,8 +117,8 @@ pub const PARAMS: &[ParamMeta] = &[
     m("strategy.warmup_rth_secs", "预热最少正常时段时长", "秒", "estimator", 60.0, 7200.0, false),
     // ── 行情与准入
     m("strategy.sanity_bp", "合理性上限 |x − μ|", "bp", "gates", 20.0, 1000.0, true),
-    m("strategy.stale_a_ms", "Hyperliquid 行情新鲜度上限", "毫秒", "gates", 500.0, 30_000.0, true),
-    m("strategy.stale_b_ms", "Lighter 行情新鲜度上限", "毫秒", "gates", 200.0, 30_000.0, true),
+    m("strategy.stale_a_ms", "Hyperliquid 行情新鲜度上限", "毫秒", "gates", 500.0, 60_000.0, true),
+    m("strategy.stale_b_ms", "Lighter 行情新鲜度上限", "毫秒", "gates", 200.0, 60_000.0, true),
     m("strategy.depth_slip_bp", "深度口径（距最优价）", "bp", "gates", 1.0, 100.0, true),
     m("strategy.depth_frac", "深度占比上限", "比例", "gates", 0.05, 0.6, true),
     m("strategy.open_close_window_min", "开盘后 / 收盘前只平不开窗口", "分钟", "gates", 0.0, 30.0, true),
@@ -517,6 +520,8 @@ mod tests {
         assert!(f("strategy.layers").int && f("strategy.stale_a_ms").int && f("trade.guard.complete_attempts").int && f("trade.risk.edge_min_samples").int);
         assert!(!f("strategy.u_usd").int && !f("trade.p0_bp").int);
         assert_eq!(f("strategy.min_book_levels").default, json!(3), "模板里盘口最少档数是 3");
+        assert_eq!(f("strategy.stale_a_ms").default, json!(12_000), "模板里 HL 行情新鲜度上限默认 12 秒");
+        assert_eq!(f("strategy.stale_b_ms").default, json!(8_000), "模板里 Lighter 行情新鲜度上限默认 8 秒");
         assert_eq!(Params::default().min_book_levels, 1, "Params::default 保持 1，让 Top 的单档夹具测试成立");
         assert!(f("trade.layers").meta.hidden && !f("strategy.layers").meta.hidden);
     }

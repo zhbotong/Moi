@@ -963,9 +963,22 @@ async fn run(spec: BotSpec, live_attach: Option<LiveAttach>, mut sub: Subscripti
                     let s = snapshot(&runner, now, lag, version, &pending, dropped, live_status(&live));
                     for pair in &s.pairs {
                         if !pair.view.enabled { data_outages.clear(pair.market_pair_id); continue; }
-                        let issue = pair.view.checks.iter().find(|c| !c.ok && matches!(c.code, "LINK" | "FRESH_A" | "DEPTH_A_FRESH" | "FRESH_B" | "BOOK"))
-                            .map(|c| format!("{} {}", c.code, c.detail));
-                        if let Some(event) = data_outages.observe(pair.market_pair_id, &pair.view.symbol, issue.as_deref(), now) {
+                        let failed = pair.view.checks.iter().find(|c| !c.ok && matches!(c.code, "LINK" | "FRESH_A" | "DEPTH_A_FRESH" | "FRESH_B" | "BOOK"));
+                        let (issue, alert_after_ms) = match failed {
+                            None => (None, 30_000),
+                            Some(c) => {
+                                // 交易所 WS 仍在活跃收帧、只是单品种清淡无盘口变动时，放宽到 3 分钟再告警；
+                                // 真正的断线、整所停流或盘口不同步仍按 30 秒告警。
+                                let quiet_only = match c.code {
+                                    "FRESH_A" | "DEPTH_A_FRESH" => runner.engine.venue_feed_alive(Venue::Hyperliquid, now),
+                                    "FRESH_B" => runner.engine.venue_feed_alive(Venue::Lighter, now),
+                                    _ => false,
+                                };
+                                let threshold = if quiet_only { 180_000 } else { 30_000 };
+                                (Some(format!("{} {}", c.code, c.detail)), threshold)
+                            }
+                        };
+                        if let Some(event) = data_outages.observe_after(pair.market_pair_id, &pair.view.symbol, issue.as_deref(), now, alert_after_ms) {
                             runner.log.push(event);
                         }
                     }
