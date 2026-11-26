@@ -46,6 +46,8 @@ pub struct LiveLimits {
 /// 建好的实盘接入件
 pub struct LiveAttach {
     pub sink: Box<dyn LiveSink>,
+    /// 网关收到新回报时触发的事件唤醒器（让 Bot 立刻处理第二腿，不等 200ms tick）
+    pub wakeup: Option<Arc<tokio::sync::Notify>>,
     pub lane: LaneAttach,
     /// 启动时从两所拉到的持仓
     pub positions: Vec<PositionUpdate>,

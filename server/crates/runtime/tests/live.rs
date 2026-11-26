@@ -61,6 +61,7 @@ fn attach(script: &Script, mut positions: Vec<PositionUpdate>) -> (LiveAttach, A
     health.lighter_stream_up.store(true, Ordering::SeqCst);
     let a = LiveAttach {
         sink: Box::new(ScriptSink(script.clone())),
+        wakeup: None,
         lane: LaneAttach { tier: LighterTier::Standard, hl_account: "0xA".into(), hl_signer: "0xB".into(), lighter_l1: "0xC".into(), lighter_account_index: 7 },
         positions,
         margins: vec![

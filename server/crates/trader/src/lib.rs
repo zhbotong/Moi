@@ -82,6 +82,12 @@ pub struct TradeStats {
 /// 报错是 "Only post-only orders allowed immediately after network upgrade"。保证金不足、没权限、参数错这类不能列进来——自动恢复只会反复撞墙。
 const TRANSIENT_REJECTS: &[&str] = &["after network upgrade"];
 
+/// 这条拒单是否属于“低于交易所最小下单额/最小数量”的确定性拒单（放宽滑点重试必败）。
+fn is_min_order_reject(reason: &str) -> bool {
+    let r = reason.to_lowercase();
+    r.contains("minimum value") || r.contains("min notional") || r.contains("minimum order")
+}
+
 /// 这条拒单理由是不是交易所的暂时性限制（见 `TRANSIENT_REJECTS`）
 pub fn is_transient_reject(reason: &str) -> bool {
     let r = reason.to_lowercase();
@@ -137,6 +143,10 @@ pub struct Trader {
     leverage_ready: HashMap<(Venue, u16), (u32, u64)>,
     lighter_external_positions: bool,
     hl_external_positions: bool,
+    /// 最近结算的开仓意图 → lot id，用于异步成交明细到达后精确校正手续费与入场均价
+    recent_open_lots: std::collections::VecDeque<(u64, u64)>,
+    /// 本轮敞口中已明确触发“最小下单额/最小数量”拒单的 (lane, pair, venue)，守护不再反复撞墙
+    min_order_rejected: std::collections::HashSet<(LaneId, u16, Venue)>,
 }
 
 fn venue_str(v: Venue) -> &'static str {
@@ -184,6 +194,8 @@ impl Trader {
             leverage_ready: HashMap::new(),
             lighter_external_positions: false,
             hl_external_positions: false,
+            recent_open_lots: std::collections::VecDeque::new(),
+            min_order_rejected: std::collections::HashSet::new(),
         }
     }
 
@@ -248,6 +260,16 @@ impl Trader {
     pub fn lots_json(&self) -> String {
         serde_json::to_string(&self.port.lots_snapshot()).unwrap_or_else(|_| "[]".into())
     }
+    /// 带稳定 `market_pair_id` 的 lot 快照：重启时即使 Bot 匹配对列表重排也能精准还原到原标的。
+    pub fn lots_json_with_ids(&self, pair_ids: &[i64]) -> String {
+        let mut lots = self.port.lots_snapshot();
+        for l in &mut lots {
+            if let Some(pid) = pair_ids.get(l.pair as usize).copied() {
+                l.market_pair_id = Some(pid);
+            }
+        }
+        serde_json::to_string(&lots).unwrap_or_else(|_| "[]".into())
+    }
     pub fn restore_lots_json(&mut self, json: &str) -> usize {
         match serde_json::from_str::<Vec<moi_portfolio::Lot>>(json) {
             Ok(l) => {
@@ -257,6 +279,51 @@ impl Trader {
             }
             Err(_) => 0,
         }
+    }
+    /// 按稳定 `market_pair_id` 还原 lot 到当前 Bot 的局部下标；兼容没有 `market_pair_id` 的旧存档。
+    /// 若某个未平 lot 对应的匹配对已从 Bot 移除或下标越界，返回告警列表并冻结对应 lane，绝不张冠李戴。
+    pub fn restore_lots_json_with_ids(&mut self, json: &str, pair_ids: &[i64]) -> (usize, Vec<String>) {
+        let parsed = match serde_json::from_str::<Vec<moi_portfolio::Lot>>(json) {
+            Ok(l) => l,
+            Err(e) => {
+                if json.trim().is_empty() || json.trim() == "[]" {
+                    return (0, vec![]);
+                }
+                for r in self.rt.values_mut() {
+                    r.frozen = true;
+                }
+                return (0, vec![format!("历史实盘 lot JSON 解析失败，已冻结 lane：{e}")]);
+            }
+        };
+        let mut ok_lots = Vec::with_capacity(parsed.len());
+        let mut issues = Vec::new();
+        for mut l in parsed {
+            if let Some(pid) = l.market_pair_id {
+                if let Some(idx) = pair_ids.iter().position(|x| *x == pid) {
+                    l.pair = idx as u16;
+                    ok_lots.push(l);
+                } else {
+                    if let Some(r) = self.rt.get_mut(&l.lane) {
+                        r.frozen = true;
+                    }
+                    issues.push(format!("未平 lot #{} 对应的匹配对 market_pair_id={pid} 已不在当前 Bot 配置中，已冻结 lane {}", l.id, l.lane.0));
+                }
+            } else if let Some(&pid) = pair_ids.get(l.pair as usize) {
+                // 兼容升级前的旧存档（只含局部 pair 下标），恢复时自动补上 market_pair_id
+                l.market_pair_id = Some(pid);
+                ok_lots.push(l);
+            } else {
+                if let Some(r) = self.rt.get_mut(&l.lane) {
+                    r.frozen = true;
+                }
+                issues.push(format!("旧存档未平 lot #{} 的品种下标 {} 超出当前 Bot 匹配对范围（共 {} 个），已冻结 lane {}", l.id, l.pair, pair_ids.len(), l.lane.0));
+            }
+        }
+        let n = ok_lots.len();
+        if n > 0 {
+            self.port.restore_lots(ok_lots);
+        }
+        (n, issues)
     }
 
     /// 启动对账（C.7）：把交易所持仓当作真相写入账本，并与恢复出的 lot 比对。
@@ -407,6 +474,7 @@ impl Trader {
             }
             Control::Unfreeze { lane, pair } => {
                 self.guard.unfreeze(*lane, *pair);
+                self.min_order_rejected.retain(|(l, p, _)| !(*l == *lane && *p == *pair));
                 if let Some(r) = self.rt.get_mut(lane) {
                     r.frozen = false;
                 }
@@ -472,6 +540,15 @@ impl Trader {
                     self.hedge_on_fill(pair, qty.to_f64(), px.to_f64(), fee_usd);
                     self.events.push(TradeEvent::Fill { intent, lane: lane.0, pair, venue: venue_str(venue), side: side_str(side), qty: qty.to_f64(), px: px.to_f64(), fee_usd, guard });
                 }
+                ExecOut::FillAdjust { intent, venue, fee_delta_usd, cost_delta_usd } => {
+                    let adjusted = self.recent_open_lots.iter().rev().find(|(iid, _)| *iid == intent).map(|(_, lid)| *lid)
+                        .is_some_and(|lid| self.port.adjust_open_lot_fill(lid, venue, fee_delta_usd, cost_delta_usd));
+                    if !adjusted && fee_delta_usd != 0.0 {
+                        self.port.realized_usd_today -= fee_delta_usd;
+                        self.port.realized_usd_total -= fee_delta_usd;
+                        self.risk.realized_today_usd -= fee_delta_usd;
+                    }
+                }
                 ExecOut::Completed { intent } => {
                     self.stats.completed += 1;
                     self.apply_settlement(intent, now_ms, eng);
@@ -510,6 +587,10 @@ impl Trader {
                     let benign = reason.contains("Post only");
                     if let (false, Some(it)) = (benign, self.exec.intent(intent)) {
                         let lane = it.spec.lane;
+                        let pair = it.spec.pair;
+                        if is_min_order_reject(&reason) {
+                            self.min_order_rejected.insert((lane, pair, venue));
+                        }
                         if let Some(r) = self.rt.get_mut(&lane) {
                             r.recent_fail = (r.recent_fail + 0.25).min(1.0);
                         }
@@ -526,6 +607,7 @@ impl Trader {
     fn apply_settlement(&mut self, intent: u64, now_ms: i64, eng: &Engine) {
         let Some(s) = self.exec.settle(intent) else { return };
         let (lane, pair, dir) = (s.spec.lane, s.spec.pair, s.spec.dir);
+        self.min_order_rejected.retain(|(l, p, _)| !(*l == lane && *p == pair));
         self.last_intent.insert((lane, pair), now_ms);
         // 回滚的已实现盈亏与手续费：即使没有形成 lot 也要计入当日
         let extra = s.rollback_pnl_usd - if s.matched_qty.0 == 0 { s.fees_usd } else { 0.0 };
@@ -554,6 +636,10 @@ impl Trader {
         match &s.spec.kind {
             IntentKind::Open { layer, expected_margin_bp, mu_bp } => {
                 let id = self.port.open_lot(OpenFill { lane, pair, dir, layer: *layer, qty: s.matched_qty, px_a, px_b, fees_usd: s.fees_usd, ts: now_ms, expected_margin_bp: *expected_margin_bp, mu_bp: *mu_bp });
+                self.recent_open_lots.push_back((intent, id));
+                while self.recent_open_lots.len() > 256 {
+                    self.recent_open_lots.pop_front();
+                }
                 self.stats.lots_opened += 1;
                 let l = self.port.lot(id).unwrap();
                 self.events.push(TradeEvent::LotOpened { lot: id, lane: lane.0, pair, dir: dir.as_str(), qty: l.qty.to_f64(), entry_edge_bp: l.entry_edge_bp, expected_margin_bp: *expected_margin_bp, px_a, px_b });
@@ -644,7 +730,7 @@ impl Trader {
 
     fn run_guard(&mut self, now_ms: i64, eng: &Engine, out: &mut Vec<Command>) {
         let acts = {
-            let view = GView { eng, port: &self.port, exec: &self.exec, lanes: &self.lanes, p: &self.p, now_ms };
+            let view = GView { eng, port: &self.port, exec: &self.exec, lanes: &self.lanes, p: &self.p, now_ms, min_order_rejected: &self.min_order_rejected };
             self.guard.tick(now_ms, &view)
         };
         for a in acts {
@@ -672,6 +758,7 @@ impl Trader {
                     out.push(Command::Alert { level: AlertLevel::P0, msg: format!("UNHEDGED：lane {} 品种 {} 冻结：{reason}", lane.0, pair) });
                 }
                 GuardAction::Resolved { lane, pair } => {
+                    self.min_order_rejected.retain(|(l, p, _)| !(*l == lane && *p == pair));
                     // 敞口已消除。结算交给 settle_quiescent：要等守护订单的结果（可能经对账才到）都落地后再结算，
                     // 否则会按不完整的成交建账
                     self.events.push(TradeEvent::GuardResolved { lane: lane.0, pair });
@@ -786,6 +873,12 @@ impl Trader {
             }
         }
         // 单 lot 独立止损：不再因为早开的低层 lot 触发止损而强平同方向刚在更优位置加仓的健康 lot（冷却期仍会阻止继续加仓）
+        // 优先平较大 lot，避免小额尾仓在同方向仍有其他大仓位时因非全平被 HL $10 最小下单额拒绝。
+        closes.sort_by(|a, b| {
+            let qa = self.port.lot(a.0).map_or(0, |l| l.qty.0);
+            let qb = self.port.lot(b.0).map_or(0, |l| l.qty.0);
+            qb.cmp(&qa)
+        });
         for (id, reason) in closes {
             self.start_close(id, reason, now_ms, eng, out);
         }
@@ -814,15 +907,65 @@ impl Trader {
         let first = decide::pick_first(&lane, eng, l.pair, l.dir, true, &self.p);
         let second = other(first);
         let step = eng.qty_step(l.pair as usize);
+        let step_raw = step.0.max(1);
         let want = qty.map_or(l.qty.0, |q| q.0.min(l.qty.0));
-        let qty = Qty((want / step.0.max(1)) * step.0.max(1));
+        let full_qty = Qty((want / step_raw) * step_raw);
+        let mid_ref = eng.mid(l.pair as usize, Venue::Hyperliquid)
+            .or_else(|| eng.mid(l.pair as usize, Venue::Lighter))
+            .unwrap_or(0.0);
+        let min_hl_usd = eng.params().min_notional_usd.max(10.0);
+        let min_tail_usd = min_hl_usd * 1.2;
+        let min_lt_base = eng.pair_meta(l.pair as usize).lighter_min_base;
+        let max_ask = [Venue::Hyperliquid, Venue::Lighter]
+            .into_iter()
+            .filter_map(|v| eng.best_bid_ask(l.pair as usize, v).map(|(_, ask)| ask))
+            .fold(0.0, f64::max)
+            .max(mid_ref);
         let qty = if let Some(s) = &self.p.sizing {
             let mut p = self.p.clone();
             p.first_leg_tol_bp = p.first_leg_tol_bp.max(tol_bp);
-            decide::capped_qty(&p, eng, l.pair, qty, s.max_order_usd)
-        } else { qty };
+            let capped = decide::capped_qty(&p, eng, l.pair, full_qty, s.max_order_usd);
+            // 防止平仓被 max_order_usd 的滑点余量切出不可平的碎渣尾仓（< $10 或 < lighter_min_base）：
+            // 1) 若按实时盘口卖一全平本身不超过 max_order_usd（例：3.409×145.84=$497.17 ≤ $500），直接全平，不切碎渣；
+            // 2) 若全平确实超过 max_order_usd（如人为下调了单笔上限），则把本片略微缩减，保证两片都 ≥ $12 且都不超上限。
+            let rem = Qty((full_qty.0 - capped.0).max(0));
+            if rem.0 > 0 && mid_ref > 0.0 {
+                let rem_usd = rem.to_f64() * mid_ref;
+                let rem_too_small = rem_usd < min_tail_usd || rem.to_f64() < min_lt_base;
+                if rem_too_small {
+                    if qty.is_none() && full_qty.to_f64() * max_ask <= s.max_order_usd {
+                        full_qty
+                    } else {
+                        let min_tail_q = ((Qty::from_f64((min_tail_usd / mid_ref).max(min_lt_base)).0 + step_raw - 1) / step_raw) * step_raw;
+                        let trimmed = Qty((full_qty.0 - min_tail_q).max(0)).min(capped);
+                        if trimmed.0 >= step_raw && trimmed.to_f64() * mid_ref >= min_hl_usd {
+                            trimmed
+                        } else {
+                            capped
+                        }
+                    }
+                } else {
+                    capped
+                }
+            } else {
+                capped
+            }
+        } else {
+            full_qty
+        };
         if qty.0 <= 0 {
             return false;
+        }
+        // Hyperliquid 对非全平仓单强制要求名义额 ≥ $10：
+        // 若该 lot 剩余量 < $10 且账户里还有同品种其他 lot（因此这笔平仓不会把 HL 总持仓清零），
+        // 绝不能先打 Lighter 第一腿，否则 HL 第二腿必被 $10 规则拒单并制造单边敞口。
+        if mid_ref > 0.0 {
+            let hl_pos_abs = self.port.pos(l.lane, Venue::Hyperliquid, l.pair).0.abs()
+                .max(self.port.expected_pos_from_lots(l.lane, Venue::Hyperliquid, l.pair).abs());
+            let closes_full_hl_pos = hl_pos_abs > 0 && qty.0 >= hl_pos_abs;
+            if !closes_full_hl_pos && qty.to_f64() * mid_ref < min_hl_usd {
+                return false;
+            }
         }
         let Some(eps) = eng.close_cost_bp(l.pair as usize, l.dir, qty) else { return false };
         let (sf, ss) = {
@@ -906,6 +1049,26 @@ impl Trader {
         }).fold(0.0, f64::max)
     }
 
+    /// 当前尚未结算的在途开仓意图名义额（按中间价折算），防止同 tick 或跨 tick 并发开仓打穿全局/单品种限额。
+    pub(crate) fn inflight_open_notional_usd(&self, eng: &Engine, lane: Option<LaneId>, pair: Option<u16>) -> f64 {
+        self.exec
+            .intents()
+            .filter(|i| {
+                !i.spec.is_close()
+                    && matches!(i.state, IntentState::First | IntentState::Hedge | IntentState::Handover)
+                    && lane.map_or(true, |l| l == i.spec.lane)
+                    && pair.map_or(true, |p| p == i.spec.pair)
+            })
+            .map(|i| {
+                let px = eng
+                    .mid(i.spec.pair as usize, Venue::Hyperliquid)
+                    .or_else(|| eng.mid(i.spec.pair as usize, Venue::Lighter))
+                    .unwrap_or_else(|| i.spec.first_limit.to_f64());
+                i.spec.qty.to_f64() * px
+            })
+            .sum()
+    }
+
     fn bot_order_room(&self, eng: &Engine) -> f64 {
         self.p.sizing.as_ref().map_or(f64::INFINITY, |s| s.max_order_usd.min((s.max_position_usd - self.bot_position_used(eng)).max(0.0)))
     }
@@ -946,17 +1109,22 @@ impl Trader {
                         continue;
                     }
                     let rt = &self.rt[lane_id];
+                    let pair_now = self.port.notional_usd(Some(lane.id), Some(pair)) + self.inflight_open_notional_usd(eng, Some(lane.id), Some(pair));
+                    let total_now = self.port.notional_usd(None, None) + self.inflight_open_notional_usd(eng, None, None);
+                    let lane_now = self.port.notional_usd(Some(lane.id), None) + self.inflight_open_notional_usd(eng, Some(lane.id), None);
+                    let margin_leverage = self.p.sizing.as_ref().map(|s| s.leverage as f64);
                     let ctx_base = |add: f64| OpenCtx {
                         lane: lane.id,
                         pair,
                         dir,
                         add_notional_usd: add,
-                        pair_notional_usd: self.port.notional_usd(Some(lane.id), Some(pair)),
-                        total_notional_usd: self.port.notional_usd(None, None),
+                        pair_notional_usd: pair_now,
+                        total_notional_usd: total_now,
                         net_delta_after_usd: self.global_net_delta_usd(eng),
-                        lane_notional_after_usd: self.port.notional_usd(Some(lane.id), None) + add,
+                        lane_notional_after_usd: lane_now + add,
                         margin_a: rt.margin_a.clone(),
                         margin_b: rt.margin_b.clone(),
+                        margin_leverage,
                     };
                     let risk = &self.risk;
                     let edge_mult = risk.threshold_mult(pair);
@@ -1276,5 +1444,48 @@ mod sizing_tests {
         // 第二品种有另一方向的 lot，也要占用额度，不能和第一品种抵消。
         t.port.open_lot(OpenFill { lane: LaneId(0), pair: 1, dir: Dir::Minus, layer: 0, qty: Qty::from_f64(0.6), px_a: 100.0, px_b: 100.0, fees_usd: 0.0, ts: 1000, expected_margin_bp: 0.0, mu_bp: 0.0 });
         assert_eq!(t.bot_order_room(&e), 0.0);
+        // 在途开仓名义额同样被计入全局/单品种风控口径
+        assert!((t.inflight_open_notional_usd(&e, None, None) - 100.0).abs() < 1e-6);
+        assert!((t.inflight_open_notional_usd(&e, Some(LaneId(0)), Some(0)) - 100.0).abs() < 1e-6);
+        assert_eq!(t.inflight_open_notional_usd(&e, Some(LaneId(0)), Some(1)), 0.0);
+    }
+
+    #[test]
+    fn lots_persist_with_market_pair_id_and_remap_on_reorder() {
+        let lane = LaneCfg {
+            id: LaneId(0), name: "l0".into(), group: 0, tier: moi_strategy::LighterTier::Standard, algo: Algo::E1, first_leg: moi_accounts::FirstLeg::Hyperliquid, enabled: true,
+            hl_account: "0xA".into(), hl_signer: "0xB".into(), lighter_l1: "0xC".into(), lighter_account_index: 1, bucket_hl: 0, bucket_lighter: 1,
+        };
+        let mut t1 = Trader::new(TradeParams::default(), vec![lane.clone()]);
+        t1.port.open_lot(OpenFill { lane: LaneId(0), pair: 0, dir: Dir::Plus, layer: 0, qty: Qty::from_f64(1.0), px_a: 100.1, px_b: 100.0, fees_usd: 0.0, ts: 1, expected_margin_bp: 5.0, mu_bp: 0.0 });
+        t1.port.open_lot(OpenFill { lane: LaneId(0), pair: 1, dir: Dir::Minus, layer: 0, qty: Qty::from_f64(2.0), px_a: 50.0, px_b: 50.1, fees_usd: 0.0, ts: 2, expected_margin_bp: 5.0, mu_bp: 0.0 });
+        // 原始顺序：pair 0 = id 101，pair 1 = id 202
+        let json = t1.lots_json_with_ids(&[101, 202]);
+        assert!(json.contains("\"market_pair_id\":101") && json.contains("\"market_pair_id\":202"));
+
+        // 重启后列表重排：[303, 202, 101] → id 101 应还原到 pair=2，id 202 应还原到 pair=1
+        let mut t2 = Trader::new(TradeParams::default(), vec![lane.clone()]);
+        let (n, issues) = t2.restore_lots_json_with_ids(&json, &[303, 202, 101]);
+        assert_eq!(n, 2);
+        assert!(issues.is_empty(), "{issues:?}");
+        let restored: Vec<_> = t2.port.lots().collect();
+        assert_eq!(restored[0].pair, 2);
+        assert_eq!(restored[1].pair, 1);
+
+        // 若删掉了仍有持仓的 id 101，必须报告异常并冻结 lane，不能静默错配
+        let mut t3 = Trader::new(TradeParams::default(), vec![lane.clone()]);
+        let (n3, issues3) = t3.restore_lots_json_with_ids(&json, &[202]);
+        assert_eq!(n3, 1);
+        assert_eq!(issues3.len(), 1);
+        assert!(t3.lane_frozen(LaneId(0)));
+
+        // 兼容升级前的旧存档（没有 market_pair_id）
+        let legacy = t1.lots_json();
+        assert!(!legacy.contains("market_pair_id"));
+        let mut t4 = Trader::new(TradeParams::default(), vec![lane]);
+        let (n4, issues4) = t4.restore_lots_json_with_ids(&legacy, &[101, 202]);
+        assert_eq!(n4, 2);
+        assert!(issues4.is_empty());
+        assert_eq!(t4.port.lots().next().unwrap().market_pair_id, Some(101));
     }
 }

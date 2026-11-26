@@ -547,3 +547,109 @@ fn decide_close_exits_at_floor_after_mu_reversion_and_stop_is_per_lot() {
     assert!(!t2.port.lot(l_ok).unwrap().closing, "同方向未触及止损的健康 lot 不应被连坐强平");
 }
 
+#[test]
+fn close_does_not_slice_into_sub_10_usd_tail_and_blocks_partial_dust_close_on_hl() {
+    let mut cfg = PairCfg { symbol: "NVDA".into(), hl_coin: "io:NVDA".into(), lighter_market_id: 15, enabled: true, qty_step: "0.001".into() };
+    cfg.enabled = true;
+    let meta = PairMeta { hl_growth: true, hl_sz_decimals: 3, lighter_price_decimals: 2, lighter_size_decimals: 4, lighter_min_base: 0.04, qty_step: 0.001, mapping_ok: true, ..Default::default() };
+    let mut eng = Engine::new(vec![(cfg, meta)], Params::default(), Calendar::nyse_default());
+    for v in [Venue::Hyperliquid, Venue::Lighter] {
+        eng.on_event(&Event { ts_mono_ns: 0, ts_wall_ms: T, ts_exch_ms: Some(T), venue: v, pair: 0, payload: Payload::Link(LinkState::Up) }, &mut vec![]);
+        eng.on_event(&Event {
+            ts_mono_ns: 0, ts_wall_ms: T, ts_exch_ms: Some(T), venue: v, pair: 0,
+            payload: Payload::BookSnapshot {
+                bids: vec![Level { px: Px::from_f64(145.83), qty: Qty::from_f64(500.0) }],
+                asks: vec![Level { px: Px::from_f64(145.84), qty: Qty::from_f64(500.0) }],
+                nonce: Some(1),
+            },
+        }, &mut vec![]);
+    }
+    let lane = LaneCfg {
+        id: LaneId(0), name: "l".into(), group: 0, tier: LighterTier::Standard, algo: Algo::E1, first_leg: FirstLeg::Lighter, enabled: true,
+        hl_account: "0xA".into(), hl_signer: "0xB".into(), lighter_l1: "0xC".into(), lighter_account_index: 1, bucket_hl: 0, bucket_lighter: 1,
+    };
+    let mut tp = TradeParams::default();
+    tp.sizing = Some(BotSizing { leverage: 4, max_order_usd: 500.0, max_position_usd: 2000.0 });
+    let mut t = Trader::new(tp, vec![lane]);
+    t.control(Control::Resume, T, &mut vec![]);
+
+    // 复现 2026-11-25 23:01 事故：3.409 股 NVDA 在 145.84 平仓，capped_qty 会截出 3.408 + 0.001（$0.145）。
+    // 修复后必须一次性全平 3.409，绝不能切出 <$10 的不可平尾仓。
+    let l2 = t.port.open_lot(OpenFill {
+        lane: LaneId(0), pair: 0, dir: Dir::Plus, layer: 1, qty: Qty::from_f64(3.409),
+        px_a: 145.95, px_b: 145.69, fees_usd: 0.04, ts: T - 10_000, expected_margin_bp: 18.0, mu_bp: 0.0,
+    });
+    positions(&mut t, -3.409, 3.409, T);
+    let mut out = vec![];
+    assert!(t.start_close_qty(l2, "take-profit", None, 3.0, T, &eng, &mut out));
+    let placed = out.iter().find_map(|c| if let Command::Place(r) = c { Some(r) } else { None }).expect("应发出平仓单");
+    assert_eq!(placed.qty, Qty::from_f64(3.409), "平仓不能因滑点余量把 3.409 切成 3.408 + 0.001 碎渣");
+
+    // 场景 2：如果账户里同时存在大 lot（1.715）和碎渣 lot（0.001，仅 $0.145），单独平 0.001 会被 HL $10 规则必拒，必须拒绝发单；
+    // 等大 lot 平完只剩 0.001（此时是 HL 账户全平单）时才允许平掉。
+    let mut t2 = Trader::new(TradeParams::default(), t.lanes.clone());
+    t2.control(Control::Resume, T, &mut vec![]);
+    let big = t2.port.open_lot(OpenFill {
+        lane: LaneId(0), pair: 0, dir: Dir::Plus, layer: 0, qty: Qty::from_f64(1.715),
+        px_a: 145.80, px_b: 145.80, fees_usd: 0.0, ts: T - 60_000, expected_margin_bp: 10.0, mu_bp: 0.0,
+    });
+    let dust = t2.port.open_lot(OpenFill {
+        lane: LaneId(0), pair: 0, dir: Dir::Plus, layer: 1, qty: Qty::from_f64(0.001),
+        px_a: 145.99, px_b: 145.69, fees_usd: 0.0, ts: T - 10_000, expected_margin_bp: 18.0, mu_bp: 0.0,
+    });
+    positions(&mut t2, -1.716, 1.716, T);
+    let mut out2 = vec![];
+    assert!(!t2.start_close_qty(dust, "take-profit", None, 3.0, T, &eng, &mut out2), "非账户全平的 <$10 碎渣不能发单去撞 HL 拒单墙");
+    assert!(out2.is_empty());
+
+    // 平掉大 lot 后，仅剩 0.001（等于 HL 账户全部仓位）：reduce-only 全平豁免 $10，允许发出
+    t2.port.close_fill(big, Qty::from_f64(1.715), 145.84, 145.83, 0.0, T + 100, "take-profit");
+    positions(&mut t2, -0.001, 0.001, T + 200);
+    assert!(t2.start_close_qty(dust, "take-profit", None, 3.0, T + 200, &eng, &mut out2), "成为 HL 全部剩余仓位后应允许平掉");
+    assert!(!out2.is_empty());
+}
+
+#[test]
+fn guard_refuses_sub_10_usd_non_full_hl_order_instead_of_looping_rejects() {
+    let cfg = PairCfg { symbol: "NVDA".into(), hl_coin: "io:NVDA".into(), lighter_market_id: 15, enabled: true, qty_step: "0.001".into() };
+    let meta = PairMeta { hl_growth: true, hl_sz_decimals: 3, lighter_price_decimals: 2, lighter_size_decimals: 4, lighter_min_base: 0.04, qty_step: 0.001, mapping_ok: true, ..Default::default() };
+    let mut eng = Engine::new(vec![(cfg, meta)], Params::default(), Calendar::nyse_default());
+    for v in [Venue::Hyperliquid, Venue::Lighter] {
+        eng.on_event(&Event { ts_mono_ns: 0, ts_wall_ms: T, ts_exch_ms: Some(T), venue: v, pair: 0, payload: Payload::Link(LinkState::Up) }, &mut vec![]);
+        eng.on_event(&Event {
+            ts_mono_ns: 0, ts_wall_ms: T, ts_exch_ms: Some(T), venue: v, pair: 0,
+            payload: Payload::BookSnapshot {
+                bids: vec![Level { px: Px::from_f64(145.38), qty: Qty::from_f64(500.0) }],
+                asks: vec![Level { px: Px::from_f64(145.40), qty: Qty::from_f64(500.0) }],
+                nonce: Some(1),
+            },
+        }, &mut vec![]);
+    }
+    let lane = LaneCfg {
+        id: LaneId(0), name: "l".into(), group: 0, tier: LighterTier::Standard, algo: Algo::E1, first_leg: FirstLeg::Lighter, enabled: true,
+        hl_account: "0xA".into(), hl_signer: "0xB".into(), lighter_l1: "0xC".into(), lighter_account_index: 1, bucket_hl: 0, bucket_lighter: 1,
+    };
+    let mut t = Trader::new(TradeParams::default(), vec![lane]);
+    t.set_live_truth_only();
+    t.control(Control::Resume, T, &mut vec![]);
+    // 账户有 1.716 股空 HL / 多 Lighter，意图尝试平 0.001 股：Lighter 卖 0.001 成交，HL 拒单后交接给守护
+    t.port.open_lot(OpenFill { lane: LaneId(0), pair: 0, dir: Dir::Plus, layer: 0, qty: Qty::from_f64(1.715), px_a: 145.65, px_b: 145.70, fees_usd: 0.0, ts: T - 60_000, expected_margin_bp: 10.0, mu_bp: 0.0 });
+    let dust = t.port.open_lot(OpenFill { lane: LaneId(0), pair: 0, dir: Dir::Plus, layer: 1, qty: Qty::from_f64(0.001), px_a: 145.75, px_b: 145.69, fees_usd: 0.0, ts: T - 10_000, expected_margin_bp: 10.0, mu_bp: 0.0 });
+    let mut out = vec![];
+    let spec = IntentSpec { lane: LaneId(0), pair: 0, dir: Dir::Plus, kind: IntentKind::Close { lot: dust, reason: "take-profit".into() }, qty: Qty::from_f64(0.001), first: Venue::Lighter, first_limit: Px::from_f64(145.38), mode: ExecMode::Taker };
+    let id = t.exec.start(spec, T, &mut out);
+    let cid1 = ClientId { lane: 0, intent: id, leg: 0, attempt: 0 };
+    t.on_order_event(&OrderEvent { ts_ms: T + 10, cid: cid1, kind: OrderEventKind::Fill { qty: Qty::from_f64(0.001), px: Px::from_f64(145.40), fee_usd: 0.0 } }, T + 10, &eng, &mut out);
+    t.on_order_event(&OrderEvent { ts_ms: T + 10, cid: cid1, kind: OrderEventKind::Done { reason: moi_core::trade::DoneReason::Filled } }, T + 10, &eng, &mut out);
+    let cid2 = ClientId { lane: 0, intent: id, leg: 1, attempt: 0 };
+    t.on_order_event(&OrderEvent { ts_ms: T + 50, cid: cid2, kind: OrderEventKind::Rejected { reason: "Order must have minimum value of $10".into() } }, T + 50, &eng, &mut out);
+    positions(&mut t, -1.716, 1.715, T + 60);
+    // 过宽限期：守护发现两所都无法按最小下单额执行这笔 0.001（HL 非全平 <$10，Lighter 回滚买单 <min_base=0.04），
+    // 直接冻结品种而非反复向 HL 发必拒单导致拒单风暴和全局自停。
+    let mut guard_out = vec![];
+    t.run_guard(T + 100, &eng, &mut guard_out);
+    t.run_guard(T + 1_200, &eng, &mut guard_out);
+    assert_eq!(t.stats.guard_orders, 0, "明知 HL 必拒 <$10 不应再发无效守护单");
+    assert!(t.guard.is_frozen(LaneId(0), 0), "应直接冻结等待人工处理");
+}
+

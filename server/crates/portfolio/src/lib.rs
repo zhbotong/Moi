@@ -22,6 +22,9 @@ pub struct Lot {
     pub id: u64,
     pub lane: LaneId,
     pub pair: u16,
+    /// 持久化用的稳定匹配对主键（重排/调整 Bot 匹配对列表时用于还原 `pair` 下标；旧存档缺省为 None）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_pair_id: Option<i64>,
     pub dir: Dir,
     pub layer: usize,
     /// 剩余数量（部分平仓后减少）
@@ -143,6 +146,7 @@ impl Portfolio {
                 id,
                 lane: f.lane,
                 pair: f.pair,
+                market_pair_id: None,
                 dir: f.dir,
                 layer: f.layer,
                 qty: f.qty,
@@ -172,6 +176,29 @@ impl Portfolio {
     }
     pub fn lot_mut(&mut self, id: u64) -> Option<&mut Lot> {
         self.lots.get_mut(&id)
+    }
+
+    /// 异步成交明细到达后校正未平 lot 的精确手续费与入场均价（仅影响金额口径，不改变数量）。
+    pub fn adjust_open_lot_fill(&mut self, id: u64, venue: Venue, fee_delta_usd: f64, cost_delta_usd: f64) -> bool {
+        let Some(l) = self.lots.get_mut(&id) else {
+            return false;
+        };
+        l.fees_usd += fee_delta_usd;
+        let q = l.qty_open.to_f64();
+        if q > 0.0 && cost_delta_usd != 0.0 {
+            let dpx = cost_delta_usd / q;
+            match venue {
+                Venue::Hyperliquid => l.px_a_open = (l.px_a_open + dpx).max(1e-9),
+                Venue::Lighter => l.px_b_open = (l.px_b_open + dpx).max(1e-9),
+            }
+            l.entry_edge_bp = match l.dir {
+                Dir::Plus => bp_ln(l.px_a_open, l.px_b_open),
+                Dir::Minus => bp_ln(l.px_b_open, l.px_a_open),
+            };
+            l.notional_open_usd = q * (l.px_a_open + l.px_b_open) / 2.0;
+        }
+        self.version += 1;
+        true
     }
     pub fn lots(&self) -> impl Iterator<Item = &Lot> {
         self.lots.values()
@@ -244,10 +271,9 @@ impl Portfolio {
             net_bp,
             net_usd,
             expected_margin_bp: l.expected_margin_bp,
-            realized_margin_bp: match l.dir {
-                Dir::Plus => l.entry_edge_bp - l.entry_mu_bp,
-                Dir::Minus => l.entry_edge_bp + l.entry_mu_bp,
-            },
+            // 实际实现的往返毛边际（含资金费，与开仓预期 expected_margin_bp 同属毛边际口径），
+            // 用于风控边际衰减检测：开/平仓滑点、均值漂移或止损都会直接拉低实现/预期比。
+            realized_margin_bp: gross + l.funding_bp,
             reason: reason.to_string(),
         };
         self.closed.push_back(closed.clone());
@@ -541,5 +567,19 @@ mod tests {
         assert!(p.in_cooldown(0, Dir::Plus, 9_999));
         assert!(!p.in_cooldown(0, Dir::Plus, 10_000));
         assert!(!p.in_cooldown(0, Dir::Minus, 0));
+    }
+
+    #[test]
+    fn realized_margin_reflects_actual_exit_outcome_and_fill_adjust_updates_open_lot() {
+        let mut p = Portfolio::new();
+        // 预期开仓边际 10bp，但平仓止损亏掉（买回 A@100.30、卖 B@100.00，close_cost ≈ 30bp）
+        let id = p.open_lot(fill(Dir::Plus, 100.10, 100.00));
+        assert!(p.adjust_open_lot_fill(id, Venue::Hyperliquid, 0.05, 0.02));
+        let l = p.lot(id).unwrap();
+        assert!((l.fees_usd - 0.05).abs() < 1e-9);
+        assert!((l.px_a_open - 100.11).abs() < 1e-9);
+        let c = p.close_fill(id, Qty::from_f64(2.0), 100.30, 100.00, 0.0, 5_000, "stop").unwrap();
+        assert!(c.realized_margin_bp < 0.0, "止损亏单的 realized_margin_bp 必须为负，才能触发边际衰减风控：{}", c.realized_margin_bp);
+        assert!((c.realized_margin_bp - (c.gross_bp + c.funding_bp)).abs() < 1e-9);
     }
 }

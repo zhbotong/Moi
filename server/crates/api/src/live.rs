@@ -748,6 +748,7 @@ pub(crate) async fn start_live(st: &ApiState, remote: std::net::SocketAddr, bot:
     let intent_base = db(st, move |s| s.reserve_intent_base(lt_id, now())).await?;
     let attach = LiveAttach {
         sink: Box::new(built.link),
+        wakeup: Some(built.wakeup),
         lane: LaneAttach { tier, hl_account: hl_p.address.clone(), hl_signer: agent_addr, lighter_l1: lt_p.l1_address.clone().unwrap_or_default(), lighter_account_index: lt_p.account_index },
         positions: built.snapshot.positions,
         margins: built.snapshot.margins,

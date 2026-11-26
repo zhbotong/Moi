@@ -203,14 +203,47 @@ pub fn parse_ws_orders(v: &Value) -> Vec<LtOrderUpdate> {
     out
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct SeenOrder {
+    filled: i64,
+    quote: f64,
+    done: bool,
+    last_ts_ms: i64,
+}
+
+const FILL_TRACKER_PRUNE_AT: usize = 1024;
+const FILL_TRACKER_DONE_TTL_MS: i64 = 3_600_000;
+const FILL_TRACKER_DONE_MAX: usize = 2048;
+
 /// 把订单更新流翻译成本地订单事件：成交增量 + 终态。同一订单的重复更新不会重复产生成交（幂等）。
 #[derive(Default)]
 pub struct FillTracker {
-    /// client_order_index → (已确认的累计成交数量, 累计成交额, 是否已发 Done)
-    seen: HashMap<i64, (i64, f64, bool)>,
+    /// client_order_index → 已确认的累计成交、终态及最近更新时间
+    seen: HashMap<i64, SeenOrder>,
 }
 
 impl FillTracker {
+    pub fn len(&self) -> usize {
+        self.seen.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.seen.is_empty()
+    }
+
+    /// 清理已终结且超过保留窗口的历史订单记录，防止常驻进程无限增长。
+    pub fn prune(&mut self, now_ms: i64) {
+        self.seen.retain(|_, st| !st.done || now_ms.saturating_sub(st.last_ts_ms) < FILL_TRACKER_DONE_TTL_MS);
+        let done_count = self.seen.values().filter(|st| st.done).count();
+        if done_count > FILL_TRACKER_DONE_MAX {
+            let mut done_entries: Vec<(i64, i64)> = self.seen.iter().filter(|(_, st)| st.done).map(|(k, st)| (*k, st.last_ts_ms)).collect();
+            done_entries.sort_by_key(|(_, ts)| *ts);
+            let drop_n = done_count - FILL_TRACKER_DONE_MAX;
+            for (k, _) in done_entries.into_iter().take(drop_n) {
+                self.seen.remove(&k);
+            }
+        }
+    }
+
     pub fn on_update(&mut self, u: &LtOrderUpdate, ts_ms: i64, taker_fee_bp: f64) -> Vec<OrderEvent> {
         if u.client_order_index < 0 {
             return vec![];
@@ -218,31 +251,32 @@ impl FillTracker {
         let cid = ClientId::from_lt(u.client_order_index as u64);
         let ev = |kind| OrderEvent { ts_ms, cid, kind };
         let mut out = Vec::new();
-        let st = self.seen.entry(u.client_order_index).or_insert((0, 0.0, false));
+        let st = self.seen.entry(u.client_order_index).or_default();
+        st.last_ts_ms = ts_ms;
         // 成交增量
         let filled = u.filled_base.map(|q| q.0).or_else(|| match (u.initial_base, u.remaining_base) {
             (Some(i), Some(r)) => Some(i.0 - r.0),
             _ => None,
         });
         if let Some(f) = filled {
-            if f > st.0 {
-                let dq = Qty(f - st.0);
+            if f > st.filled {
+                let dq = Qty(f - st.filled);
                 let quote = u.filled_quote;
                 let px = match quote {
-                    Some(q) if q > st.1 => (q - st.1) / dq.to_f64(),
+                    Some(q) if q > st.quote => (q - st.quote) / dq.to_f64(),
                     _ => u.price.unwrap_or(0.0),
                 };
                 if px > 0.0 {
                     out.push(ev(OrderEventKind::Fill { qty: dq, px: Px::from_f64(px), fee_usd: dq.to_f64() * px * taker_fee_bp / 1e4 }));
-                    st.0 = f;
+                    st.filled = f;
                     if let Some(q) = quote {
-                        st.1 = q;
+                        st.quote = q;
                     }
                 }
             }
         }
         // 终态
-        if !st.2 {
+        if !st.done {
             let s = u.status.as_str();
             let done = if s == "filled" {
                 Some(DoneReason::Filled)
@@ -254,11 +288,14 @@ impl FillTracker {
             if let Some(d) = done {
                 // IOC 的“取消”（没成交完被撤）在本系统里等价于 Expired
                 let d = if matches!(d, DoneReason::Canceled) { DoneReason::Expired } else { d };
-                st.2 = true;
+                st.done = true;
                 out.push(ev(OrderEventKind::Done { reason: d }));
-            } else if matches!(s, "open" | "in-progress" | "pending") && st.0 == 0 {
+            } else if matches!(s, "open" | "in-progress" | "pending") && st.filled == 0 {
                 out.push(ev(OrderEventKind::Acked));
             }
+        }
+        if self.seen.len() > FILL_TRACKER_PRUNE_AT {
+            self.prune(ts_ms);
         }
         out
     }
@@ -297,6 +334,18 @@ impl LighterRest {
         let v = self.get_json("/api/v1/account", &[("by", "index".to_string()), ("value", account_index.to_string())]).await?;
         parse_account(&v).ok_or_else(|| anyhow!("无法解析 account: {v}"))
     }
+
+    pub async fn send_tx(&self, tx: &SignedTx) -> Result<SendTxResult> {
+        let r = self
+            .http
+            .post(format!("{}/api/v1/sendTx", self.base))
+            .form(&[("tx_type", tx.tx_type.to_string()), ("tx_info", tx.tx_info.clone())])
+            .send()
+            .await
+            .context("sendTx 请求失败")?;
+        let v: Value = r.json().await.context("sendTx 响应不是 JSON")?;
+        Ok(parse_send_tx(&v))
+    }
 }
 
 pub struct LighterGateway {
@@ -313,6 +362,14 @@ impl LighterGateway {
         Self { rest: LighterRest::new(http, base), signer, nonces: HashMap::new(), needs_resync: HashMap::new(), key_open, key_guard }
     }
 
+    pub fn rest(&self) -> LighterRest {
+        self.rest.clone()
+    }
+
+    pub fn mark_needs_resync(&mut self, key: KeyRef) {
+        self.needs_resync.insert(key, true);
+    }
+
     /// 启动时：每个 key 校准一次 nonce（`nextNonce` 权重较高，只在启动与失步时调用）
     pub async fn init_nonces(&mut self) -> Result<()> {
         for k in [self.key_open, self.key_guard] {
@@ -323,16 +380,26 @@ impl LighterGateway {
     }
 
     pub async fn send_tx(&self, tx: &SignedTx) -> Result<SendTxResult> {
-        let r = self
-            .rest
-            .http
-            .post(format!("{}/api/v1/sendTx", self.rest.base))
-            .form(&[("tx_type", tx.tx_type.to_string()), ("tx_info", tx.tx_info.clone())])
-            .send()
-            .await
-            .context("sendTx 请求失败")?;
-        let v: Value = r.json().await.context("sendTx 响应不是 JSON")?;
-        Ok(parse_send_tx(&v))
+        self.rest.send_tx(tx).await
+    }
+
+    /// 分配 nonce 并签名下单请求（不执行 sendTx HTTP），便于调用方释放网关锁后再做网络发送。
+    pub async fn prepare_place(&mut self, req: &OrderReq, m: MarketSpec) -> Result<(KeyRef, SignedTx)> {
+        let key = key_for(req.class, self.key_open, self.key_guard);
+        if self.needs_resync.remove(&key).unwrap_or(false) || !self.nonces.contains_key(&key) {
+            let n = self.next_nonce(key).await?;
+            self.nonces.insert(key, LighterNonce::new(n));
+        }
+        let order = to_create_order(req, m)?;
+        let nonce = self.nonces.get_mut(&key).unwrap().take();
+        let tx = match self.signer.sign_create_order(key, &order, nonce) {
+            Ok(tx) => tx,
+            Err(e) => {
+                self.needs_resync.insert(key, true);
+                return Err(e);
+            }
+        };
+        Ok((key, tx))
     }
 
     /// 签名并发送一笔订单。返回 sendTx 的结果；成交与终态由私有订单流给出。
@@ -342,14 +409,7 @@ impl LighterGateway {
 
     /// 回调发生在 nonce 同步、签名完成后，HTTP sendTx 之前。
     pub async fn place_observed(&mut self, req: &OrderReq, m: MarketSpec, on_send: impl FnOnce() + Send) -> Result<SendTxResult> {
-        let key = key_for(req.class, self.key_open, self.key_guard);
-        if self.needs_resync.remove(&key).unwrap_or(false) || !self.nonces.contains_key(&key) {
-            let n = self.next_nonce(key).await?;
-            self.nonces.insert(key, LighterNonce::new(n));
-        }
-        let order = to_create_order(req, m)?;
-        let nonce = self.nonces.get_mut(&key).unwrap().take();
-        let tx = self.signer.sign_create_order(key, &order, nonce)?;
+        let (key, tx) = self.prepare_place(req, m).await?;
         on_send();
         let res = self.send_tx(&tx).await?;
         if !res.ok() && res.message.to_lowercase().contains("nonce") {
@@ -359,8 +419,8 @@ impl LighterGateway {
         Ok(res)
     }
 
-    /// 全仓杠杆按品种、按轮设置。`sendTx` 接受后才能开始开仓。
-    pub async fn update_leverage(&mut self, market_index: i64, leverage: u32) -> Result<SendTxResult> {
+    /// 分配 nonce 并签名设置杠杆请求（不执行 sendTx HTTP）。
+    pub async fn prepare_update_leverage(&mut self, market_index: i64, leverage: u32) -> Result<(KeyRef, SignedTx)> {
         if leverage == 0 || leverage > 100 { return Err(anyhow!("无效杠杆 {leverage}")); }
         let key = self.key_open;
         if self.needs_resync.remove(&key).unwrap_or(false) || !self.nonces.contains_key(&key) {
@@ -373,6 +433,12 @@ impl LighterGateway {
             Ok(tx) => tx,
             Err(e) => { self.needs_resync.insert(key, true); return Err(e); }
         };
+        Ok((key, tx))
+    }
+
+    /// 全仓杠杆按品种、按轮设置。`sendTx` 接受后才能开始开仓。
+    pub async fn update_leverage(&mut self, market_index: i64, leverage: u32) -> Result<SendTxResult> {
+        let (key, tx) = self.prepare_update_leverage(market_index, leverage).await?;
         let res = match self.send_tx(&tx).await {
             Ok(res) => res,
             Err(e) => { self.needs_resync.insert(key, true); return Err(e); }
@@ -532,5 +598,21 @@ mod tests {
         assert_eq!((a.account_index, a.l1_address.as_deref()), (Some(42), Some("0xabcdef0000000000000000000000000000000001")));
         let p = &a.positions[0];
         assert_eq!((p.symbol.as_deref(), p.entry_px, p.position_value, p.unrealized_pnl, p.liq_px), (Some("ETH"), Some(3000.5), Some(1510.0), Some(-3.2), Some(1200.0)));
+    }
+
+    #[test]
+    fn fill_tracker_prunes_old_done_orders_and_keeps_active_ones() {
+        let mut t = FillTracker::default();
+        let old_done = ClientId { lane: 0, intent: 1, leg: 0, attempt: 0 }.to_lt();
+        let active = ClientId { lane: 0, intent: 2, leg: 0, attempt: 0 }.to_lt();
+        let recent_done = ClientId { lane: 0, intent: 3, leg: 0, attempt: 0 }.to_lt();
+        assert!(!t.on_update(&upd(old_done, "filled", "1", 100.0), 1_000, 0.0).is_empty());
+        assert!(!t.on_update(&upd(active, "open", "0.5", 50.0), 1_000, 0.0).is_empty());
+        assert!(!t.on_update(&upd(recent_done, "filled", "1", 100.0), 5_000_000, 0.0).is_empty());
+        assert_eq!(t.len(), 3);
+        t.prune(5_000_000 + 60_000);
+        assert_eq!(t.len(), 2, "超过 1 小时的终结订单应被淘汰，未终结与近期终结订单保留");
+        // 未终结订单仍能继续增量去重
+        assert!(t.on_update(&upd(active, "open", "0.5", 50.0), 5_060_001, 0.0).is_empty());
     }
 }

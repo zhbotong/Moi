@@ -69,18 +69,10 @@ impl Runner {
         self.flush_engine_out();
     }
 
-    /// 推进到 `now_ms`：先送达模拟交易所的输出与到期定时器，再跑引擎与交易核心的 tick。
-    pub fn tick(&mut self, now_ms: i64) {
-        let mut cmds: Vec<Command> = Vec::new();
-        let mut outs = self.sim.poll(now_ms, &self.engine);
-        self.log.extend(self.sim.take_diagnostics().into_iter().map(TradeEvent::Execution));
-        if let Some(l) = self.live.as_mut() {
-            outs.extend(l.poll());
-            self.log.extend(l.take_diagnostics().into_iter().map(TradeEvent::Execution));
-        }
+    fn dispatch_outs(&mut self, outs: Vec<SimOut>, now_ms: i64, cmds: &mut Vec<Command>) {
         for o in outs {
             match o {
-                SimOut::Order(ev) => self.trader.on_order_event(&ev, now_ms, &self.engine, &mut cmds),
+                SimOut::Order(ev) => self.trader.on_order_event(&ev, now_ms, &self.engine, cmds),
                 SimOut::Position(p) => self.trader.on_position(&p),
                 SimOut::Margin { lane, venue, view } => self.trader.on_margin(lane, venue, view),
                 SimOut::Liq(u) => self.trader.on_liq(&u),
@@ -94,6 +86,37 @@ impl Runner {
                 }
             }
         }
+    }
+
+    /// 实盘事件驱动热路径：立刻消费网关通道里的新回报并把产生的命令（如第二腿对冲单）立即发出，
+    /// 不等待 200ms 周期 tick。返回本次是否处理了网关消息。
+    pub fn poll_live(&mut self, now_ms: i64) -> bool {
+        let Some(l) = self.live.as_mut() else {
+            return false;
+        };
+        let outs = l.poll();
+        let diags = l.take_diagnostics();
+        if outs.is_empty() && diags.is_empty() {
+            return false;
+        }
+        self.log.extend(diags.into_iter().map(TradeEvent::Execution));
+        let mut cmds: Vec<Command> = Vec::new();
+        self.dispatch_outs(outs, now_ms, &mut cmds);
+        self.handle(cmds, now_ms);
+        self.log.extend(self.trader.drain_events());
+        true
+    }
+
+    /// 推进到 `now_ms`：先送达模拟交易所的输出与到期定时器，再跑引擎与交易核心的 tick。
+    pub fn tick(&mut self, now_ms: i64) {
+        let mut cmds: Vec<Command> = Vec::new();
+        let mut outs = self.sim.poll(now_ms, &self.engine);
+        self.log.extend(self.sim.take_diagnostics().into_iter().map(TradeEvent::Execution));
+        if let Some(l) = self.live.as_mut() {
+            outs.extend(l.poll());
+            self.log.extend(l.take_diagnostics().into_iter().map(TradeEvent::Execution));
+        }
+        self.dispatch_outs(outs, now_ms, &mut cmds);
         let due: Vec<(i64, u64)> = self.timers.range(..=(now_ms, u64::MAX)).map(|(k, _)| *k).collect();
         for k in due {
             self.timers.remove(&k);

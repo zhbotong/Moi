@@ -104,6 +104,8 @@ pub struct Intent {
 pub enum ExecOut {
     /// 每一笔成交（给持仓账本与统计）
     Fill { intent: u64, lane: LaneId, pair: u16, venue: Venue, side: Side, qty: Qty, px: Px, fee_usd: f64, guard: bool, ts_ms: i64 },
+    /// 已结算意图的异步成交明细校正（不改变数量，只校正费用与成交额）
+    FillAdjust { intent: u64, venue: Venue, fee_delta_usd: f64, cost_delta_usd: f64 },
     Completed { intent: u64 },
     Aborted { intent: u64, reason: String },
     /// 交给对冲守护
@@ -128,7 +130,7 @@ pub struct ExecParams {
 }
 impl Default for ExecParams {
     fn default() -> Self {
-        Self { t1_ms: 2500, t2_ms: 1200, hedge_slip_floor_bp: 15.0, hedge_slip_sigma_mult: 3.0, cover_max_ms: 3000, guard_watch_ms: 2500 }
+        Self { t1_ms: 2500, t2_ms: 2500, hedge_slip_floor_bp: 15.0, hedge_slip_sigma_mult: 3.0, cover_max_ms: 3000, guard_watch_ms: 2500 }
     }
 }
 
@@ -320,6 +322,21 @@ impl Exec {
         let reject = rec.reject_reason.clone();
         let intent_id = ev.cid.intent;
 
+        if let moi_core::trade::OrderEventKind::FillAdjust { fee_delta_usd, cost_delta_usd } = &ev.kind {
+            if let Some(it) = self.intents.get_mut(&intent_id) {
+                let intended = it.spec.side_on(venue);
+                let acc = &mut it.legs[venue.code() as usize];
+                if side == intended {
+                    acc.open_cost += cost_delta_usd;
+                } else {
+                    acc.rev_cost += cost_delta_usd;
+                }
+                acc.fees_usd += fee_delta_usd;
+            } else {
+                res.push(ExecOut::FillAdjust { intent: intent_id, venue, fee_delta_usd: *fee_delta_usd, cost_delta_usd: *cost_delta_usd });
+            }
+            return;
+        }
         if let Some((qty, px, fee)) = fill {
             if let Some(it) = self.intents.get_mut(&intent_id) {
                 let intended = it.spec.side_on(venue);

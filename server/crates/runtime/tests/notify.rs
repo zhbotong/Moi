@@ -241,6 +241,7 @@ async fn a_live_bots_alert_reaches_telegram_through_the_runtime() {
     health.lighter_stream_up.store(true, std::sync::atomic::Ordering::SeqCst);
     let att = LiveAttach {
         sink: Box::new(Sink(out.clone())),
+        wakeup: None,
         lane: LaneAttach { tier: LighterTier::Standard, hl_account: "0xA".into(), hl_signer: "0xB".into(), lighter_l1: "0xC".into(), lighter_account_index: 7 },
         positions: vec![],
         margins: vec![
@@ -263,7 +264,7 @@ async fn a_live_bots_alert_reaches_telegram_through_the_runtime() {
     // P2 提示：不推；P1 网关告警：自动暂停并推送
     out.lock().push_back(SimOut::Alert(AlertLevel::P2, "只是个提示".into()));
     out.lock().push_back(SimOut::Alert(AlertLevel::P1, "lane 0 的 Lighter 私有订单流断开".into()));
-    wait_for("Telegram 收到告警", 10, || (!tg.requests.lock().is_empty()).then_some(())).await;
+    wait_for("Telegram 收到告警", 10, || (!tg.requests.lock().is_empty() && rt.alert_status().sent >= 1).then_some(())).await;
     let t = tg.texts().join("\n---\n");
     assert!(t.contains("[实盘] 实盘甲") && t.contains("已自动暂停开仓") && t.contains("Lighter 私有订单流断开"), "{t}");
     assert!(!t.contains("只是个提示"), "{t}");

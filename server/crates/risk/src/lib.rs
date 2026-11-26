@@ -133,6 +133,8 @@ pub struct OpenCtx {
     pub lane_notional_after_usd: f64,
     pub margin_a: MarginView,
     pub margin_b: MarginView,
+    /// 本次开仓在交易所的实际配置杠杆（缺省时回退到 `RiskLimits::max_leg_leverage`）
+    pub margin_leverage: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -290,8 +292,9 @@ impl Risk {
         if lev > l.max_leg_leverage {
             return Err(Reject::Leverage { after: lev, limit: l.max_leg_leverage });
         }
-        // 开仓后保证金使用率（按杠杆上限估计新增占用）
-        let add_margin = c.add_notional_usd / l.max_leg_leverage;
+        // 开仓后保证金使用率（按实际配置杠杆估算新增占用，且不超过全局杠杆上限）
+        let eff_lev = c.margin_leverage.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(l.max_leg_leverage).min(l.max_leg_leverage);
+        let add_margin = c.add_notional_usd / eff_lev;
         for m in [&c.margin_a, &c.margin_b] {
             let util = if m.equity_usd > 0.0 { (m.margin_used_usd + add_margin) / m.equity_usd } else { 1.0 };
             if util > l.margin_no_open {
@@ -369,6 +372,7 @@ mod tests {
         OpenCtx {
             lane: LaneId(0), pair: 0, dir: Dir::Plus, add_notional_usd: 500.0, pair_notional_usd: 0.0, total_notional_usd: 0.0,
             net_delta_after_usd: 0.0, lane_notional_after_usd: 500.0, margin_a: mv(5000.0, 0.0), margin_b: mv(5000.0, 0.0),
+            margin_leverage: None,
         }
     }
     fn running() -> Risk {
@@ -565,5 +569,22 @@ mod tests {
         assert!(r.can_open(&c).is_ok() && r.external_notional() == 0.0);
         r.set_external_notional(-5.0);
         assert_eq!(r.external_notional(), 0.0);
+    }
+
+    #[test]
+    fn margin_check_uses_actual_configured_leverage_when_lower_than_global_cap() {
+        let r = running();
+        let mut c = ctx();
+        // 默认 max_leg_leverage = 3.0，margin_no_open = 0.60。
+        // 权益 1000，已用保证金 250，新增名义额 900：
+        // 按全局上限 3x 算只需 300（55% ≤ 60% 会放行），但按实际 2x 杠杆需要 450（70% > 60% 必须拒绝）。
+        c.margin_a = mv(1000.0, 250.0);
+        c.margin_b = mv(1000.0, 250.0);
+        c.add_notional_usd = 900.0;
+        c.lane_notional_after_usd = 900.0;
+        c.margin_leverage = None;
+        assert!(r.can_open(&c).is_ok());
+        c.margin_leverage = Some(2.0);
+        assert!(matches!(r.can_open(&c), Err(Reject::Margin { .. })));
     }
 }

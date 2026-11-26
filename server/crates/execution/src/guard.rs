@@ -53,6 +53,10 @@ pub trait GuardView {
     fn guard_inflight(&self, lane: LaneId, pair: u16) -> bool;
     /// 该所现在能否交易（例如 Hyperliquid 被 LULD 卡住时为 false）
     fn tradable(&self, venue: Venue, pair: u16) -> bool;
+    /// 该所能否实际接受这笔数量和方向的守护单（例如 HL 对非全平仓单要求名义额 ≥ $10）
+    fn can_order(&self, _lane: LaneId, venue: Venue, pair: u16, _side: Side, _qty: Qty) -> bool {
+        self.tradable(venue, pair)
+    }
     /// 在某所交易 `qty` 相对中间价的预期滑点（bp）；盘口不足为 None
     fn cost_bp(&self, venue: Venue, pair: u16, buy: bool, qty: Qty) -> Option<f64>;
     /// 该所一次往返的大致耗时（毫秒）：回滚走慢腿时这段时间内的价格漂移也是成本
@@ -173,11 +177,14 @@ impl Guard {
             let rollback_step = v.venue_step(pair, lead).0.max(1);
             let rollback_qty = Qty((abs_n / rollback_step) * rollback_step);
             let side = if n > 0 { Side::Sell } else { Side::Buy };
-            let (ok_c, ok_r) = (complete_qty.0 > 0 && v.tradable(lag, pair), rollback_qty.0 > 0 && v.tradable(lead, pair));
+            let (ok_c, ok_r) = (
+                complete_qty.0 > 0 && v.can_order(lane, lag, pair, side, complete_qty),
+                rollback_qty.0 > 0 && v.can_order(lane, lead, pair, side, rollback_qty),
+            );
             let plan = match (ok_c, ok_r) {
                 (false, false) => {
                     self.frozen.insert(key);
-                    out.push(GuardAction::Freeze { lane, pair, net: Qty(n), reason: "敞口无法按交易所精度下单，或两所都不可交易；保留成交等待处理".into() });
+                    out.push(GuardAction::Freeze { lane, pair, net: Qty(n), reason: "敞口低于交易所最小下单额/精度，或两所都不可交易；保留成交等待处理".into() });
                     continue;
                 }
                 (true, false) => Plan::Complete,

@@ -118,6 +118,8 @@ pub enum OrderEventKind {
     Acked,
     /// 成交（可多次、可部分）
     Fill { qty: Qty, px: Px, fee_usd: f64 },
+    /// 异步成交明细到达后，对先用 HTTP 均价/估算费率确认的成交做精确金额校正（不改变数量）
+    FillAdjust { fee_delta_usd: f64, cost_delta_usd: f64 },
     /// 订单终结：已取消 / 已过期（IOC 未成交部分）
     Done { reason: DoneReason },
     Rejected { reason: String },

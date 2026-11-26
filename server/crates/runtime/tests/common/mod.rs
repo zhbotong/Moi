@@ -392,6 +392,7 @@ pub async fn live_attach(base: &str, intent_base: u64) -> (moi_runtime::LiveAtta
     let health = built.health.clone();
     let a = moi_runtime::LiveAttach {
         sink: Box::new(built.link),
+        wakeup: Some(built.wakeup),
         lane: moi_runtime::LaneAttach { tier: moi_strategy::LighterTier::Standard, hl_account: "0xuser".into(), hl_signer: "0xagent".into(), lighter_l1: "0xl1".into(), lighter_account_index: 7 },
         positions: built.snapshot.positions,
         margins: built.snapshot.margins,

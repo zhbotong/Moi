@@ -2,7 +2,7 @@
 
 use crate::params::TradeParams;
 use moi_accounts::LaneCfg;
-use moi_core::trade::LaneId;
+use moi_core::trade::{LaneId, Side};
 use moi_core::{Qty, Venue};
 use moi_execution::{Exec, GuardView, PriceRule, Quotes};
 use moi_portfolio::Portfolio;
@@ -39,6 +39,9 @@ pub struct GView<'a> {
     pub lanes: &'a [LaneCfg],
     pub p: &'a TradeParams,
     pub now_ms: i64,
+    /// 本轮未结算敞口里已被交易所明确因“低于最小下单额/最小数量”拒单的 (lane, pair, venue)，
+    /// 守护不再用同一数量反复撞墙，而是优先回滚另一所或直接冻结。
+    pub min_order_rejected: &'a std::collections::HashSet<(LaneId, u16, Venue)>,
 }
 
 impl GuardView for GView<'_> {
@@ -79,6 +82,25 @@ impl GuardView for GView<'_> {
     }
     fn tradable(&self, venue: Venue, pair: u16) -> bool {
         self.eng.venue_ok(pair as usize, venue, self.now_ms)
+    }
+    fn can_order(&self, lane: LaneId, venue: Venue, pair: u16, side: Side, qty: Qty) -> bool {
+        if !self.tradable(venue, pair) || qty.0 <= 0 {
+            return false;
+        }
+        if self.min_order_rejected.contains(&(lane, pair, venue)) {
+            return false;
+        }
+        let pos_v = self.pos(lane, venue, pair).0;
+        let is_reduce = pos_v != 0 && side.sign() == -pos_v.signum();
+        match venue {
+            Venue::Hyperliquid => true,
+            Venue::Lighter => {
+                if is_reduce {
+                    return true;
+                }
+                qty.to_f64() >= self.eng.pair_meta(pair as usize).lighter_min_base
+            }
+        }
     }
     fn cost_bp(&self, venue: Venue, pair: u16, buy: bool, qty: Qty) -> Option<f64> {
         let mid = self.eng.mid(pair as usize, venue)?;

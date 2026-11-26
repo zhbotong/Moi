@@ -421,6 +421,9 @@ impl HlExchange {
     pub fn http(&self) -> reqwest::Client {
         self.info.http.clone()
     }
+    pub fn info(&self) -> HlInfo {
+        self.info.clone()
+    }
 
     /// 签名并发送一个 L1 动作，返回原始 JSON 响应
     pub async fn post_action<T: Serialize>(&mut self, action: &T, now_ms: i64) -> Result<Value> {
@@ -448,6 +451,11 @@ impl HlExchange {
 
     pub async fn cancel_by_cloid(&mut self, asset: u32, cloid_hex: &str, now_ms: i64) -> Result<Value> {
         self.post_action(&CancelByCloidAction::new(vec![CancelByCloidItem { asset, cloid: cloid_hex.to_string() }]), now_ms).await
+    }
+
+    pub fn prepare_update_leverage(&mut self, asset: u32, leverage: u32, is_cross: bool, now_ms: i64) -> Result<String> {
+        let action = if is_cross { UpdateLeverageAction::cross(asset, leverage) } else { UpdateLeverageAction::isolated(asset, leverage) };
+        self.prepare_action(&action, now_ms)
     }
 
     /// 设置这个标的的全仓或逐仓杠杆；HIP-3 是否允许全仓由调用方先按市场元数据检查。

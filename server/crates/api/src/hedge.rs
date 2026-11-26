@@ -143,7 +143,7 @@ impl PreviewRow {
 
 /// 风控（数值限额）允许的最大每腿名义额：空仓、两所各 `equity`
 fn risk_cap(risk: &Risk, a: &MarginView, b: &MarginView, upper: f64) -> f64 {
-    let ctx = |add: f64| OpenCtx { lane: LaneId(0), pair: 0, dir: Dir::Plus, add_notional_usd: add, pair_notional_usd: 0.0, total_notional_usd: 0.0, net_delta_after_usd: 0.0, lane_notional_after_usd: add, margin_a: a.clone(), margin_b: b.clone() };
+    let ctx = |add: f64| OpenCtx { lane: LaneId(0), pair: 0, dir: Dir::Plus, add_notional_usd: add, pair_notional_usd: 0.0, total_notional_usd: 0.0, net_delta_after_usd: 0.0, lane_notional_after_usd: add, margin_a: a.clone(), margin_b: b.clone(), margin_leverage: None };
     if risk.size_ok(&ctx(upper)).is_ok() {
         return upper;
     }

@@ -502,12 +502,12 @@ const REJECT_PAUSE_COUNT: usize = 3;
 const REJECT_WINDOW_MS: i64 = 60_000;
 
 /// 实盘每个循环要做的账：lot 变了就落库、意图序号高水位、网关告警与连续拒单触发自动暂停。
-fn live_bookkeeping(l: &mut LiveRun, runner: &mut Runner, persist: &Persist, bot_id: i64, now: i64) {
-    // 1) lot 状态：变了就写（写库不能丢，见 `Persist::write`）
+fn live_bookkeeping(l: &mut LiveRun, runner: &mut Runner, persist: &Persist, bot_id: i64, pair_ids: &[i64], now: i64) {
+    // 1) lot 状态：变了就写（带稳定 market_pair_id，写库不能丢，见 `Persist::write`）
     let key = lots_key(runner);
     if key != l.lots_key {
         l.lots_key = key;
-        let json = runner.trader.lots_json();
+        let json = runner.trader.lots_json_with_ids(pair_ids);
         persist.write("实盘 lot", move |s| s.put_bot_lots(bot_id, now, &json));
     }
     // 1b) 今天已实现盈亏：变了就写（日期还没 tick 出来时不写）
@@ -657,6 +657,7 @@ fn try_auto_resume(l: &mut LiveRun, runner: &mut Runner, persist: &Persist, bot_
 }
 
 enum Step {
+    Live,
     Event(moi_core::Event),
     Cmd(BotCmd),
     Tick,
@@ -679,8 +680,10 @@ async fn run(spec: BotSpec, live_attach: Option<LiveAttach>, mut sub: Subscripti
     let mut hedge_recovery_issue: Option<String> = None;
     // 实盘：先接上网关，再恢复 lot、做启动对账。顺序很重要——对账发现不一致会冻结 lane，而冻结必须在任何交易发生之前
     let mut live: Option<LiveRun> = None;
+    let mut live_wakeup: Option<Arc<tokio::sync::Notify>> = None;
     if let Some(att) = live_attach {
-        let LiveAttach { sink, positions, margins, leverage_errors, intent_base, lt_account_id, limits, health, clamps, restored_lots, .. } = att;
+        let LiveAttach { sink, wakeup, positions, margins, leverage_errors, intent_base, lt_account_id, limits, health, clamps, restored_lots, .. } = att;
+        live_wakeup = wakeup;
         // 序号必须在产生任何意图之前设好：见 `Store::reserve_intent_base`
         runner.trader.set_intent_base(intent_base);
         let today = moi_strategy::et_day_key(now0);
@@ -689,8 +692,10 @@ async fn run(spec: BotSpec, live_attach: Option<LiveAttach>, mut sub: Subscripti
             runner.trader.restore_day_pnl(today, usd);
             runner.log.push(TradeEvent::Control(format!("已恢复今天（美东）已实现盈亏 {usd:+.2} 美元：单日亏损熔断按全天累计算，重启不会把它清零")));
         }
+        let mut lot_restore_issues = Vec::new();
         if let Some(json) = restored_lots.as_deref() {
-            let n = runner.trader.restore_lots_json(json);
+            let (n, restore_issues) = runner.trader.restore_lots_json_with_ids(json, &ids);
+            lot_restore_issues = restore_issues;
             if n > 0 {
                 runner.log.push(TradeEvent::Control(format!("已恢复 {n} 个 lot：下面的启动对账会核对它们和交易所持仓是否一致")));
             }
@@ -720,6 +725,7 @@ async fn run(spec: BotSpec, live_attach: Option<LiveAttach>, mut sub: Subscripti
             runner.trader.on_margin(lane, venue, view);
         }
         let mut issues = runner.trader.reconcile_startup(&positions);
+        issues.extend(lot_restore_issues);
         if let Some(why) = &hedge_recovery_issue {
             issues.push(format!("对冲轮次恢复失败：{why}"));
         }
@@ -817,15 +823,26 @@ async fn run(spec: BotSpec, live_attach: Option<LiveAttach>, mut sub: Subscripti
 
     loop {
         let step = tokio::select! {
-            ev = sub.rx.recv() => match ev { Some(ev) => Step::Event(ev), None => break },
+            biased;
+            _ = async {
+                match live_wakeup.as_ref() {
+                    Some(n) => n.notified().await,
+                    None => std::future::pending().await,
+                }
+            } => Step::Live,
             cmd = cmd_rx.recv() => match cmd { Some(c) => Step::Cmd(c), None => break },
             _ = tick.tick() => Step::Tick,
+            ev = sub.rx.recv() => match ev { Some(ev) => Step::Event(ev), None => break },
         };
         let now = moi_core::now_wall_ms();
         let dropped = sub.dropped();
         let mut finish: Option<StopOutcome> = None;
         let mut stop_reply: Option<oneshot::Sender<StopOutcome>> = None;
         let result = catch_unwind(AssertUnwindSafe(|| match step {
+            Step::Live => {
+                runner.poll_live(now);
+                None
+            }
             Step::Event(ev) => {
                 runner.market(&ev);
                 None
@@ -984,7 +1001,7 @@ async fn run(spec: BotSpec, live_attach: Option<LiveAttach>, mut sub: Subscripti
             }
         }
         if let Some(l) = live.as_mut() {
-            live_bookkeeping(l, &mut runner, &persist, spec.bot_id, now);
+            live_bookkeeping(l, &mut runner, &persist, spec.bot_id, &ids, now);
         }
         for o in std::mem::take(&mut runner.outs) {
             match o {
@@ -1031,7 +1048,7 @@ async fn run(spec: BotSpec, live_attach: Option<LiveAttach>, mut sub: Subscripti
             if let Some(l) = live.as_mut() {
                 // 停止前把最终的 lot 和意图序号写下来：下次启动要靠它们对账、避免序号复用
                 l.lots_key = u64::MAX;
-                live_bookkeeping(l, &mut runner, &persist, spec.bot_id, now);
+                live_bookkeeping(l, &mut runner, &persist, spec.bot_id, &ids, now);
                 let (acc, hw) = (l.lt_account_id, runner.trader.intent_high_water());
                 persist.write("意图序号", move |s| s.note_intent_high_water(acc, hw, now));
             }

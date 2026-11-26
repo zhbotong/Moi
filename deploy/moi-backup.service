@@ -1,0 +1,15 @@
+[Unit]
+Description=Moi SQLite online backup
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=moi
+Group=moi
+ExecStart=/opt/moi/bin/moi-backup.sh
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=/opt/moi/data
+ReadWritePaths=/opt/moi/backups

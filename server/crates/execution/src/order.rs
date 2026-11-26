@@ -91,6 +91,11 @@ impl OrderRec {
                 }
                 Some((q, *px, *fee_usd))
             }
+            OrderEventKind::FillAdjust { fee_delta_usd, cost_delta_usd } => {
+                self.fill_cost += cost_delta_usd;
+                self.fee_usd += fee_delta_usd;
+                None
+            }
             OrderEventKind::Done { reason } => {
                 if self.state != OrderState::Filled && self.state != OrderState::Rejected {
                     self.state = match reason {

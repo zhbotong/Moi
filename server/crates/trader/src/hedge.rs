@@ -712,17 +712,21 @@ impl Trader {
     /// 风控（数值限额）允许的这个品种的最大每腿名义额
     fn risk_cap_usd(&self, eng: &Engine, pair: u16, upper: f64) -> f64 {
         let rt = &self.rt[&LANE];
+        let pair_now = self.port.notional_usd(Some(LANE), Some(pair)) + self.inflight_open_notional_usd(eng, Some(LANE), Some(pair));
+        let total_now = self.port.notional_usd(None, None) + self.inflight_open_notional_usd(eng, None, None);
+        let lane_now = self.port.notional_usd(Some(LANE), None) + self.inflight_open_notional_usd(eng, Some(LANE), None);
         let ctx = |add: f64| OpenCtx {
             lane: LANE,
             pair,
             dir: Dir::Plus,
             add_notional_usd: add,
-            pair_notional_usd: self.port.notional_usd(Some(LANE), Some(pair)),
-            total_notional_usd: self.port.notional_usd(None, None),
+            pair_notional_usd: pair_now,
+            total_notional_usd: total_now,
             net_delta_after_usd: self.global_net_delta_usd(eng),
-            lane_notional_after_usd: self.port.notional_usd(Some(LANE), None) + add,
+            lane_notional_after_usd: lane_now + add,
             margin_a: rt.margin_a.clone(),
             margin_b: rt.margin_b.clone(),
+            margin_leverage: None,
         };
         if self.risk.size_ok(&ctx(upper)).is_ok() {
             return upper;
@@ -1232,12 +1236,13 @@ impl Trader {
             pair,
             dir: r.dir,
             add_notional_usd: q.to_f64() * px,
-            pair_notional_usd: self.port.notional_usd(Some(LANE), Some(pair)),
-            total_notional_usd: self.port.notional_usd(None, None),
+            pair_notional_usd: self.port.notional_usd(Some(LANE), Some(pair)) + self.inflight_open_notional_usd(eng, Some(LANE), Some(pair)),
+            total_notional_usd: self.port.notional_usd(None, None) + self.inflight_open_notional_usd(eng, None, None),
             net_delta_after_usd: self.global_net_delta_usd(eng),
-            lane_notional_after_usd: self.port.notional_usd(Some(LANE), None) + q.to_f64() * px,
+            lane_notional_after_usd: self.port.notional_usd(Some(LANE), None) + self.inflight_open_notional_usd(eng, Some(LANE), None) + q.to_f64() * px,
             margin_a: rt.margin_a.clone(),
             margin_b: rt.margin_b.clone(),
+            margin_leverage: Some(f64::from(r.lev_hl.min(r.lev_lt))),
         };
         if let Err(e) = self.risk.can_open(&ctx) {
             set_wait(h, Some(format!("风控：{e}")), now_ms + 2000);
