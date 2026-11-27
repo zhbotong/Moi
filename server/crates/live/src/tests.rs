@@ -243,37 +243,10 @@ async fn startup_snapshot_reads_both_venues() {
 }
 
 #[tokio::test]
-async fn hedge_leverage_is_confirmed_by_both_gateways_and_liq_prices_are_loaded() {
-    let (base, mock) = start_mock().await;
-    let (mut gw, mut rx) = gateways(&base);
-    let snap = gw.snapshot().await.unwrap();
-    assert!(snap.liqs.iter().any(|u| u.venue == Venue::Hyperliquid && u.liq_px == Some(222.5)));
-    assert!(snap.liqs.iter().any(|u| u.venue == Venue::Lighter && u.liq_px == Some(150.5)));
-    for venue in [Venue::Hyperliquid, Venue::Lighter] {
-        gw.handle(&Command::SetLeverage { lane: LaneId(0), venue, pair: 0, leverage: 5, round: 7 }, 0);
-    }
-    let mut got = HashSet::new();
-    for _ in 0..2 {
-        match recv(&mut rx).await {
-            GwMsg::Leverage { venue, pair: 0, leverage: 5, round: 7, ok: true, .. } => { got.insert(venue); }
-            other => panic!("unexpected {other:?}"),
-        }
-    }
-    assert_eq!(got.len(), 2);
-    assert!(mock.exchange_bodies.lock().iter().any(|v| v["action"]["type"] == "updateLeverage" && v["action"]["isCross"] == true));
-    assert!(mock.send_tx_forms.lock().iter().any(|v| v.contains("tx_type=20")));
-}
-
-#[tokio::test]
 async fn hip3_without_cross_support_refuses_leverage_instead_of_using_isolated() {
     let (base, mock) = start_mock().await;
-    let (mut gw, mut rx) = gateways(&base);
+    let (mut gw, _rx) = gateways(&base);
     Arc::make_mut(&mut gw.specs)[0].hl_cross_supported = false;
-    gw.handle(&Command::SetLeverage { lane: LaneId(0), venue: Venue::Hyperliquid, pair: 0, leverage: 5, round: 9 }, 0);
-    match recv(&mut rx).await {
-        GwMsg::Leverage { ok: false, reason, .. } => assert!(reason.contains("全仓"), "{reason}"),
-        other => panic!("unexpected {other:?}"),
-    }
     assert!(gw.setup_leverage(5).await.iter().any(|e| e.contains("全仓")));
     assert!(mock.exchange_bodies.lock().is_empty(), "不允许发送逐仓杠杆请求");
 }
@@ -305,7 +278,7 @@ async fn drain(rx: &mut UnboundedReceiver<GwMsg>, n: usize) -> Vec<OrderEventKin
     while v.len() < n {
         match recv(rx).await {
             GwMsg::Order(e) => v.push(e.kind),
-            GwMsg::Position(_) | GwMsg::Margin { .. } | GwMsg::Liq(_) => {}
+            GwMsg::Position(_) | GwMsg::Margin { .. } => {}
             o => panic!("{o:?}"),
         }
     }
@@ -316,7 +289,7 @@ async fn drain(rx: &mut UnboundedReceiver<GwMsg>, n: usize) -> Vec<OrderEventKin
 fn no_more_orders(rx: &mut UnboundedReceiver<GwMsg>) -> bool {
     loop {
         match rx.try_recv() {
-            Ok(GwMsg::Position(_) | GwMsg::Margin { .. } | GwMsg::Liq(_)) => {}
+            Ok(GwMsg::Position(_) | GwMsg::Margin { .. }) => {}
             Ok(_) => return false,
             Err(_) => return true,
         }

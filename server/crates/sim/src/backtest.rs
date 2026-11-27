@@ -47,9 +47,6 @@ pub struct Report {
     /// (时间戳 ms, 已实现 + 未实现 USD)，每分钟一个点
     pub equity_curve: Vec<(i64, f64)>,
     pub closed: Vec<ClosedLotOut>,
-    /// 跨所对冲：每一轮的结果（价差套利为空，不输出）
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub rounds: Vec<moi_trader::RoundRecord>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -128,7 +125,6 @@ pub fn run_backtest_with(mut runner: Runner, pairs: &[PairCfg], frames: &[FrameR
     max_dd = max_dd.max(peak - eq);
     rep.max_drawdown_usd = max_dd;
     summarize(&mut rep, &runner);
-    rep.rounds = runner.log.iter().filter_map(|e| if let moi_trader::TradeEvent::RoundEnded { record } = e { Some(record.clone()) } else { None }).collect();
     rep
 }
 

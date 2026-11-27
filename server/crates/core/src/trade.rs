@@ -5,7 +5,7 @@
 use crate::{Px, Qty, Venue};
 use serde::{Deserialize, Serialize};
 
-pub use crate::strat::{notional_usd, AlertLevel, Command, Dir, LaneId, LiqUpdate, PositionUpdate};
+pub use crate::strat::{notional_usd, AlertLevel, Command, Dir, LaneId, PositionUpdate};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Side {

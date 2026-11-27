@@ -2,7 +2,7 @@
 //! 订单经过“延迟 → 到达 → 按当时的订单簿保守撮合 → 回报/持仓流延迟送达”。
 //! Hyperliquid（Hyperliquid）吃单端到端约 0.9 秒，Lighter 约 0.4 秒（含 300ms 减速带），可配置。
 
-use moi_core::trade::{AlertLevel, ClientId, DoneReason, LaneId, LiqUpdate, MarginView, OrderEvent, OrderEventKind, OrderReq, PositionUpdate, Side};
+use moi_core::trade::{AlertLevel, ClientId, DoneReason, LaneId, MarginView, OrderEvent, OrderEventKind, OrderReq, PositionUpdate, Side};
 use moi_core::{Px, Qty, Venue, SCALE};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
@@ -107,9 +107,6 @@ pub enum SimOut {
     Margin { lane: LaneId, venue: Venue, view: MarginView },
     /// 真实网关：私有流断开、持仓轮询连续失败、全撤失败……；模拟交易所只在开了保证金模型、发生强平时发
     Alert(moi_core::trade::AlertLevel, String),
-    /// 某个持仓的爆仓价（模拟交易所保证金模型或实盘网关）
-    Liq(LiqUpdate),
-    Leverage { lane: LaneId, venue: Venue, pair: u16, leverage: u32, round: u64, ok: bool, reason: String },
 }
 
 #[derive(Default, Debug)]
@@ -421,13 +418,6 @@ impl SimExchange {
             for lane in self.lanes.clone() {
                 for v in [Venue::Hyperliquid, Venue::Lighter] {
                     out.push(SimOut::Margin { lane, venue: v, view: self.margin_view(lane, v, books) });
-                }
-            }
-            if self.cfg.margin.is_some() {
-                let mut keys: Vec<(LaneId, Venue, u16)> = self.entries.keys().copied().filter(|(l, _, _)| self.lanes.contains(l)).collect();
-                keys.sort_by_key(|(l, v, p)| (l.0, v.code(), *p));
-                for (lane, venue, pair) in keys {
-                    out.push(SimOut::Liq(LiqUpdate { ts_ms: now_ms, lane, venue, pair, liq_px: self.liq_px(lane, venue, pair, books) }));
                 }
             }
         }
@@ -993,7 +983,6 @@ mod tests {
         assert!((hl_eq - (1000.0 - 2.0 * (105.0 - 99.99))).abs() < 1e-6, "{hl_eq}");
         let used = evs.iter().find_map(|o| if let SimOut::Margin { venue: Venue::Hyperliquid, view, .. } = o { Some(view.margin_used_usd) } else { None }).unwrap();
         assert!((used - 2.0 * 105.0 / 5.0).abs() < 1e-6, "占用按这个品种的杠杆算：{used}");
-        assert!(evs.iter().any(|o| matches!(o, SimOut::Liq(u) if u.venue == Venue::Hyperliquid && u.liq_px.is_some())), "每个保证金周期带上爆仓价");
         // 价格穿过爆仓价：强平 Hyperliquid 那条腿，Lighter 的不动，发 P1 告警，持仓流随后送达
         bk.0.set(liq_hl + 0.01);
         let evs = x.poll(3_300, &bk);
@@ -1011,7 +1000,7 @@ mod tests {
         assert!(y.liq_px(LaneId(0), Venue::Hyperliquid, 0, &bk).is_none());
         bk.0.set(1000.0);
         let evs = y.poll(4_000, &bk);
-        assert!(!evs.iter().any(|o| matches!(o, SimOut::Alert(..) | SimOut::Liq(_))));
+        assert!(!evs.iter().any(|o| matches!(o, SimOut::Alert(..))));
         assert_eq!(y.position(LaneId(0), Venue::Hyperliquid, 0), Qty::from_f64(-2.0));
     }
 }

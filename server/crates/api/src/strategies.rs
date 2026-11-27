@@ -136,29 +136,21 @@ pub struct CreateReq {
     /// 从哪个模板复制参数；不给就用起步默认值
     #[serde(default)]
     copy_from: Option<i64>,
-    /// `spread`（价差套利）/ `hedge`（跨所对冲）；不给：复制时跟着源模板，否则 `spread`。创建后不能改
-    #[serde(default)]
-    kind: Option<String>,
 }
 
 pub async fn create(State(st): State<ApiState>, ConnectInfo(remote): Remote, ApiJson(req): ApiJson<CreateReq>) -> ApiResult<Json<StrategyOut>> {
     let name = model::check_label(&req.name)?;
     let note = model::check_notes(&req.note)?;
-    let (params_json, why, src_kind) = match req.copy_from {
+    let (params_json, why) = match req.copy_from {
         Some(src) => {
             let row = load_strategy(&st, src).await?;
-            (row.params_json.clone(), format!("复制自「{}」v{}", row.name, row.version), row.kind.clone())
+            (row.params_json.clone(), format!("复制自「{}」v{}", row.name, row.version))
         }
-        None => (serde_json::to_string(&ParamSet::template()).map_err(|_| ApiError::internal("序列化默认参数失败"))?, "创建（起步默认值）".to_string(), "spread".to_string()),
+        None => (serde_json::to_string(&ParamSet::template()).map_err(|_| ApiError::internal("序列化默认参数失败"))?, "创建（起步默认值）".to_string()),
     };
-    let kind = req.kind.unwrap_or(src_kind);
-    if !matches!(kind.as_str(), "spread" | "hedge") {
-        return Err(ApiError::bad_request("invalid_kind", "策略类型只能是 spread（价差套利）或 hedge（跨所对冲）"));
-    }
     let who = actor(remote);
     let n2 = name.clone();
-    let k2 = kind.clone();
-    let row = db(&st, move |s| s.create_strategy_kind(&n2, &note, &params_json, &k2, &who, &why, now())).await?;
+    let row = db(&st, move |s| s.create_strategy(&n2, &note, &params_json, &who, &why, now())).await?;
     audit(&st, remote, "strategy.create", &name, &format!("id={}", row.id)).await;
     Ok(Json(load_out(&st, row.id).await?))
 }
@@ -203,16 +195,13 @@ pub async fn schema() -> Json<Value> {
     Json(json!({
         "fields": hotparams::schema(),
         "groups": [
-            {"id": "signal", "label": "信号与成本", "kinds": ["spread"]},
-            {"id": "hedge_cost", "label": "选标的与资金费", "kinds": ["hedge"]},
-            {"id": "hedge_slice", "label": "分批下单", "kinds": ["hedge"]},
-            {"id": "hedge_liq", "label": "爆仓保护与仓位", "kinds": ["hedge"]},
-            {"id": "fees", "label": "手续费", "kinds": ["spread", "hedge"]},
-            {"id": "estimator", "label": "估计器", "kinds": ["spread"]},
-            {"id": "gates", "label": "行情与准入", "kinds": ["spread", "hedge"]},
-            {"id": "exit", "label": "平仓", "kinds": ["spread"]},
-            {"id": "exec", "label": "执行", "kinds": ["spread", "hedge"]},
-            {"id": "guard", "label": "对冲守护", "kinds": ["spread", "hedge"]},
+            {"id": "signal", "label": "信号与成本"},
+            {"id": "fees", "label": "手续费"},
+            {"id": "estimator", "label": "估计器"},
+            {"id": "gates", "label": "行情与准入"},
+            {"id": "exit", "label": "平仓"},
+            {"id": "exec", "label": "执行"},
+            {"id": "guard", "label": "对冲守护"},
         ],
     }))
 }

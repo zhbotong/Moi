@@ -25,7 +25,7 @@ fn paper() -> PaperCfg {
 }
 
 fn request(strategy_id: i64, pair: i64, from_ms: i64, to_ms: i64) -> BacktestRequest {
-    BacktestRequest { strategy_id, pairs: vec![(pair, Some("24x7".into()))], from_ms, to_ms, algo: "e1".into(), first_leg: "hyperliquid".into(), paper: paper(), hedge: None }
+    BacktestRequest { strategy_id, pairs: vec![(pair, Some("24x7".into()))], from_ms, to_ms, algo: "e1".into(), first_leg: "hyperliquid".into(), paper: paper() }
 }
 
 /// 等作业结束（done / failed / cancelled），返回作业行（带报告）

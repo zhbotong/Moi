@@ -100,8 +100,6 @@ pub struct Portfolio {
     pub realized_usd_total: f64,
     /// 是否用成交回报即时估计持仓。实盘里成交回报与持仓快照的先后顺序不可靠，关闭它后持仓只取交易所持仓流（真相）。
     pub estimate_from_fills: bool,
-    /// 资金费按整点结算记（跨所对冲）；false = 按时间连续估算（价差套利）。见 `accrue_funding`
-    pub hourly_funding: bool,
     version: u64,
 }
 
@@ -284,27 +282,7 @@ impl Portfolio {
     }
 
     /// 资金费累计：Plus（空 A 多 B）每小时净收入 fA − fB；Minus 为 fB − fA（bp/h，正=收入）。
-    /// `hourly_funding` 打开时（跨所对冲）按交易所的方式记：持仓跨过整点才记一次、按那一刻的费率记一整小时；
-    /// 关着时（价差套利，原来的口径）按 费率 × 持有时间 连续估算。
     pub fn accrue_funding(&mut self, now_ms: i64, rates: impl Fn(u16) -> (f64, f64)) {
-        if self.hourly_funding {
-            for l in self.lots.values_mut() {
-                let crossed = now_ms.div_euclid(3_600_000) - l.last_funding_ts.div_euclid(3_600_000);
-                if crossed <= 0 {
-                    continue;
-                }
-                let (fa, fb) = rates(l.pair);
-                let r = match l.dir {
-                    Dir::Plus => fa - fb,
-                    Dir::Minus => fb - fa,
-                };
-                // 部分平仓以后，只剩的数量跨过整点；`funding_bp` 最终按原始名义额换算成美元。
-                let remaining = l.qty.0 as f64 / l.qty_open.0.max(1) as f64;
-                l.funding_bp += r * crossed as f64 * remaining;
-                l.last_funding_ts = now_ms;
-            }
-            return;
-        }
         for l in self.lots.values_mut() {
             let dt_h = (now_ms - l.last_funding_ts).max(0) as f64 / 3_600_000.0;
             if dt_h <= 0.0 {
@@ -434,26 +412,6 @@ mod tests {
     }
 
     #[test]
-    fn hourly_funding_books_a_full_hour_only_when_a_lot_is_held_across_the_hour() {
-        let mut p = Portfolio::new();
-        p.hourly_funding = true;
-        // 10:59:00 开仓
-        let t0 = 10 * 3_600_000 + 59 * 60_000;
-        let id = p.open_lot(OpenFill { lane: LaneId(0), pair: 0, dir: Dir::Plus, layer: 0, qty: Qty::from_f64(1.0), px_a: 100.0, px_b: 100.0, fees_usd: 0.0, ts: t0, expected_margin_bp: 0.0, mu_bp: 0.0 });
-        p.accrue_funding(t0 + 30_000, |_| (0.7, 0.2));
-        assert_eq!(p.lot(id).unwrap().funding_bp, 0.0, "还没到整点：不记");
-        // 11:00:00.2 过了整点：按那一刻的费率记满一小时（Plus = fA − fB = 0.5bp）
-        p.accrue_funding(11 * 3_600_000 + 200, |_| (0.7, 0.2));
-        assert!((p.lot(id).unwrap().funding_bp - 0.5).abs() < 1e-12);
-        // 同一个小时里再算也不重复记
-        p.accrue_funding(11 * 3_600_000 + 50 * 60_000, |_| (5.0, 0.0));
-        assert!((p.lot(id).unwrap().funding_bp - 0.5).abs() < 1e-12);
-        // 一下子跨过两个整点（比如中间没有 tick）：记两次
-        p.accrue_funding(13 * 3_600_000 + 1, |_| (0.0, 1.0));
-        assert!((p.lot(id).unwrap().funding_bp - (0.5 - 2.0)).abs() < 1e-12, "Minus 方向收入 fB − fA，这里是 Plus 所以 −1 × 2");
-    }
-
-    #[test]
     fn minus_lot_pnl_with_fees_and_funding() {
         let mut p = Portfolio::new();
         // Minus：开仓买 A@100.00、卖 B@100.10；平仓卖出 A@100.04、买回 B@100.06
@@ -482,13 +440,12 @@ mod tests {
     #[test]
     fn funding_after_partial_close_uses_only_the_remaining_quantity() {
         let mut p = Portfolio::new();
-        p.hourly_funding = true;
         let id = p.open_lot(fill(Dir::Plus, 100.0, 100.0));
-        p.accrue_funding(3_600_000 + 1, |_| (1.0, 0.0));
-        assert!(p.close_fill(id, Qty::from_f64(1.0), 100.0, 100.0, 0.0, 3_600_000 + 2, "hedge-reduce").is_none());
-        p.accrue_funding(7_200_000 + 1, |_| (1.0, 0.0));
+        p.accrue_funding(3_600_000 + 1_000, |_| (1.0, 0.0));
+        assert!(p.close_fill(id, Qty::from_f64(1.0), 100.0, 100.0, 0.0, 3_600_000 + 1_000, "partial").is_none());
+        p.accrue_funding(7_200_000 + 1_000, |_| (1.0, 0.0));
         assert!((p.lot(id).unwrap().funding_bp - 1.5).abs() < 1e-12);
-        let c = p.close_fill(id, Qty::from_f64(1.0), 100.0, 100.0, 0.0, 7_200_000 + 2, "hedge-due").unwrap();
+        let c = p.close_fill(id, Qty::from_f64(1.0), 100.0, 100.0, 0.0, 7_200_000 + 1_000, "tp").unwrap();
         assert!((c.net_usd - 1.5 / 1e4 * 200.0).abs() < 1e-12);
     }
 

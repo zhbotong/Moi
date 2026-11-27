@@ -99,14 +99,11 @@ pub struct BotRow {
     pub paper_cfg_json: String,
     pub created_at: i64,
     pub updated_at: i64,
-    /// 跨所对冲的配置（JSON）；空串 = 不是对冲 Bot。接口层解析后输出
-    #[serde(skip_serializing)]
-    pub hedge_cfg_json: String,
     #[serde(skip_serializing)]
     pub sizing_json: String,
 }
 
-const BOT_COLS: &str = "id, name, note, strategy_id, mode, desired_running, algo, first_leg, paper_cfg_json, created_at, updated_at, hedge_cfg_json, sizing_json";
+const BOT_COLS: &str = "id, name, note, strategy_id, mode, desired_running, algo, first_leg, paper_cfg_json, created_at, updated_at, sizing_json";
 
 fn bot_of(r: &Row<'_>) -> rusqlite::Result<BotRow> {
     Ok(BotRow {
@@ -121,8 +118,7 @@ fn bot_of(r: &Row<'_>) -> rusqlite::Result<BotRow> {
         paper_cfg_json: r.get(8)?,
         created_at: r.get(9)?,
         updated_at: r.get(10)?,
-        hedge_cfg_json: r.get(11)?,
-        sizing_json: r.get(12)?,
+        sizing_json: r.get(11)?,
     })
 }
 
@@ -135,8 +131,6 @@ pub struct NewBot {
     pub algo: String,
     pub first_leg: String,
     pub paper_cfg_json: String,
-    /// 空串 = 价差套利 Bot
-    pub hedge_cfg_json: String,
     pub sizing_json: String,
 }
 
@@ -148,7 +142,6 @@ pub struct BotPatch {
     pub algo: Option<String>,
     pub first_leg: Option<String>,
     pub paper_cfg_json: Option<String>,
-    pub hedge_cfg_json: Option<String>,
     pub sizing_json: Option<String>,
 }
 
@@ -244,8 +237,8 @@ impl Store {
     pub fn create_bot(&mut self, nb: &NewBot, pairs: &[BotPairInput], now_ms: i64) -> Result<BotRow> {
         let tx = self.conn.transaction()?;
         match tx.execute(
-            "INSERT INTO bots (name, note, strategy_id, mode, desired_running, algo, first_leg, paper_cfg_json, created_at, updated_at, hedge_cfg_json, sizing_json) VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8, ?8, ?9, ?10)",
-            params![nb.name, nb.note, nb.strategy_id, nb.mode, nb.algo, nb.first_leg, nb.paper_cfg_json, now_ms, nb.hedge_cfg_json, nb.sizing_json],
+            "INSERT INTO bots (name, note, strategy_id, mode, desired_running, algo, first_leg, paper_cfg_json, created_at, updated_at, sizing_json) VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8, ?8, ?9)",
+            params![nb.name, nb.note, nb.strategy_id, nb.mode, nb.algo, nb.first_leg, nb.paper_cfg_json, now_ms, nb.sizing_json],
         ) {
             Ok(_) => {}
             Err(e) if is_name_taken(&e) => return Err(StoreError::LabelTaken(nb.name.clone())),
@@ -277,8 +270,8 @@ impl Store {
         match self.conn.execute(
             "UPDATE bots SET name = COALESCE(?2, name), note = COALESCE(?3, note), strategy_id = COALESCE(?4, strategy_id), algo = COALESCE(?5, algo),
                     first_leg = COALESCE(?6, first_leg), paper_cfg_json = COALESCE(?7, paper_cfg_json), updated_at = ?8,
-                    hedge_cfg_json = COALESCE(?9, hedge_cfg_json), sizing_json = COALESCE(?10, sizing_json) WHERE id = ?1",
-            params![id, p.name, p.note, p.strategy_id, p.algo, p.first_leg, p.paper_cfg_json, now_ms, p.hedge_cfg_json, p.sizing_json],
+                    sizing_json = COALESCE(?9, sizing_json) WHERE id = ?1",
+            params![id, p.name, p.note, p.strategy_id, p.algo, p.first_leg, p.paper_cfg_json, now_ms, p.sizing_json],
         ) {
             Ok(_) => {}
             Err(e) if is_name_taken(&e) => return Err(StoreError::LabelTaken(p.name.clone().unwrap_or_default())),
@@ -553,7 +546,7 @@ mod tests {
     }
 
     fn nb(name: &str, strategy: i64) -> NewBot {
-        NewBot { name: name.into(), note: String::new(), strategy_id: strategy, mode: "paper".into(), algo: "e1".into(), first_leg: "hyperliquid".into(), sizing_json: String::new(), paper_cfg_json: "{}".into(), hedge_cfg_json: String::new() }
+        NewBot { name: name.into(), note: String::new(), strategy_id: strategy, mode: "paper".into(), algo: "e1".into(), first_leg: "hyperliquid".into(), sizing_json: String::new(), paper_cfg_json: "{}".into() }
     }
 
     #[test]

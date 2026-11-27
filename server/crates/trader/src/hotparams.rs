@@ -12,7 +12,7 @@
 //! Lighter 档位、盘口最少档数、手续费表）会存进模板，但只在 bot 下次启动时生效——预览会把它们列在 `needs_restart` 里。
 //! 手续费表要重启的原因：实盘网关在启动时按它记账（成交手续费），中途改了会让“决策用的费率”和“记账用的费率”对不上。
 
-use crate::{HedgeParams, TradeParams};
+use crate::TradeParams;
 use moi_strategy::{Params, WeekendOpens};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -23,9 +23,6 @@ use std::collections::BTreeMap;
 pub struct ParamSet {
     pub strategy: Params,
     pub trade: TradeParams,
-    /// 跨所对冲的参数（价差套利模板也带着一份默认值，用不到；旧模板没有这一节，读出来是默认值）
-    #[serde(default)]
-    pub hedge: HedgeParams,
 }
 
 impl ParamSet {
@@ -34,7 +31,7 @@ impl ParamSet {
     /// 开启美股周末开仓（同时保留 LULD 保护与盘外估计器）、启用 HL 止盈 Maker-First（3s），
     /// 并按事件驱动唤醒后的真实对冲耗时校准 `tau_s` 与单边往返延迟。
     pub fn template() -> Self {
-        let mut s = ParamSet { strategy: Params::default(), trade: TradeParams::default(), hedge: HedgeParams::default() };
+        let mut s = ParamSet { strategy: Params::default(), trade: TradeParams::default() };
         s.strategy.min_book_levels = 3;
         s.strategy.stale_a_ms = 12_000;
         s.strategy.stale_b_ms = 8_000;
@@ -67,7 +64,6 @@ pub struct ParamMeta {
     pub label: &'static str,
     pub unit: &'static str,
     /// signal 信号与成本 | fees 手续费 | estimator 估计器 | gates 行情与准入 | exit 平仓 | exec 执行 | guard 对冲守护 | risk 风控限额
-    /// | hedge_cost 对冲·选标的与资金费 | hedge_slice 对冲·分批 | hedge_liq 对冲·爆仓保护与仓位
     pub group: &'static str,
     pub min: f64,
     pub max: f64,
@@ -173,33 +169,6 @@ pub const PARAMS: &[ParamMeta] = &[
     m("trade.guard.slip_step_bp", "守护单每次加宽滑点", "bp", "guard", 0.0, 50.0, true),
     m("trade.guard.slip_cap_bp", "守护单滑点上限", "bp", "guard", 20.0, 200.0, true),
     m("trade.guard.min_attempt_gap_ms", "两次守护下单的最小间隔", "毫秒", "guard", 0.0, 5000.0, true),
-    // ── 跨所对冲：选标的与资金费（全部热更新）
-    m("hedge.cost_cap_bp", "每轮成本上限", "bp", "hedge_cost", 0.0, 200.0, true),
-    m("hedge.basis_weight", "进场价差偏离计入预计收益的比例", "比例", "hedge_cost", 0.0, 1.0, true),
-    m("hedge.defer_window_min", "资金费推迟 / 提前平仓的窗口（距整点）", "分钟", "hedge_cost", 0.0, 60.0, true),
-    m("hedge.defer_max_min", "最多推迟", "分钟", "hedge_cost", 0.0, 180.0, true),
-    m("hedge.defer_min_bp_h", "推迟平仓的有利费差下限", "bp/小时", "hedge_cost", 0.0, 10.0, true),
-    m("hedge.early_exit_bp_h", "提前平仓的不利费差", "bp/小时", "hedge_cost", 0.0, 20.0, true),
-    m("hedge.retry_s", "选不出标的时多久再试", "秒", "hedge_cost", 5.0, 3600.0, true),
-    // ── 跨所对冲：分批
-    m("hedge.slice_depth_frac", "每片最多吃盘口前 3 档深度的比例", "比例", "hedge_slice", 0.01, 1.0, true),
-    m("hedge.slice_tol_bp", "每片限价容忍", "bp", "hedge_slice", 0.0, 50.0, true),
-    m("hedge.spread_max_mult", "点差上限（近 10 分钟中位数的倍数）", "倍", "hedge_slice", 1.0, 10.0, true),
-    m("hedge.move_max_bp", "近 1 分钟价格振幅上限", "bp", "hedge_slice", 1.0, 500.0, true),
-    m("hedge.slice_gap_s", "两片最小间隔", "秒", "hedge_slice", 0.5, 600.0, true),
-    m("hedge.slice_jitter_s", "两片间隔的随机抖动", "秒", "hedge_slice", 0.0, 600.0, true),
-    m("hedge.build_frac", "建仓最多用持有时间的比例", "比例", "hedge_slice", 0.01, 0.9, true),
-    m("hedge.unwind_max_min", "平仓最多用时", "分钟", "hedge_slice", 0.5, 240.0, true),
-    m("hedge.basis_drift_max_bp", "建仓时跨所价差最多变差", "bp", "hedge_slice", 0.0, 200.0, true),
-    // ── 跨所对冲：爆仓保护与仓位
-    m("hedge.open_dist_mult", "开仓时离爆仓至少（阈值的倍数）", "倍", "hedge_liq", 1.0, 10.0, true),
-    m("hedge.warn_mult", "预警、停止加仓（阈值的倍数）", "倍", "hedge_liq", 1.0, 10.0, true),
-    m("hedge.reduce_step_frac", "每次减仓比例", "比例", "hedge_liq", 0.05, 1.0, true),
-    m("hedge.reduce_recheck_s", "减仓后多久复查", "秒", "hedge_liq", 1.0, 120.0, true),
-    m("hedge.reduce_max_steps", "连续减仓无改善几次后整轮平仓", "次", "hedge_liq", 1.0, 20.0, true),
-    m("hedge.emergency_mult", "整轮平仓（阈值的倍数）", "倍", "hedge_liq", 0.05, 0.99, true),
-    m("hedge.usage_frac", "可用余额最多用的比例", "比例", "hedge_liq", 0.05, 1.0, true),
-    m("hedge.min_free_usd", "每所最低可用余额（低于就不开新一轮）", "美元", "hedge_liq", 0.0, 1_000_000.0, true),
     // ── 风控限额（全局，只在「全局风控」里改）
     m("trade.risk.max_pair_notional_usd", "单个品种名义额上限", "美元", "risk", 0.0, 50_000.0, true),
     m("trade.risk.max_total_notional_usd", "总名义额上限", "美元", "risk", 0.0, 200_000.0, true),
@@ -268,7 +237,7 @@ fn same(a: &Value, b: &Value) -> bool {
 }
 
 fn as_json(s: &ParamSet) -> Value {
-    json!({ "strategy": s.strategy, "trade": s.trade, "hedge": s.hedge })
+    json!({ "strategy": s.strategy, "trade": s.trade })
 }
 
 /// 把 `路径 → 值` 还原成嵌套补丁
@@ -409,23 +378,19 @@ pub fn preview(current: &ParamSet, patch: &Value, scope: Scope) -> Result<Previe
     merge(&mut merged, &patch);
     let strategy: Result<Params, _> = serde_json::from_value(merged["strategy"].clone());
     let trade: Result<TradeParams, _> = serde_json::from_value(merged["trade"].clone());
-    let hedge: Result<HedgeParams, _> = serde_json::from_value(merged["hedge"].clone());
-    let (strategy, trade, hedge) = match (strategy, trade, hedge) {
-        (Ok(s), Ok(t), Ok(h)) => (s, t, h),
-        (s, t, h) => {
+    let (strategy, trade) = match (strategy, trade) {
+        (Ok(s), Ok(t)) => (s, t),
+        (s, t) => {
             if let Err(e) = s {
                 errors.push(format!("strategy 参数类型不对：{e}"));
             }
             if let Err(e) = t {
                 errors.push(format!("trade 参数类型不对：{e}"));
             }
-            if let Err(e) = h {
-                errors.push(format!("hedge 参数类型不对：{e}"));
-            }
             return Err(errors);
         }
     };
-    let out = ParamSet { strategy, trade, hedge };
+    let out = ParamSet { strategy, trade };
     let mut new_flat = BTreeMap::new();
     flatten("", &as_json(&out), &mut new_flat);
     let mut changes = Vec::new();
@@ -462,9 +427,6 @@ pub fn preview(current: &ParamSet, patch: &Value, scope: Scope) -> Result<Previe
         }
         if t.guard.slip_start_bp > t.guard.slip_cap_bp {
             errors.push("守护单起始滑点不能大于滑点上限".into());
-        }
-        if let Err(e) = out.hedge.validate() {
-            errors.push(e);
         }
     } else {
         let r = &t.risk;

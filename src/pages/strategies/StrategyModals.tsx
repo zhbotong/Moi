@@ -6,14 +6,13 @@ import { Modal } from '../../ui/Modal';
 import { Select } from '../../ui/Select';
 import { toast } from '../../ui/Toast';
 import { Input } from '../../ui/controls';
-import { STRATEGY_KIND_LABEL, type Strategy, type StrategyKind } from './types';
+import type { Strategy } from './types';
 
 /** 新建模板：从起步默认值，或复制一个已有模板的参数 */
 export function CreateModal({ open, copyFrom, strategies, onClose, onCreated }: { open: boolean; copyFrom: number | null; strategies: Strategy[]; onClose: () => void; onCreated: (id: number) => Promise<void> | void }) {
   const [name, setName] = useState('');
   const [note, setNote] = useState('');
   const [from, setFrom] = useState('0');
-  const [kind, setKind] = useState<StrategyKind>('spread');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   // 页面每几秒会刷新一次模板列表（新数组）：表单只能在“打开”时初始化，不能跟着列表重置，否则正在输入的内容会被清掉
@@ -27,14 +26,13 @@ export function CreateModal({ open, copyFrom, strategies, onClose, onCreated }: 
     setFrom(String(copyFrom ?? 0));
     const src = latest.current.find((s) => s.id === copyFrom);
     setName(src ? `${src.name} 副本` : '');
-    setKind(src?.kind ?? 'spread');
   }, [open, copyFrom]);
 
   const submit = async () => {
     setBusy(true);
     setErr(null);
     try {
-      const r = await api.post<Strategy>('/api/strategies', { name, note, copy_from: from === '0' ? null : Number(from), kind });
+      const r = await api.post<Strategy>('/api/strategies', { name, note, copy_from: from === '0' ? null : Number(from) });
       toast.success(`已创建「${r.name}」`);
       await onCreated(r.id);
       onClose();
@@ -64,9 +62,6 @@ export function CreateModal({ open, copyFrom, strategies, onClose, onCreated }: 
       }
     >
       <div className="form-stack">
-        <Field label="策略类型" required hint="创建后不能修改类型">
-          <Select<StrategyKind> aria-label="策略类型" value={kind} onChange={setKind} options={(Object.keys(STRATEGY_KIND_LABEL) as StrategyKind[]).map((value) => ({ value, label: STRATEGY_KIND_LABEL[value] }))} />
-        </Field>
         <Field label="名称" required>
           <Input aria-label="名称" value={name} onChange={setName} placeholder="例如：美股基础" autoFocus />
         </Field>
@@ -74,7 +69,7 @@ export function CreateModal({ open, copyFrom, strategies, onClose, onCreated }: 
           <Select<string>
             aria-label="参数来源"
             value={from}
-            onChange={(value) => { setFrom(value); setKind(latest.current.find((s) => String(s.id) === value)?.kind ?? 'spread'); }}
+            onChange={setFrom}
             options={[{ value: '0', label: '起步默认值（出厂参数）' }, ...strategies.filter((s) => !s.archived).map((s) => ({ value: String(s.id), label: `复制「${s.name}」（v${s.version}）` }))]}
           />
         </Field>

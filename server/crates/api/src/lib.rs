@@ -7,7 +7,6 @@ mod assets;
 mod auth;
 mod backtests;
 mod bots;
-mod hedge;
 mod catalog;
 pub mod error;
 pub mod exchanges;
@@ -296,8 +295,6 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/bots/{id}/snapshot", get(bots::snapshot))
         .route("/api/bots/{id}/events", get(bots::events))
         .route("/api/bots/{id}/pnl", get(bots::pnl))
-        .route("/api/bots/{id}/rounds", get(hedge::rounds))
-        .route("/api/hedge/preview", post(hedge::preview))
         .route("/api/alerts", get(bots::alerts))
         .route("/api/risk", get(bots::risk_get))
         .route("/api/risk/preview", post(bots::risk_preview))

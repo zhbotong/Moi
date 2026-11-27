@@ -82,16 +82,6 @@ pub struct PositionUpdate {
     pub size: Qty,
 }
 
-/// 交易所给出的某个持仓的爆仓价（没有持仓或交易所不给 = None）。爆仓保护按它和标记价算距离。
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct LiqUpdate {
-    pub ts_ms: i64,
-    pub lane: LaneId,
-    pub venue: Venue,
-    pub pair: u16,
-    pub liq_px: Option<f64>,
-}
-
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AlertLevel {
     P0,
@@ -111,8 +101,6 @@ pub enum Command {
     /// 订单状态未知：运行时应立即查询交易所（HL `orderStatus` / Lighter 订单流），并把结果作为 OrderEvent 还回来
     Reconcile { cid: ClientId },
     Alert { level: AlertLevel, msg: String },
-    /// 把某个品种在某所的杠杆设成 `leverage` 倍（跨所对冲每轮开仓前按标的设；这时该品种上没有仓位）
-    SetLeverage { lane: LaneId, venue: Venue, pair: u16, leverage: u32, round: u64 },
 }
 
 /// 品种对映射（白名单；严禁按名字自动匹配）。在 Moi 里它由「市场目录」里已确认的匹配对生成。

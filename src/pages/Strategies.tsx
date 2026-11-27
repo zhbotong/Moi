@@ -241,8 +241,8 @@ export default function Strategies() {
                     previewUrl: `/api/strategies/${selected.id}/params/preview`,
                     applyUrl: `/api/strategies/${selected.id}/params/apply`,
                   }}
-                  fields={fields.filter((f) => groups.find((g) => g.id === f.group)?.kinds?.includes(selected.kind ?? 'spread') ?? true)}
-                  groups={groups.filter((g) => g.kinds?.includes(selected.kind ?? 'spread') ?? true)}
+                  fields={fields}
+                  groups={groups}
                   onApplied={reload}
                   footnote="风控限额（单品种 / 总名义额、净 Delta、保证金线、止损…）是全局的，不在模板里，在「全局风控」里统一设置。"
                 />

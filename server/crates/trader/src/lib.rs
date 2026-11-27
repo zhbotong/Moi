@@ -5,18 +5,16 @@
 mod adapters;
 mod decide;
 mod execution_policy;
-pub mod hedge;
 pub mod hotparams;
 mod params;
 #[cfg(test)]
 mod incident_tests;
 
-pub use hedge::{HedgeCfg, HedgeParams, HedgeView, RoundRecord};
 pub use params::{BotSizing, TradeParams};
 
 use adapters::{EngQuotes, GView};
 use moi_accounts::{rank_lanes, Algo, Bucket, LaneCfg, LaneStats};
-use moi_core::trade::{AlertLevel, Class, Command, Dir, LaneId, LiqUpdate, MarginView, OrderEvent, PositionUpdate, Side};
+use moi_core::trade::{AlertLevel, Class, Command, Dir, LaneId, MarginView, OrderEvent, PositionUpdate, Side};
 use moi_core::{Qty, Venue};
 use moi_execution::exec::{first_leg_close_limit, first_leg_limit, GuardOrder, IntentKind, IntentSpec};
 use moi_execution::{Exec, ExecMode, ExecOut, Guard, GuardAction, IntentState, Plan, Quotes};
@@ -56,10 +54,6 @@ pub enum TradeEvent {
     Risk(String),
     Alert { level: &'static str, msg: String },
     Control(String),
-    /// 跨所对冲的过程说明（选标的、建仓、推迟、减仓……）。`level` 是 `info` / `warn`；P0 / P1 走 `Alert`
-    Hedge { round: u64, level: &'static str, msg: String },
-    /// 跨所对冲的一轮结束（运行时把它写进 `hedge_rounds`）
-    RoundEnded { record: RoundRecord },
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -135,12 +129,6 @@ pub struct Trader {
     trading_enabled: bool,
     /// 持仓与 lot 不一致的起始时间（(lane, 品种) → ms），持续太久就冻结
     mismatch_since: HashMap<(LaneId, u16), i64>,
-    /// 跨所对冲的轮次状态机（`None` = 价差套利）。tick 期间会被临时取出，所以“是不是对冲模式”另记在 `hedge_mode`
-    hedge: Option<Box<hedge::HedgePlanner>>,
-    hedge_mode: bool,
-    /// 交易所（或模拟交易所）给的爆仓价：(lane, 交易所, 品种) → 价格（没有持仓 = None）
-    liq: HashMap<(LaneId, Venue, u16), Option<f64>>,
-    leverage_ready: HashMap<(Venue, u16), (u32, u64)>,
     lighter_external_positions: bool,
     hl_external_positions: bool,
     /// 最近结算的开仓意图 → lot id，用于异步成交明细到达后精确校正手续费与入场均价
@@ -192,10 +180,6 @@ impl Trader {
             stop_flatten: false,
             trading_enabled: true,
             mismatch_since: HashMap::new(),
-            hedge: None,
-            hedge_mode: false,
-            liq: HashMap::new(),
-            leverage_ready: HashMap::new(),
             lighter_external_positions: false,
             hl_external_positions: false,
             recent_open_lots: std::collections::VecDeque::new(),
@@ -228,18 +212,29 @@ impl Trader {
     pub fn set_hl_external_positions(&mut self, present: bool) {
         self.hl_external_positions = present;
     }
-    pub fn on_leverage(&mut self, venue: Venue, pair: u16, leverage: u32, round: u64, ok: bool, reason: &str) {
-        if !self.hedge.as_ref().is_some_and(|h| h.accepts_leverage(round, pair)) { return; }
-        if ok { self.leverage_ready.insert((venue, pair), (leverage, round)); }
-        else {
-            self.leverage_ready.remove(&(venue, pair));
-            self.events.push(TradeEvent::Alert { level: "P1", msg: format!("{} 品种 {pair} 设置 {leverage}x 杠杆失败：{reason}", venue.as_str()) });
-        }
-    }
     /// 这个交易器自己当前未平 lot 的开仓名义额合计（美元）
     pub fn open_notional_usd(&self) -> f64 {
         // `+ 0.0`：空集合求和得到的是 -0.0（序列化成 JSON 的 `-0.0`，界面会显示成“$-0”），加上 0.0 把它规整成 +0.0
         self.port.lots().map(|l| l.notional_open_usd).sum::<f64>() + 0.0
+    }
+
+    pub fn stop_flat(&self, eng: &Engine, now_ms: i64) -> bool {
+        if self.port.lot_count() > 0 || !self.exec.handover_keys().is_empty() {
+            return false;
+        }
+        for lane in &self.lanes {
+            for pair in 0..eng.pair_count() as u16 {
+                if self.exec.busy(lane.id, pair)
+                    || self.exec.has_pending_orders(lane.id, pair, now_ms)
+                    || (self.guard.exposed(lane.id, pair) && !self.guard.is_frozen(lane.id, pair))
+                    || self.port.pos(lane.id, Venue::Hyperliquid, pair).0 != 0
+                    || self.port.pos(lane.id, Venue::Lighter, pair).0 != 0
+                {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// 见 `Exec::set_intent_base`：每次启动必须在产生任何意图之前调用
@@ -396,10 +391,6 @@ impl Trader {
         self.port.set_position(u);
     }
 
-    pub fn on_liq(&mut self, u: &LiqUpdate) {
-        self.liq.insert((u.lane, u.venue, u.pair), u.liq_px);
-    }
-
     pub fn on_margin(&mut self, lane: LaneId, venue: Venue, m: MarginView) {
         if let Some(r) = self.rt.get_mut(&lane) {
             match venue {
@@ -543,7 +534,6 @@ impl Trader {
                     if let Some(key) = self.exec.intent(intent).and_then(|it| execution_policy::retry_key(&it.spec)) {
                         self.no_fill_retry.remove(&key);
                     }
-                    self.hedge_on_fill(pair, qty.to_f64(), px.to_f64(), fee_usd);
                     self.events.push(TradeEvent::Fill { intent, lane: lane.0, pair, venue: venue_str(venue), side: side_str(side), qty: qty.to_f64(), px: px.to_f64(), fee_usd, guard });
                 }
                 ExecOut::FillAdjust { intent, venue, fee_delta_usd, cost_delta_usd } => {
@@ -625,7 +615,6 @@ impl Trader {
             self.port.realized_usd_today += extra;
             self.port.realized_usd_total += extra;
             self.risk.realized_today_usd += extra;
-            self.hedge_on_closed(pair, extra, 0.0, 0.0);
         }
         let (Some(px_a), Some(px_b)) = (s.px_a, s.px_b) else {
             if let IntentKind::Close { lot, .. } = &s.spec.kind {
@@ -657,19 +646,13 @@ impl Trader {
             IntentKind::Close { lot, reason } => {
                 // 只结算实际成交量。dust 是守护的敞口容忍度，不代表交易所已平仓；
                 // 小额尾仓仍保留在 lot 中，后续以 reduce-only 继续平，停止也不能虚报成功。
-                let lot_qty = self.port.lot(*lot).map_or(0, |l| l.qty.0);
                 let q = s.matched_qty;
-                let notional = self.port.lot(*lot).map_or(0.0, |l| l.notional_open_usd);
                 let closed = self.port.close_fill(*lot, q, px_a, px_b, s.fees_usd, now_ms, reason);
-                if reason == "hedge-reduce" && lot_qty > 0 {
-                    self.hedge_on_reduce_fill(pair, Qty(q.0.min(lot_qty)), now_ms);
-                }
                 if let Some(l) = self.port.lot_mut(*lot) {
                     l.closing = false; // 部分平仓后可再次尝试
                 }
                 if let Some(c) = closed {
                     self.stats.lots_closed += 1;
-                    self.hedge_on_closed(pair, c.net_usd, c.funding_bp, notional);
                     let ev = self.risk.on_closed(&c, eng.sigma_x(pair as usize));
                     self.push_risk_events(ev);
                     if c.reason.starts_with("stop") {
@@ -719,16 +702,6 @@ impl Trader {
         if self.risk.must_halt() {
             return;
         }
-        // 2c) 跨所对冲：开平仓由轮次状态机决定，价差套利的逻辑不跑
-        if self.hedge_mode {
-            if self.flatten_now() || self.risk.must_flatten() {
-                self.hedge_flatten(now_ms, eng, out);
-            } else {
-                self.hedge_tick(now_ms, eng, out);
-            }
-            self.exec.gc(2000);
-            return;
-        }
         // 3) 平仓（优先于开仓）
         self.decide_closes(now_ms, eng, out);
         // 4) 开仓
@@ -775,16 +748,6 @@ impl Trader {
                 }
             }
         }
-    }
-
-    /// 与守护同口径的“灰尘”判断：小于一个最小步长，或名义额不超过 `dust_usd`
-    fn is_dust(&self, eng: &Engine, pair: u16, qty: i64) -> bool {
-        let q = qty.abs();
-        if q < eng.qty_step(pair as usize).0.max(1) {
-            return true;
-        }
-        let mid = eng.mid(pair as usize, Venue::Hyperliquid).or_else(|| eng.mid(pair as usize, Venue::Lighter)).unwrap_or(0.0);
-        q as f64 / moi_core::SCALE as f64 * mid <= self.p.guard.dust_usd
     }
 
     /// 交接给守护的意图，如果没有出现（或已消除）敞口，守护不会发 `Resolved`，这里负责结算：
@@ -1362,7 +1325,6 @@ impl Trader {
             })
             .collect();
         TradeSnapshot {
-            hedge: self.hedge_view(eng, now_ms),
             paused: self.risk.paused(),
             kill: format!("{:?}", self.risk.kill()),
             disabled: self.risk.disabled_pairs(),
@@ -1441,8 +1403,6 @@ pub struct LaneView {
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct TradeSnapshot {
-    /// 跨所对冲的状态（价差套利 Bot 为 None）
-    pub hedge: Option<HedgeView>,
     pub paused: bool,
     pub kill: String,
     /// 被风控停用的品种（本地序号）：Bot 仍在运行，但这些品种不会再开仓

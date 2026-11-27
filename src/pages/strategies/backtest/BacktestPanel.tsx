@@ -13,7 +13,6 @@ import { confirm } from '../../../ui/confirm';
 import { Checkbox, Segmented } from '../../../ui/controls';
 import { Badge, Card, Empty, Skeleton, type BadgeTone } from '../../../ui/misc';
 import { PaperFields, paperFromText, paperToText, type PaperText } from '../../bots/PaperFields';
-import { HedgeFields, hedgeFromText, hedgeProblem, hedgeToText, type HedgeText } from '../../bots/HedgeFields';
 import { STATE_LABEL } from '../../markets/types';
 import { SESSION_KIND_LABEL, type Pair, type SessionKind, type Strategy } from '../types';
 import { BacktestReport } from './BacktestReport';
@@ -45,7 +44,6 @@ export function BacktestPanel({ strategy, pairs }: { strategy: Strategy; pairs: 
   const [hour, setHour] = useState('0');
   const [hours, setHours] = useState('3');
   const [paper, setPaper] = useState<PaperText>(paperToText());
-  const [hedge, setHedge] = useState<HedgeText>(hedgeToText());
   const [busy, setBusy] = useState(false);
   const [formErr, setFormErr] = useState<string | null>(null);
 
@@ -111,11 +109,10 @@ export function BacktestPanel({ strategy, pairs }: { strategy: Strategy; pairs: 
     try {
       const body = {
         strategy_id: sid,
-        pairs: pairs.filter((p) => picked.has(p.id)).map((p) => ({ pair_id: p.id, session_kind: strategy.kind === 'hedge' ? '24x7' : picked.get(p.id) })),
+        pairs: pairs.filter((p) => picked.has(p.id)).map((p) => ({ pair_id: p.id, session_kind: picked.get(p.id) })),
         from_ms: fromMs,
         to_ms: toMs,
         paper: paperFromText(paper),
-        ...(strategy.kind === 'hedge' ? { hedge: hedgeFromText(hedge) } : {}),
       };
       const r = await api.post<{ job: Job }>('/api/backtests', body);
       toast.success(`已排队：回测 #${r.job.id}`);
@@ -173,7 +170,6 @@ export function BacktestPanel({ strategy, pairs }: { strategy: Strategy; pairs: 
     );
   else if (!span) blockers.push('回测要两个交易所的录制都有：现在只录到了一边，等另一边录出来');
   if (picked.size === 0) blockers.push('先选至少一个匹配对');
-  if (strategy.kind === 'hedge' && hedgeProblem(hedge)) blockers.push(hedgeProblem(hedge)!);
   if (fromMs == null && span) blockers.push('选一个起点日期');
   const canRun = blockers.length === 0;
 
@@ -239,8 +235,8 @@ export function BacktestPanel({ strategy, pairs }: { strategy: Strategy; pairs: 
                         </span>
                       </label>
                       <div className="wm-kind">
-                        {strategy.kind === 'hedge' ? <Badge tone="neutral">全天候</Badge> : <Select<SessionKind> size="sm" aria-label={`${p.symbol} 的时段规则`} value={kind} onChange={(v) => on && setPicked((m) => new Map(m).set(p.id, v))} options={kinds} disabled={!on} />}
-                        {strategy.kind !== 'hedge' && on && kind === '24x7' && <span className="muted wm-warn">币种上没验证过</span>}
+                        <Select<SessionKind> size="sm" aria-label={`${p.symbol} 的时段规则`} value={kind} onChange={(v) => on && setPicked((m) => new Map(m).set(p.id, v))} options={kinds} disabled={!on} />
+                        {on && kind === '24x7' && <span className="muted wm-warn">币种上没验证过</span>}
                       </div>
                     </li>
                   );
@@ -278,7 +274,6 @@ export function BacktestPanel({ strategy, pairs }: { strategy: Strategy; pairs: 
           <p className="muted bt-span">起点最好落在一次行情连接建立之后：Lighter 的盘口要靠连接建立时的快照起步，范围从连接中间开始时，前面一段盘口不可用。</p>
 
           <PaperFields value={paper} onChange={setPaper} />
-          {strategy.kind === 'hedge' && <HedgeFields value={hedge} onChange={setHedge} strategyId={sid} pairIds={[...picked.keys()]} paper={paperFromText(paper)} />}
 
           {formErr && (
             <p className="form-err" role="alert">

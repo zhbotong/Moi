@@ -37,7 +37,6 @@ use moi_risk::RiskLimits;
 use moi_store::NewBotEvent;
 use moi_strategy::{Calendar, SessionKind};
 use moi_trader::hotparams::ParamSet;
-use moi_trader::HedgeCfg;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
@@ -557,35 +556,19 @@ impl Runtime {
         };
         let paper: PaperCfg = serde_json::from_str(&bot.paper_cfg_json).map_err(|_| BotError::Invalid("纸面参数的数据已损坏".into()))?;
         paper.validate().map_err(BotError::Invalid)?;
-        // 跨所对冲：模板类型和 Bot 的对冲配置必须对得上
-        let hedge: Option<HedgeCfg> = match (strategy.kind.as_str(), bot.hedge_cfg_json.trim().is_empty()) {
-            ("hedge", false) => {
-                let mut h: HedgeCfg = serde_json::from_str(&bot.hedge_cfg_json).map_err(|_| BotError::Invalid("对冲配置的数据已损坏".into()))?;
-                if let Some(s) = &sizing { h.leverage = s.leverage as f64; h.max_leg_usd = s.max_position_usd; }
-                h.validate().map_err(BotError::Invalid)?;
-                Some(h)
-            }
-            ("hedge", true) => return Err(BotError::Invalid(format!("模板「{}」是跨所对冲类型，但这个 Bot 没有对冲配置：编辑 Bot 补上", strategy.name))),
-            (_, false) => return Err(BotError::Invalid(format!("这个 Bot 有对冲配置，但模板「{}」是价差套利类型：换成跨所对冲模板", strategy.name))),
-            _ => None,
-        };
 
         let mut specs = Vec::new();
         for bp in &bot_pairs {
             let view = pairs.iter().find(|p| p.pair.id == bp.market_pair_id).ok_or_else(|| BotError::Invalid(format!("匹配对 {} 已经不存在", bp.market_pair_id)))?;
-            // 跨所对冲一律按全天候处理（不看美股时段、休市、LULD）
-            let kind = if hedge.is_some() { SessionKind::Continuous } else { SessionKind::parse(&bp.session_kind).unwrap_or_else(|| default_session_kind(view)) };
+            let kind = SessionKind::parse(&bp.session_kind).unwrap_or_else(|| default_session_kind(view));
             let built = build_pair(view, kind).map_err(BotError::Invalid)?;
             specs.push((BotPairSpec { built, enabled: bp.enabled }, view.hl.dex.clone(), view.hl.source_id, view.lt.source_id));
         }
         if !specs.iter().any(|(s, ..)| s.enabled) {
             return Err(BotError::Invalid("没有启用的匹配对：至少启用一个才能运行".into()));
         }
-        if (live.is_some() || dry_live.is_some()) && specs.iter().any(|(s, dex, ..)| s.enabled && !dex.is_empty() && !s.built.meta.hl_cross_supported) && hedge.is_none() {
+        if (live.is_some() || dry_live.is_some()) && specs.iter().any(|(s, dex, ..)| s.enabled && !dex.is_empty() && !s.built.meta.hl_cross_supported) {
             return Err(BotError::Invalid("启用的 Hyperliquid HIP-3 标的里有未确认支持全仓的市场；不会退回逐仓。先同步市场目录或停用这些标的".into()));
-        }
-        if hedge.is_some() && specs.iter().filter(|(s, ..)| s.enabled).all(|(s, dex, ..)| !dex.is_empty() && !s.built.meta.hl_cross_supported) {
-            return Err(BotError::Invalid("没有启用且已确认支持 Hyperliquid 全仓的标的，无法开启对冲轮次".into()));
         }
         // 一个 Bot 只能来自同一个 Hyperliquid 数据源和同一个 Lighter 数据源（账户保证金是按 dex 的，混着跑会算错）
         let (hl_src, lt_src) = (specs[0].2, specs[0].3);
@@ -650,7 +633,6 @@ impl Runtime {
             disabled_pairs: disabled.iter().map(|d| d.market_pair_id).collect(),
             calendar: self.calendar.clone(),
             live,
-            hedge,
         };
         // 认领：全有或全无
         let claim_ids: Vec<i64> = spec.pairs.iter().filter(|p| p.enabled).map(|p| p.built.market_pair_id).collect();
@@ -1028,7 +1010,7 @@ mod tests {
         let bot = {
             let mut s = store.lock();
             let st = s.create_strategy("t", "", "{}", "o", "", 1).unwrap();
-            s.create_bot(&moi_store::NewBot { name: "b".into(), note: String::new(), strategy_id: st.id, mode: "live".into(), algo: "e1".into(), first_leg: "hyperliquid".into(), sizing_json: String::new(), paper_cfg_json: "{}".into(), hedge_cfg_json: String::new() }, &[], 1).unwrap().id
+            s.create_bot(&moi_store::NewBot { name: "b".into(), note: String::new(), strategy_id: st.id, mode: "live".into(), algo: "e1".into(), first_leg: "hyperliquid".into(), sizing_json: String::new(), paper_cfg_json: "{}".into() }, &[], 1).unwrap().id
         };
         let p = Persist::spawn(store.clone());
         for v in 0..500i64 {

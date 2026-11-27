@@ -217,7 +217,7 @@ mod tests {
         let hl = account(&mut s, "hyperliquid", "hl-1");
         let lt = account(&mut s, "lighter", "lt-1");
         let st = s.create_strategy("t", "", "{}", "o", "", 1).unwrap();
-        let bot = s.create_bot(&NewBot { name: "b".into(), note: String::new(), strategy_id: st.id, mode: "paper".into(), algo: "e1".into(), first_leg: "hyperliquid".into(), sizing_json: String::new(), paper_cfg_json: "{}".into(), hedge_cfg_json: String::new() }, &[], 1).unwrap();
+        let bot = s.create_bot(&NewBot { name: "b".into(), note: String::new(), strategy_id: st.id, mode: "paper".into(), algo: "e1".into(), first_leg: "hyperliquid".into(), sizing_json: String::new(), paper_cfg_json: "{}".into() }, &[], 1).unwrap();
         (s, bot.id, hl, lt)
     }
 

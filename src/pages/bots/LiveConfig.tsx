@@ -60,7 +60,7 @@ function lighterKeyDefaults(account?: AccountBrief, current?: Pick<LiveText, 'ke
 }
 
 /** Bot 表单里的“实盘配置”：选 Hyperliquid 账户、Lighter 账户、两把 Lighter API key。密钥不在这里出现——它们在保险库里。 */
-export function LiveConfigForm({ value, onChange, hedge = false, sizingManaged = false }: { sizingManaged?: boolean; value: LiveText; onChange: (v: LiveText) => void; hedge?: boolean }) {
+export function LiveConfigForm({ value, onChange, sizingManaged = false }: { sizingManaged?: boolean; value: LiveText; onChange: (v: LiveText) => void }) {
   const [accounts, setAccounts] = useState<AccountBrief[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const initializedLt = useRef<string | null>(null);
@@ -138,11 +138,11 @@ export function LiveConfigForm({ value, onChange, hedge = false, sizingManaged =
             ]}
           />
         </Field>
-        {!hedge && !sizingManaged && <Field label="杠杆" hint="用于权益校验；Entropy 等 HIP-3 在启动时设置全仓杠杆，主 dex 可选择是否设置">
+        {!sizingManaged && <Field label="杠杆" hint="用于权益校验；Entropy 等 HIP-3 在启动时设置全仓杠杆，主 dex 可选择是否设置">
           <Input mono aria-label="杠杆" value={value.leverage} onChange={(v) => set({ leverage: v })} />
         </Field>}
       </div>
-      {sizingManaged ? <p className="muted">杠杆使用上方的 Bot 仓位配置，开仓前设置到两个交易所。</p> : hedge ? <p className="muted">本轮杠杆按上方的对冲配置、每个标的的交易所上限和爆仓距离计算，开仓前分别设置到两所。</p> : <div className="lc-lev">
+      {sizingManaged ? <p className="muted">杠杆使用上方的 Bot 仓位配置，开仓前设置到两个交易所。</p> : <div className="lc-lev">
         {hip3 ? <span>Entropy 等 HIP-3 标的启动时设置全仓杠杆；未开放全仓的标的不会退回逐仓。</span> : <>
           <Switch aria-label="启动时设置 Hyperliquid 杠杆" checked={value.setLeverage} onChange={(v) => set({ setLeverage: v })} />
           <span>启动时替 Hyperliquid 主 dex 设置逐仓杠杆<span className="muted">　默认不设，沿用交易所现有设置。</span></span>

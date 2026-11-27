@@ -36,7 +36,7 @@ export function LiveInfoCard({ bot, onChanged }: { bot: Bot; onChanged: () => Pr
       <dl className="kv bd-kv">
         <dt>实盘配置</dt>
         <dd className="mono-sm">
-          账户 #{l.config.hl_account_id}（HL）· #{l.config.lt_account_id}（Lighter · {TIER[l.config.lt_tier]}）· API key 开仓 #{l.config.key_open} / 守护 #{l.config.key_guard} · 杠杆 {l.config.leverage}×{bot.kind === 'hedge' ? '（每轮按标的设置，HIP-3 全仓）' : l.config.set_leverage ? '（主 dex 启动时设置；HIP-3 全仓）' : '（主 dex 不改；HIP-3 启动时设置全仓）'}
+          账户 #{l.config.hl_account_id}（HL）· #{l.config.lt_account_id}（Lighter · {TIER[l.config.lt_tier]}）· API key 开仓 #{l.config.key_open} / 守护 #{l.config.key_guard} · 杠杆 {l.config.leverage}×{l.config.set_leverage ? '（主 dex 启动时设置；HIP-3 全仓）' : '（主 dex 不改；HIP-3 启动时设置全仓）'}
         </dd>
         {l.open_lots > 0 && (
           <>

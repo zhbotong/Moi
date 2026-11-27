@@ -275,7 +275,6 @@ impl Risk {
     }
 
     /// 只做数值限额（单品种 / 总名义额、净 delta、每腿杠杆、开仓后保证金使用率），不看暂停、kill、停用。
-    /// 跨所对冲用它反推“风控允许的最大名义额”，所以和 `can_open` 必须是同一份代码。
     pub fn size_ok(&self, c: &OpenCtx) -> Result<(), Reject> {
         let l = &self.limits;
         if c.pair_notional_usd + c.add_notional_usd > l.max_pair_notional_usd {

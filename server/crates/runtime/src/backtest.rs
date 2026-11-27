@@ -17,7 +17,6 @@ use moi_sim::{load_frames, run_backtest_with, Report};
 use moi_store::BacktestJob;
 use moi_strategy::SessionKind;
 use moi_trader::hotparams::ParamSet;
-use moi_trader::HedgeCfg;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -59,9 +58,6 @@ pub struct BacktestConfig {
     pub hl_feed: String,
     pub lt_feed: String,
     pub tick_ms: i64,
-    /// 跨所对冲的配置（模板是对冲类型时才有；旧作业没有这一项 = 价差套利）
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hedge: Option<HedgeCfg>,
 }
 
 pub struct BacktestRequest {
@@ -73,8 +69,6 @@ pub struct BacktestRequest {
     pub algo: String,
     pub first_leg: String,
     pub paper: PaperCfg,
-    /// 对冲模板必须给，价差模板必须不给
-    pub hedge: Option<HedgeCfg>,
 }
 
 /// 正在跑（或排队）的作业的控制柄
@@ -122,7 +116,7 @@ fn execute(cfg: &BacktestConfig, params: &ParamSet, pairs: &[BotPairSpec], hl_di
             c
         })
         .collect();
-    let runner = build_runner(params, &cfg.risk, Algo::E1, parse_first_leg(&cfg.first_leg), &cfg.paper, pairs, calendar, None, cfg.hedge.as_ref());
+    let runner = build_runner(params, &cfg.risk, Algo::E1, parse_first_leg(&cfg.first_leg), &cfg.paper, pairs, calendar, None);
     let mut report: Report = run_backtest_with(runner, &pair_cfgs, &frames, cfg.tick_ms, &mut |done, total| {
         ctl.progress.store(((done as f64 / total.max(1) as f64) * 1e6) as u64, Ordering::Relaxed);
         !ctl.cancel.load(Ordering::Relaxed)
@@ -166,13 +160,6 @@ impl Runtime {
         .map_err(|e| BotError::Internal(e.to_string()))?;
         let strategy = strategy.ok_or(BotError::NotFound)?;
         let params: ParamSet = serde_json::from_str(&strategy.params_json).map_err(|_| BotError::Internal("策略模板的参数数据已损坏".into()))?;
-        let is_hedge = strategy.kind == "hedge";
-        match (&req.hedge, is_hedge) {
-            (Some(h), true) => h.validate().map_err(BotError::Invalid)?,
-            (None, true) => return Err(BotError::Invalid("这是跨所对冲模板：回测要填对冲配置（持有 / 等待时间、杠杆、爆仓阈值、每腿名义额）".into())),
-            (Some(_), false) => return Err(BotError::Invalid("这是价差套利模板，不接受对冲配置".into())),
-            (None, false) => {}
-        }
 
         let mut specs: Vec<BotPairSpec> = Vec::new();
         let mut bt_pairs = Vec::new();
@@ -180,8 +167,6 @@ impl Runtime {
         for (pid, kind) in &req.pairs {
             let view = views.iter().find(|v| v.pair.id == *pid).ok_or_else(|| BotError::Invalid(format!("匹配对 {pid} 不存在")))?;
             let kind = match kind {
-                // 跨所对冲一律按全天候处理，不看美股时段
-                _ if is_hedge => SessionKind::Continuous,
                 Some(k) => SessionKind::parse(k).ok_or_else(|| BotError::Invalid("时段类型只能是 nyse 或 24x7".into()))?,
                 None => default_session_kind(view),
             };
@@ -216,7 +201,6 @@ impl Runtime {
             hl_feed: crate::recording::feed_dir_name(&hl_key),
             lt_feed: crate::recording::feed_dir_name(&lt_key),
             tick_ms: TICK_MS,
-            hedge: req.hedge,
         };
         let (cfg_json, params_json) = (serde_json::to_string(&cfg).map_err(|e| BotError::Internal(e.to_string()))?, serde_json::to_string(&params).map_err(|e| BotError::Internal(e.to_string()))?);
         let (name, version) = (strategy.name.clone(), strategy.version);

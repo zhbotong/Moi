@@ -25,10 +25,6 @@ export type HealthKind =
   | 'closed'
   | 'warmup'
   | 'waiting'
-  | 'hedge_waiting'
-  | 'hedge_blocked'
-  | 'hedge_balance'
-  | 'hedge_liquidation'
   | 'ok';
 
 export interface BotHealthView {
@@ -77,17 +73,10 @@ export function botHealth(b: Pick<Bot, 'state' | 'summary' | 'stopping'> & Parti
   if (s && s.kill !== 'None') {
     return { kind: 'kill', tone: 'bad', text: `Kill ${s.kill}`, reason: '所有 Bot 不能开新仓，直到在「全局风控」解除', attention: 'bad' };
   }
-  const hedge = s?.hedge;
-  if (hedge?.warned) return { kind: 'hedge_liquidation', tone: 'bad', text: '爆仓预警', reason: hedge.min_dist_pct == null ? '爆仓距离未知，已停止加仓' : `最近一条腿离爆仓 ${hedge.min_dist_pct.toFixed(2)}%`, attention: 'bad' };
   if (s?.paused) {
     const auto = b.live?.status?.auto_pause;
     if (auto) return { kind: 'auto_paused', tone: 'bad', text: '暂停·系统自停', reason: auto, detail: `系统自动暂停了开仓（已有仓位照常管理）：${auto}。排查完再手动「恢复交易」。`, attention: 'bad' };
     return { kind: 'paused', tone: 'warn', text: '暂停·等你恢复', reason: '启动后默认暂停：先看一会儿信号，再点「恢复交易」', attention: null };
-  }
-  if (hedge?.phase === 'waiting') return { kind: 'hedge_waiting', tone: 'neutral', text: '等待下一轮', reason: hedge.until_ms == null ? undefined : `预计 ${new Date(hedge.until_ms).toLocaleString()} 再选标的`, attention: null };
-  if (hedge?.phase === 'blocked') {
-    const balance = /余额|权益|名义额|最小下单/.test(hedge.blocked_reason ?? '');
-    return { kind: balance ? 'hedge_balance' : 'hedge_blocked', tone: 'warn', text: balance ? '余额不足' : '没有合格的标的', reason: hedge.blocked_reason ?? undefined, attention: 'warn' };
   }
   const h = s?.health;
   if (!h) return { kind: 'ok', tone: 'good', text: '运行中', attention: null };
