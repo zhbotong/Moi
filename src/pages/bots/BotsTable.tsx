@@ -1,13 +1,14 @@
 import { useMemo, useState, type ReactNode } from 'react';
 import { Icon } from '../../icons';
 import { fmtPnl, fmtUsd, pnlClass } from '../../lib/format';
+import { useVenues } from '../../lib/venues';
 import { Button, IconButton } from '../../ui/Button';
 import { Dropdown } from '../../ui/Dropdown';
 import { Input, Segmented } from '../../ui/controls';
 import { Term } from '../../ui/Term';
 import { Badge, Card, Empty } from '../../ui/misc';
 import { StatusBadge, botHealth, healthRank } from './status';
-import { ALGO_LABEL, type Bot } from './types';
+import { ALGO_LABEL, botVenues, liveStreams, type Bot } from './types';
 
 export interface BotActions {
   onOpen: (b: Bot) => void;
@@ -90,6 +91,7 @@ function SortTh({ k, sort, onSort, num, children }: { k: SortKey; sort: { key: S
 }
 
 export function BotsTable({ bots, busy, actions, onCreate }: { bots: Bot[]; busy: Set<number>; actions: BotActions; onCreate: () => void }) {
+  const { venueShort } = useVenues();
   const [q, setQ] = useState('');
   const [filter, setFilter] = useState<BotFilter>('all');
   const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 } | null>(null);
@@ -203,6 +205,8 @@ export function BotsTable({ bots, busy, actions, onCreate }: { bots: Bot[]; busy
               const s = b.summary;
               const outdated = b.state === 'running' && s != null && s.version !== b.strategy_version;
               const dash = <span className="muted">—</span>;
+              const [va, vb] = botVenues(b);
+              const streams = liveStreams(b.live?.status, [va, vb]).filter((x) => x.required);
               return (
                 <tr key={b.id} tabIndex={0} onClick={() => actions.onOpen(b)} onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), actions.onOpen(b))} style={{ cursor: 'pointer' }}>
                   <td>
@@ -210,15 +214,19 @@ export function BotsTable({ bots, busy, actions, onCreate }: { bots: Bot[]; busy
                       {b.name}
                       <Badge tone={b.mode === 'live' ? 'bad' : 'neutral'}>{b.mode === 'live' ? '实盘' : '纸面'}</Badge>
                     </div>
-                    <div className="mk-sub muted">{ALGO_LABEL[b.algo]}</div>
+                    <div className="mk-sub muted">
+                      {venueShort(va)} ↔ {venueShort(vb)} · {ALGO_LABEL[b.algo]}
+                    </div>
                   </td>
                   <td>
                     <StatusBadge b={b} withReason />
-                    {b.mode === 'live' && b.state === 'running' && b.live?.status && (
+                    {b.mode === 'live' && b.state === 'running' && streams.length > 0 && (
                       <div className="hs-chips">
-                        <Badge tone={b.live.status.lighter_stream_up ? 'good' : 'bad'} dot>
-                          Lighter 流
-                        </Badge>
+                        {streams.map((st) => (
+                          <Badge key={st.venue} tone={st.up ? 'good' : 'bad'} dot>
+                            {venueShort(st.venue)} 流
+                          </Badge>
+                        ))}
                       </div>
                     )}
                   </td>

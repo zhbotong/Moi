@@ -33,7 +33,16 @@ use tokio::sync::watch;
 pub use auth::DEFAULT_ADMIN_HASH;
 pub use catalog::{bootstrap_sources, spawn_sync_loop, CatalogCfg};
 pub use guard::{require_loopback, Guard};
+pub use moi_venue_api::VenueRegistry;
 pub use signers::{FfiSignerFactory, MockSignerFactory, NoSigner, SignerFactory, SignerStatus};
+
+/// 构造默认交易所注册表（Hyperliquid + Lighter）。
+pub fn default_registry(signers: Arc<dyn SignerFactory>) -> Arc<VenueRegistry> {
+    let mut reg = VenueRegistry::new();
+    reg.register(Arc::new(moi_venue_hl::plugin::HyperliquidPlugin::new()));
+    reg.register(Arc::new(moi_venue_lighter::plugin::LighterPlugin::new(signers)));
+    Arc::new(reg)
+}
 
 /// 口令类操作（登录、改口令、解锁保险库、进入实盘口令）的限速：窗口内**同一个来源**最多这么多次尝试
 const MAX_ATTEMPTS: usize = 5;
@@ -163,6 +172,7 @@ pub struct ApiState {
     /// 主密钥：`None` = 已锁定。放进 `Arc`，请求处理中途被 `lock` 也不会读到半截数据。
     pub(crate) key: Arc<RwLock<Option<Arc<MasterKey>>>>,
     pub(crate) signers: Arc<dyn SignerFactory>,
+    pub(crate) registry: Arc<VenueRegistry>,
     pub(crate) http: reqwest::Client,
     /// 保险库解锁 / 进入实盘口令的尝试限速（按来源分桶）
     pub(crate) limiter: Arc<Mutex<Limiter>>,
@@ -191,10 +201,12 @@ impl ApiState {
             tracing::info!("已创建管理员 {}（用内置的默认口令）。登录后请在右上角账户菜单里修改口令", moi_store::ADMIN_USERNAME);
         }
         let http = reqwest::Client::builder().timeout(Duration::from_secs(15)).user_agent("moid/0.1").build()?;
+        let registry = default_registry(signers.clone());
         Ok(Self {
             store: Arc::new(Mutex::new(store)),
             key: Arc::new(RwLock::new(None)),
             signers,
+            registry,
             http,
             limiter: Arc::new(Mutex::new(Limiter::default())),
             login_limiter: Arc::new(Mutex::new(Limiter::default())),
@@ -211,6 +223,11 @@ impl ApiState {
 
     pub fn with_catalog(mut self, cfg: CatalogCfg) -> Self {
         self.catalog = cfg;
+        self
+    }
+
+    pub fn with_registry(mut self, registry: Arc<VenueRegistry>) -> Self {
+        self.registry = registry;
         self
     }
 
@@ -245,6 +262,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/auth/logout", post(auth::logout));
     let protected = Router::new()
         .route("/api/auth/password", post(auth::change_password))
+        .route("/api/venues", get(venues_list))
+        .route("/api/venues/{id}/scopes", get(catalog::venue_scopes))
         .route("/api/exchanges", get(exchanges_list))
         .route("/api/vault", get(vault_status))
         .route("/api/vault/init", post(vault_init))

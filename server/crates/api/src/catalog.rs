@@ -6,7 +6,7 @@
 use crate::error::{ApiError, ApiJson, ApiResult};
 use crate::exchanges::{self, Exchange};
 use crate::handlers::{audit, db, now, Remote};
-use crate::model::{self, HlParams};
+use crate::model;
 use crate::ApiState;
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::StatusCode;
@@ -40,34 +40,31 @@ impl Default for CatalogCfg {
 
 // ---------------------------------------------------------------- 数据源：从账户派生
 
-fn host_of(url: &str) -> String {
-    reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_else(|| url.to_string())
+/// 一个账户对应的数据源：交易所 + 网络（REST 地址）+ scope/dex。解析不了（数据损坏）返回 None。
+pub(crate) fn account_source_with(registry: &moi_venue_api::VenueRegistry, row: &AccountRow) -> Option<NewSource> {
+    let plugin = registry.get(&row.exchange)?;
+    let rest = registry.resolve_rest(&row.exchange, &row.network, row.rest_url.as_deref()).ok()?;
+    let scope = plugin.derive_scope(&row.params_json).ok()?;
+    Some(NewSource {
+        exchange: plugin.id().0,
+        network: row.network.clone(),
+        label: plugin.source_label(&row.network, &rest, &scope),
+        rest_url: rest,
+        dex: scope,
+        origin: "account".into(),
+    })
 }
 
-/// 数据源的显示名
-fn source_label(ex: Exchange, network: &str, rest: &str, dex: &str) -> String {
-    let net = exchanges::find_network(ex, network).map(|n| n.label).unwrap_or(network);
-    let net = if network == "custom" { format!("{net}（{}）", host_of(rest)) } else { net.to_string() };
-    match ex {
-        Exchange::Hyperliquid => format!("Hyperliquid {net} · {}", if dex.is_empty() { "主 dex" } else { dex }),
-        Exchange::Lighter => format!("Lighter · {net}"),
-    }
-}
-
-/// 一个账户对应的数据源：交易所 + 网络（REST 地址）+ dex。解析不了（数据损坏）返回 None。
+/// 兼容单测入口：使用默认注册表派生数据源
+#[cfg(test)]
 pub(crate) fn account_source(row: &AccountRow) -> Option<NewSource> {
-    let ex = Exchange::parse(&row.exchange)?;
-    let rest = exchanges::resolve_rest(ex, &row.network, row.rest_url.as_deref()).ok()?;
-    let dex = match ex {
-        Exchange::Hyperliquid => serde_json::from_str::<HlParams>(&row.params_json).ok()?.dex.unwrap_or_default(),
-        Exchange::Lighter => String::new(),
-    };
-    Some(NewSource { exchange: ex.as_str().into(), network: row.network.clone(), label: source_label(ex, &row.network, &rest, &dex), rest_url: rest, dex, origin: "account".into() })
+    let reg = crate::default_registry(Arc::new(crate::NoSigner));
+    account_source_with(&reg, row)
 }
 
 /// 账户创建 / 修改后确保它的数据源存在（已存在不动）。尽力而为：失败只记警告，不影响账户操作。
 pub(crate) async fn ensure_account_source(st: &ApiState, remote: SocketAddr, row: &AccountRow) {
-    let Some(ns) = account_source(row) else { return };
+    let Some(ns) = account_source_with(&st.registry, row) else { return };
     let label = ns.label.clone();
     match db(st, move |s| s.upsert_source(&ns, now())).await {
         Ok((_, true)) => audit(st, remote, "source.create", &label, "由账户派生").await,
@@ -135,7 +132,7 @@ pub(crate) async fn sync_source_inner(st: &ApiState, id: i64, trigger: Trigger) 
     };
     let fetch = async {
         for attempt in 0..3 {
-            match moi_catalog::fetch_source(&st.http, &source).await {
+            match moi_catalog::fetch_source_via(&st.registry, &st.http, &source).await {
                 Ok(markets) => return Ok(markets),
                 Err(e) => {
                     let retryable = e.chain().filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
@@ -206,15 +203,18 @@ pub fn spawn_sync_loop(st: ApiState, every: Duration, first_delay: Duration) -> 
 pub struct SourceView {
     #[serde(flatten)]
     row: SourceRow,
+    /// 与 `dex` 同值，供多交易所前端统一读取
+    scope: String,
     syncing: bool,
 }
 
 fn source_view(st: &ApiState, row: SourceRow) -> SourceView {
     let syncing = st.syncing.lock().contains(&row.id);
-    SourceView { row, syncing }
+    let scope = row.dex.clone();
+    SourceView { row, scope, syncing }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct MarketOut {
     #[serde(flatten)]
     m: MarketView,
@@ -232,12 +232,16 @@ fn market_out(m: MarketView) -> MarketOut {
 pub struct PairOut {
     #[serde(flatten)]
     pair: PairRow,
+    leg_a_market_id: i64,
+    leg_b_market_id: i64,
+    leg_a: MarketOut,
+    leg_b: MarketOut,
     hl: MarketOut,
     lt: MarketOut,
     /// 共同数量步长 / 最小量 / 杠杆上限
     limits: PairLimits,
     health: Health,
-    /// 按两边最近一次同步的标记价算的价差（bp，HL 相对 Lighter）
+    /// 按两边最近一次同步的标记价算的价差（bp，Leg A 相对 Leg B）
     current_dev_bp: Option<f64>,
     hl_asset_id: Option<u32>,
 }
@@ -246,7 +250,23 @@ fn pair_out(p: PairView, cfg: &CatalogCfg, now_ms: i64) -> PairOut {
     let limits = pair_limits(&p.hl, &p.lt, None);
     let health = moi_catalog::health(&p, now_ms, &HealthCfg { deviation_bp: cfg.deviation_bp, stale_ms: cfg.stale_ms });
     let current_dev_bp = current_deviation_bp(&p.hl, &p.lt);
-    PairOut { hl_asset_id: hl_asset_id(&p.hl), limits, health, current_dev_bp, hl: market_out(p.hl), lt: market_out(p.lt), pair: p.pair }
+    let leg_a_market_id = p.pair.hl_market_id;
+    let leg_b_market_id = p.pair.lt_market_id;
+    let leg_a = market_out(p.hl.clone());
+    let leg_b = market_out(p.lt.clone());
+    PairOut {
+        hl_asset_id: hl_asset_id(&p.hl),
+        limits,
+        health,
+        current_dev_bp,
+        leg_a_market_id,
+        leg_b_market_id,
+        leg_a: leg_a.clone(),
+        leg_b: leg_b.clone(),
+        hl: leg_a,
+        lt: leg_b,
+        pair: p.pair,
+    }
 }
 
 async fn load_pair(st: &ApiState, id: i64) -> ApiResult<PairView> {
@@ -273,23 +293,35 @@ pub struct NewSourceReq {
     exchange: String,
     network: String,
     #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
     dex: Option<String>,
     #[serde(default)]
     rest_url: Option<String>,
 }
 
 pub async fn sources_create(State(st): State<ApiState>, ConnectInfo(remote): Remote, ApiJson(req): ApiJson<NewSourceReq>) -> ApiResult<(StatusCode, Json<Value>)> {
-    let ex = model::parse_exchange(&req.exchange)?;
+    let plugin = st
+        .registry
+        .get(&req.exchange)
+        .ok_or_else(|| ApiError::bad_request("invalid_exchange", format!("不支持的交易所「{}」", req.exchange)))?
+        .clone();
+    let desc = plugin.descriptor();
     let rest_url = req.rest_url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
-    model::check_network(ex, &req.network, rest_url.as_deref())?;
-    let rest = exchanges::resolve_rest(ex, &req.network, rest_url.as_deref()).map_err(|m| ApiError::bad_request("invalid_rest_url", m))?;
-    let dex = req.dex.map(|d| d.trim().to_string()).unwrap_or_default();
-    match ex {
-        Exchange::Hyperliquid if !dex.is_empty() && !exchanges::valid_dex(&dex) => return Err(ApiError::bad_request("invalid_dex", "dex 只能包含字母、数字、下划线和连字符")),
-        Exchange::Lighter if !dex.is_empty() => return Err(ApiError::bad_request("invalid_dex", "Lighter 没有 dex")),
-        _ => {}
+    if !desc.networks.iter().any(|n| n.id == req.network) {
+        return Err(ApiError::bad_request("invalid_network", "未知网络"));
     }
-    let ns = NewSource { exchange: ex.as_str().into(), network: req.network.clone(), label: source_label(ex, &req.network, &rest, &dex), rest_url: rest, dex, origin: "manual".into() };
+    let rest = moi_venue_api::resolve_network_rest(&desc.networks, &req.network, rest_url.as_deref()).map_err(|m| ApiError::bad_request("invalid_rest_url", m))?;
+    let scope = req.scope.or(req.dex).map(|d| d.trim().to_string()).unwrap_or_default();
+    plugin.validate_scope(&scope).map_err(|m| ApiError::bad_request("invalid_dex", m))?;
+    let ns = NewSource {
+        exchange: plugin.id().0,
+        network: req.network.clone(),
+        label: plugin.source_label(&req.network, &rest, &scope),
+        rest_url: rest,
+        dex: scope,
+        origin: "manual".into(),
+    };
     let label = ns.label.clone();
     let (id, created) = db(&st, move |s| s.upsert_source(&ns, now())).await?;
     if !created {
@@ -307,6 +339,24 @@ pub async fn sources_create(State(st): State<ApiState>, ConnectInfo(remote): Rem
 pub struct DexQuery {
     network: Option<String>,
     rest_url: Option<String>,
+}
+
+/// 通用接口：列出指定交易所的可选 scope/dex（例如 Hyperliquid HIP-3 dex）
+pub async fn venue_scopes(State(st): State<ApiState>, Path(venue_id): Path<String>, Query(q): Query<DexQuery>) -> ApiResult<Json<Value>> {
+    let plugin = st
+        .registry
+        .get(&venue_id)
+        .ok_or_else(|| ApiError::not_found(format!("不支持的交易所「{venue_id}」")))?
+        .clone();
+    let desc = plugin.descriptor();
+    let network = q.network.unwrap_or_else(|| desc.default_network.clone());
+    let rest_url = q.rest_url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
+    if !desc.networks.iter().any(|n| n.id == network) {
+        return Err(ApiError::bad_request("invalid_network", "未知网络"));
+    }
+    let rest = moi_venue_api::resolve_network_rest(&desc.networks, &network, rest_url.as_deref()).map_err(|m| ApiError::bad_request("invalid_rest_url", m))?;
+    let scopes = crate::verify::step(plugin.list_scopes(&st.http, &rest)).await.map_err(|e| ApiError::bad_gateway("fetch_failed", e))?;
+    Ok(Json(json!({ "scopes": scopes })))
 }
 
 /// 列出 Hyperliquid 的 perp dex，供「追加数据源」选择（主 dex 用空名字表示）
@@ -373,7 +423,13 @@ pub struct MarketsQuery {
 
 pub async fn markets_list(State(st): State<ApiState>, Query(q): Query<MarketsQuery>) -> ApiResult<Json<Value>> {
     let exchange = match q.exchange.as_deref() {
-        Some(e) => Some(model::parse_exchange(e)?.as_str().to_string()),
+        Some(e) => {
+            let p = st
+                .registry
+                .get(e)
+                .ok_or_else(|| ApiError::bad_request("invalid_exchange", format!("不支持的交易所「{e}」")))?;
+            Some(p.id().0)
+        }
         None => None,
     };
     let status = match q.status.as_deref() {
@@ -396,6 +452,8 @@ pub async fn pairs_list(State(st): State<ApiState>) -> ApiResult<Json<Value>> {
 
 #[derive(Deserialize)]
 pub struct SuggestQuery {
+    leg_b_source_id: Option<i64>,
+    leg_a_source_ids: Option<String>,
     lt_source_id: Option<i64>,
     hl_source_ids: Option<String>,
 }
@@ -404,59 +462,107 @@ pub struct SuggestQuery {
 struct SuggestionOut {
     #[serde(flatten)]
     s: Suggestion,
+    leg_a_market_id: i64,
+    leg_b_market_id: i64,
+    leg_a: MarketOut,
+    leg_b: MarketOut,
     hl: MarketOut,
     lt: MarketOut,
 }
 
 pub async fn pairs_suggestions(State(st): State<ApiState>, Query(q): Query<SuggestQuery>) -> ApiResult<Json<Value>> {
     let sources = db(&st, |s| s.list_sources()).await?;
-    let lt_src = match q.lt_source_id {
+    let leg_b_req = q.leg_b_source_id.or(q.lt_source_id);
+    let leg_a_req = q.leg_a_source_ids.as_deref().or(q.hl_source_ids.as_deref());
+    let is_legacy_query = q.leg_b_source_id.is_none() && q.leg_a_source_ids.is_none();
+
+    let leg_b_src = match leg_b_req {
         Some(id) => {
-            let s = sources.iter().find(|s| s.id == id).ok_or_else(|| ApiError::not_found("Lighter 数据源不存在"))?;
-            if s.exchange != "lighter" {
+            let s = sources.iter().find(|s| s.id == id).ok_or_else(|| ApiError::not_found("Leg B 数据源不存在"))?;
+            if is_legacy_query && q.lt_source_id.is_some() && s.exchange != "lighter" {
                 return Err(ApiError::bad_request("wrong_exchange", "lt_source_id 必须是 Lighter 数据源"));
             }
-            Some(id)
+            Some((id, s.exchange.clone()))
         }
-        None => sources.iter().find(|s| s.exchange == "lighter" && s.enabled).map(|s| s.id),
+        None => sources.iter().find(|s| s.exchange == "lighter" && s.enabled).map(|s| (s.id, s.exchange.clone())),
     };
-    let given = parse_ids(q.hl_source_ids.as_deref())?;
-    let hl_ids: Vec<i64> = if given.is_empty() {
-        sources.iter().filter(|s| s.exchange == "hyperliquid" && s.enabled).map(|s| s.id).collect()
+    let given = parse_ids(leg_a_req)?;
+    let leg_a_ids: Vec<i64> = if given.is_empty() {
+        let leg_b_ex = leg_b_src.as_ref().map(|(_, ex)| ex.as_str());
+        sources
+            .iter()
+            .filter(|s| s.enabled && (leg_b_ex.map_or(s.exchange == "hyperliquid", |bx| s.exchange != bx)))
+            .map(|s| s.id)
+            .collect()
     } else {
         for id in &given {
             match sources.iter().find(|s| s.id == *id) {
-                None => return Err(ApiError::not_found("Hyperliquid 数据源不存在")),
-                Some(s) if s.exchange != "hyperliquid" => return Err(ApiError::bad_request("wrong_exchange", "hl_source_ids 必须都是 Hyperliquid 数据源")),
+                None => return Err(ApiError::not_found("Leg A 数据源不存在")),
+                Some(s) if is_legacy_query && q.hl_source_ids.is_some() && s.exchange != "hyperliquid" => {
+                    return Err(ApiError::bad_request("wrong_exchange", "hl_source_ids 必须都是 Hyperliquid 数据源"))
+                }
+                Some(s) if leg_b_src.as_ref().is_some_and(|(_, bx)| s.exchange == *bx) => {
+                    return Err(ApiError::bad_request("wrong_exchange", "Leg A 与 Leg B 数据源不能属于同一个交易所"))
+                }
                 _ => {}
             }
         }
         given
     };
-    let Some(lt_id) = lt_src else {
-        return Ok(Json(json!({ "lt_source_id": null, "hl_source_ids": hl_ids, "threshold_bp": st.catalog.deviation_bp, "suggestions": [] })));
+    let Some((leg_b_id, _)) = leg_b_src else {
+        return Ok(Json(json!({
+            "leg_b_source_id": null,
+            "leg_a_source_ids": leg_a_ids,
+            "lt_source_id": null,
+            "hl_source_ids": leg_a_ids,
+            "threshold_bp": st.catalog.deviation_bp,
+            "suggestions": []
+        })));
     };
-    let hl_ids2 = hl_ids.clone();
-    let (hls, lts, pairs) = db(&st, move |s| Ok((s.markets_of_sources(&hl_ids2)?, s.markets_of_sources(&[lt_id])?, s.list_pairs()?))).await?;
-    let paired: HashSet<(i64, i64)> = pairs.iter().map(|p| (p.pair.hl_market_id, p.pair.lt_market_id)).collect();
-    let found = suggest(&hls, &lts, &paired, st.catalog.deviation_bp);
-    let hl_by: HashMap<i64, &MarketView> = hls.iter().map(|m| (m.id, m)).collect();
-    let lt_by: HashMap<i64, &MarketView> = lts.iter().map(|m| (m.id, m)).collect();
+    let leg_a_ids2 = leg_a_ids.clone();
+    let (leg_as, leg_bs, pairs) = db(&st, move |s| Ok((s.markets_of_sources(&leg_a_ids2)?, s.markets_of_sources(&[leg_b_id])?, s.list_pairs()?))).await?;
+    let paired: HashSet<(i64, i64)> = pairs.iter().flat_map(|p| [(p.pair.hl_market_id, p.pair.lt_market_id), (p.pair.lt_market_id, p.pair.hl_market_id)]).collect();
+    let found = suggest(&leg_as, &leg_bs, &paired, st.catalog.deviation_bp);
+    let a_by: HashMap<i64, &MarketView> = leg_as.iter().map(|m| (m.id, m)).collect();
+    let b_by: HashMap<i64, &MarketView> = leg_bs.iter().map(|m| (m.id, m)).collect();
     let out: Vec<SuggestionOut> = found
         .into_iter()
         .filter_map(|s| {
-            let (h, l) = (hl_by.get(&s.hl_market_id)?, lt_by.get(&s.lt_market_id)?);
-            Some(SuggestionOut { hl: market_out((*h).clone()), lt: market_out((*l).clone()), s })
+            let (a, b) = (a_by.get(&s.hl_market_id)?, b_by.get(&s.lt_market_id)?);
+            let ma = market_out((*a).clone());
+            let mb = market_out((*b).clone());
+            Some(SuggestionOut {
+                leg_a_market_id: s.hl_market_id,
+                leg_b_market_id: s.lt_market_id,
+                leg_a: ma.clone(),
+                leg_b: mb.clone(),
+                hl: ma,
+                lt: mb,
+                s,
+            })
         })
         .collect();
-    Ok(Json(json!({ "lt_source_id": lt_id, "hl_source_ids": hl_ids, "threshold_bp": st.catalog.deviation_bp, "suggestions": out })))
+    Ok(Json(json!({
+        "leg_b_source_id": leg_b_id,
+        "leg_a_source_ids": leg_a_ids,
+        "lt_source_id": leg_b_id,
+        "hl_source_ids": leg_a_ids,
+        "threshold_bp": st.catalog.deviation_bp,
+        "suggestions": out
+    })))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewPairReq {
-    hl_market_id: i64,
-    lt_market_id: i64,
+    #[serde(default)]
+    leg_a_market_id: Option<i64>,
+    #[serde(default)]
+    leg_b_market_id: Option<i64>,
+    #[serde(default)]
+    hl_market_id: Option<i64>,
+    #[serde(default)]
+    lt_market_id: Option<i64>,
     #[serde(default)]
     symbol: Option<String>,
     #[serde(default)]
@@ -489,24 +595,36 @@ async fn load_market(st: &ApiState, id: i64, what: &str) -> ApiResult<MarketView
 }
 
 pub async fn pairs_create(State(st): State<ApiState>, ConnectInfo(remote): Remote, ApiJson(req): ApiJson<NewPairReq>) -> ApiResult<(StatusCode, Json<PairOut>)> {
-    let hl = load_market(&st, req.hl_market_id, "Hyperliquid").await?;
-    let lt = load_market(&st, req.lt_market_id, "Lighter").await?;
-    if hl.exchange != "hyperliquid" || lt.exchange != "lighter" {
+    let is_legacy = req.leg_a_market_id.is_none() && req.leg_b_market_id.is_none();
+    let leg_a_id = req
+        .leg_a_market_id
+        .or(req.hl_market_id)
+        .ok_or_else(|| ApiError::bad_request("missing_market", "需要提供 leg_a_market_id（或 hl_market_id）"))?;
+    let leg_b_id = req
+        .leg_b_market_id
+        .or(req.lt_market_id)
+        .ok_or_else(|| ApiError::bad_request("missing_market", "需要提供 leg_b_market_id（或 lt_market_id）"))?;
+    let leg_a = load_market(&st, leg_a_id, "Leg A").await?;
+    let leg_b = load_market(&st, leg_b_id, "Leg B").await?;
+    if is_legacy && (leg_a.exchange != "hyperliquid" || leg_b.exchange != "lighter") {
         return Err(ApiError::bad_request("wrong_exchange", "一对必须是 (Hyperliquid 市场, Lighter 市场)"));
     }
-    for (side, m) in [("Hyperliquid", &hl), ("Lighter", &lt)] {
+    if leg_a.exchange == leg_b.exchange {
+        return Err(ApiError::bad_request("wrong_exchange", "匹配对的两个市场必须来自不同的交易所"));
+    }
+    for m in [&leg_a, &leg_b] {
         if !m.tradable() {
-            return Err(ApiError::unprocessable("market_not_tradable", format!("{side} 市场 {} 当前不可交易（已下架、消失或冻结），不能匹配", m.symbol)));
+            return Err(ApiError::unprocessable("market_not_tradable", format!("{} 市场 {} 当前不可交易（已下架、消失或冻结），不能匹配", m.exchange, m.symbol)));
         }
     }
-    let symbol = check_symbol(req.symbol.as_deref().unwrap_or(&lt.base))?;
+    let symbol = check_symbol(req.symbol.as_deref().unwrap_or(&leg_b.base))?;
     let note = model::check_notes(&req.note)?;
     let state = req.state.as_deref().unwrap_or("active");
     check_state(state)?;
 
     // 实时价差校验：取不到实时价就退回最近一次同步的标记价；都没有就必须由用户确认
-    let (live_hl, live_lt) = moi_catalog::live_mids(&st.http, &hl, &lt).await;
-    let check = moi_catalog::choose_prices(live_hl, live_lt, &hl, &lt);
+    let (live_a, live_b) = moi_catalog::live_mids_via(&st.registry, &st.http, &leg_a, &leg_b).await;
+    let check = moi_catalog::choose_prices(live_a, live_b, &leg_a, &leg_b);
     let threshold = st.catalog.deviation_bp;
     let mut confirmed = false;
     match check {
@@ -516,8 +634,9 @@ pub async fn pairs_create(State(st): State<ApiState>, ConnectInfo(remote): Remot
         None => confirmed = true,
         Some(c) if c.dev_bp.abs() > threshold => {
             if !req.confirm_deviation {
-                return Err(ApiError::unprocessable("deviation_high", format!("两边价差 {:.0}bp，超过 {:.0}bp 阈值：很可能不是同一标的", c.dev_bp.abs(), threshold))
-                    .with_details(json!({ "dev_bp": c.dev_bp, "basis": c.basis, "hl_px": c.hl_px, "lt_px": c.lt_px, "threshold_bp": threshold })));
+                return Err(ApiError::unprocessable("deviation_high", format!("两边价差 {:.0}bp，超过 {:.0}bp 阈值：很可能不是同一标的", c.dev_bp.abs(), threshold)).with_details(
+                    json!({ "dev_bp": c.dev_bp, "basis": c.basis, "leg_a_px": c.hl_px, "leg_b_px": c.lt_px, "hl_px": c.hl_px, "lt_px": c.lt_px, "threshold_bp": threshold }),
+                ));
             }
             confirmed = true;
         }
@@ -525,8 +644,8 @@ pub async fn pairs_create(State(st): State<ApiState>, ConnectInfo(remote): Remot
     }
     let np = NewPair {
         symbol,
-        hl_market_id: hl.id,
-        lt_market_id: lt.id,
+        hl_market_id: leg_a.id,
+        lt_market_id: leg_b.id,
         state: state.into(),
         note,
         dev_bp: check.map(|c| c.dev_bp),
@@ -536,10 +655,10 @@ pub async fn pairs_create(State(st): State<ApiState>, ConnectInfo(remote): Remot
     };
     let id = db(&st, move |s| s.create_pair(&np, now())).await?;
     let detail = match check {
-        Some(c) => format!("{} ↔ {} · 价差 {:+.1}bp（{}）{}", hl.symbol, lt.symbol, c.dev_bp, c.basis, if confirmed { " · 已二次确认" } else { "" }),
-        None => format!("{} ↔ {} · 无价格，已强制确认", hl.symbol, lt.symbol),
+        Some(c) => format!("{} ↔ {} · 价差 {:+.1}bp（{}）{}", leg_a.symbol, leg_b.symbol, c.dev_bp, c.basis, if confirmed { " · 已二次确认" } else { "" }),
+        None => format!("{} ↔ {} · 无价格，已强制确认", leg_a.symbol, leg_b.symbol),
     };
-    audit(&st, remote, "pair.create", &lt.base, &detail).await;
+    audit(&st, remote, "pair.create", &leg_b.base, &detail).await;
     Ok((StatusCode::CREATED, Json(pair_out(load_pair(&st, id).await?, &st.catalog, now()))))
 }
 
@@ -582,7 +701,7 @@ pub async fn pairs_patch(State(st): State<ApiState>, ConnectInfo(remote): Remote
 /// 重新取两边中间价，更新这一对的价差记录
 pub async fn pairs_recheck(State(st): State<ApiState>, Path(id): Path<i64>) -> ApiResult<Json<PairOut>> {
     let p = load_pair(&st, id).await?;
-    let (live_hl, live_lt) = moi_catalog::live_mids(&st.http, &p.hl, &p.lt).await;
+    let (live_hl, live_lt) = moi_catalog::live_mids_via(&st.registry, &st.http, &p.hl, &p.lt).await;
     let c = moi_catalog::choose_prices(live_hl, live_lt, &p.hl, &p.lt).ok_or_else(|| ApiError::bad_gateway("no_price", "拿不到两边的价格，无法重新校验"))?;
     db(&st, move |s| s.set_pair_deviation(id, c.dev_bp, c.basis, now(), None)).await?;
     Ok(Json(pair_out(load_pair(&st, id).await?, &st.catalog, now())))

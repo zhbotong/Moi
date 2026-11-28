@@ -13,14 +13,14 @@ import { MatchDrawer } from './markets/MatchDrawer';
 import { PairEditModal } from './markets/PairEditModal';
 import { PairsTable } from './markets/PairsTable';
 import { SourcesPanel } from './markets/SourcesPanel';
-import type { Pair, SyncResult } from './markets/types';
+import { pairLegA, pairLegB, type Pair, type SyncResult } from './markets/types';
 import { useMarketsData } from './markets/useMarketsData';
 
-type Tab = 'pairs' | 'hl' | 'lt' | 'sources';
+type Tab = 'pairs' | 'markets' | 'sources';
 
 /**
- * 市场目录：收录已对接交易所的永续市场，并维护 Hyperliquid ↔ Lighter 的匹配（白名单）。
- * 铁律（沿用 Top）：同名不等于同一标的——每一对都要人工确认，并且创建时会实时校验两边价差。
+ * 市场目录：收录已对接交易所的永续市场，并维护跨交易所匹配对（白名单）。
+ * 铁律：同名不等于同一标的——每一对都要人工确认，并且创建时会实时校验两边价差。
  */
 export default function Markets() {
   const { phase, error, sources, pairs, threshold, reload } = useMarketsData();
@@ -71,15 +71,17 @@ export default function Markets() {
   };
 
   const remove = async (p: Pair) => {
+    const legA = pairLegA(p);
+    const legB = pairLegB(p);
     const ok = await confirm({
       title: `解除「${p.symbol}」的匹配？`,
-      description: `${p.hl.symbol} ↔ ${p.lt.symbol} 这一对会被删除；两边的市场本身不受影响，之后可以重新匹配。`,
+      description: `${legA.symbol} ↔ ${legB.symbol} 这一对会被删除；两边的市场本身不受影响，之后可以重新匹配。`,
       confirmText: '解除匹配',
     });
     if (!ok) return;
     try {
       await api.delete(`/api/market-pairs/${p.id}`);
-      toast.success(`已解除 ${p.hl.symbol} ↔ ${p.lt.symbol}`);
+      toast.success(`已解除 ${legA.symbol} ↔ ${legB.symbol}`);
     } catch (e) {
       toast.error({ title: '解除失败', description: errorMessage(e) });
     }
@@ -89,7 +91,7 @@ export default function Markets() {
   const header = (
     <PageHeader
       title="市场目录"
-      description="收录已对接交易所的永续市场，并维护 Hyperliquid ↔ Lighter 的匹配。匹配是白名单：同名不等于同一标的，每一对都要你确认并校验价差。"
+      description="收录已对接交易所的永续市场，并维护跨交易所匹配对（Leg A ↔ Leg B）。匹配是白名单：同名不等于同一标的，每一对都要你确认并校验价差。"
       actions={
         phase === 'ready' && (
           <>
@@ -131,7 +133,6 @@ export default function Markets() {
     );
   }
 
-  // 加载出错且什么都没拿到：明说出错，不要摆出“还没有匹配对 / 数据源”的空状态
   if (error && pairs.length === 0 && sources.length === 0) {
     return (
       <>
@@ -170,14 +171,12 @@ export default function Markets() {
           onChange={setTab}
           options={[
             { value: 'pairs', label: `匹配对 ${pairs.length}`, icon: 'link' },
-            { value: 'hl', label: 'Hyperliquid 市场', icon: 'layers' },
-            { value: 'lt', label: 'Lighter 市场', icon: 'layers' },
+            { value: 'markets', label: '市场目录', icon: 'layers' },
             { value: 'sources', label: `数据源 ${sources.length}`, icon: 'plug' },
           ]}
         />
         {tab === 'pairs' && <PairsTable pairs={pairs} threshold={threshold} rechecking={rechecking} onAdd={() => setMatching(true)} onEdit={setEditing} onRecheck={(p) => void recheck(p)} onDelete={(p) => void remove(p)} />}
-        {tab === 'hl' && <MarketsBrowser exchange="hyperliquid" sources={sources} version={version} onOpenSources={() => setTab('sources')} />}
-        {tab === 'lt' && <MarketsBrowser exchange="lighter" sources={sources} version={version} onOpenSources={() => setTab('sources')} />}
+        {tab === 'markets' && <MarketsBrowser sources={sources} version={version} onOpenSources={() => setTab('sources')} />}
         {tab === 'sources' && <SourcesPanel sources={sources} onChanged={() => void refresh()} />}
       </div>
 

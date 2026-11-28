@@ -1,16 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, BackendDownError, errorMessage } from '../../lib/api';
-import type { Account, ExchangePreset, VaultStatus } from './types';
+import type { Account, VaultStatus } from './types';
 
 type Phase = 'loading' | 'down' | 'ready';
 
-/** 账户页的数据：密钥库状态 + 账户列表 + 交易所预设。后端连不上时 phase = 'down' */
+/** 账户页的数据：密钥库状态 + 账户列表（交易所元信息统一由 VenueProvider 提供）。后端连不上时 phase = 'down' */
 export function useAccountsData() {
   const [phase, setPhase] = useState<Phase>('loading');
   const [error, setError] = useState<string | null>(null);
   const [vault, setVault] = useState<VaultStatus | null>(null);
   const [accounts, setAccounts] = useState<Account[]>([]);
-  const [presets, setPresets] = useState<ExchangePreset[]>([]);
   const alive = useRef(true);
   useEffect(() => {
     alive.current = true;
@@ -21,11 +20,10 @@ export function useAccountsData() {
 
   const reload = useCallback(async () => {
     try {
-      const [v, a, p] = await Promise.all([api.get<VaultStatus>('/api/vault'), api.get<{ accounts: Account[] }>('/api/accounts'), api.get<ExchangePreset[]>('/api/exchanges')]);
+      const [v, a] = await Promise.all([api.get<VaultStatus>('/api/vault'), api.get<{ accounts: Account[] }>('/api/accounts')]);
       if (!alive.current) return;
       setVault(v);
       setAccounts(a.accounts);
-      setPresets(p);
       setError(null);
       setPhase('ready');
     } catch (e) {
@@ -45,5 +43,5 @@ export function useAccountsData() {
   /** 只替换列表里的一条（校验 / 启停之后，不必整页重载） */
   const replaceAccount = useCallback((a: Account) => setAccounts((list) => list.map((x) => (x.id === a.id ? a : x))), []);
 
-  return { phase, error, vault, setVault, accounts, presets, reload, replaceAccount };
+  return { phase, error, vault, setVault, accounts, reload, replaceAccount };
 }

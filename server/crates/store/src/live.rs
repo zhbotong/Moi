@@ -39,6 +39,75 @@ CREATE TABLE account_seq (
 );
 ";
 
+/// 迁移 v12：放宽 `bots.first_leg` 约束以支持 `leg_a`/`leg_b`/`auto`；新增 `bot_live_legs` 并迁移既有 `bot_live`；
+/// 泛化 `account_seq` 主键列名为 `account_id`。
+pub(crate) const SCHEMA_V12: &str = "
+CREATE TABLE bots_new (
+  id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+  name                   TEXT NOT NULL UNIQUE,
+  note                   TEXT NOT NULL DEFAULT '',
+  strategy_id            INTEGER NOT NULL REFERENCES strategies(id) ON DELETE RESTRICT,
+  mode                   TEXT NOT NULL DEFAULT 'paper' CHECK (mode IN ('paper','live')),
+  desired_running        INTEGER NOT NULL DEFAULT 0,
+  algo                   TEXT NOT NULL DEFAULT 'e1' CHECK (algo IN ('e1','e3')),
+  first_leg              TEXT NOT NULL DEFAULT 'leg_a' CHECK (length(first_leg) > 0),
+  paper_cfg_json         TEXT NOT NULL DEFAULT '{}',
+  created_at             INTEGER NOT NULL,
+  updated_at             INTEGER NOT NULL,
+  sizing_json            TEXT NOT NULL DEFAULT ''
+);
+INSERT INTO bots_new SELECT id, name, note, strategy_id, mode, desired_running, algo, first_leg, paper_cfg_json, created_at, updated_at, sizing_json FROM bots;
+DROP TABLE bots;
+ALTER TABLE bots_new RENAME TO bots;
+
+CREATE TABLE bot_live_legs (
+  bot_id       INTEGER NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+  leg          TEXT NOT NULL CHECK (leg IN ('leg_a','leg_b')),
+  account_id   INTEGER NOT NULL REFERENCES accounts(id) ON DELETE RESTRICT,
+  venue_id     TEXT NOT NULL,
+  tier         TEXT NOT NULL DEFAULT '',
+  options_json TEXT NOT NULL DEFAULT '{}',
+  PRIMARY KEY (bot_id, leg)
+);
+CREATE INDEX idx_bot_live_legs_account ON bot_live_legs(account_id);
+INSERT OR IGNORE INTO bot_live_legs (bot_id, leg, account_id, venue_id, tier, options_json)
+  SELECT l.bot_id, 'leg_a', l.hl_account_id, COALESCE((SELECT exchange FROM accounts WHERE id = l.hl_account_id), 'hyperliquid'), '',
+         json_object('set_leverage', l.set_leverage, 'leverage', l.leverage)
+    FROM bot_live l;
+INSERT OR IGNORE INTO bot_live_legs (bot_id, leg, account_id, venue_id, tier, options_json)
+  SELECT l.bot_id, 'leg_b', l.lt_account_id, COALESCE((SELECT exchange FROM accounts WHERE id = l.lt_account_id), 'lighter'), l.lt_tier,
+         json_object('key_open', l.key_open, 'key_guard', l.key_guard, 'leverage', l.leverage)
+    FROM bot_live l;
+
+CREATE TABLE account_seq_new (
+  account_id INTEGER PRIMARY KEY,
+  hwm        INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+INSERT INTO account_seq_new SELECT lt_account_id, hwm, updated_at FROM account_seq;
+DROP TABLE account_seq;
+ALTER TABLE account_seq_new RENAME TO account_seq;
+";
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BotLiveLegRow {
+    pub bot_id: i64,
+    pub leg: String,
+    pub account_id: i64,
+    pub venue_id: String,
+    pub tier: String,
+    pub options_json: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct BotLiveLegInput {
+    pub leg: String,
+    pub account_id: i64,
+    pub venue_id: String,
+    pub tier: String,
+    pub options_json: String,
+}
+
 /// 每次实盘启动，意图序号在高水位之上再空出这么多（盖住“上次持久化之后、崩溃之前”发出去的序号）
 pub const INTENT_STEP: u64 = 1_000_000;
 /// Lighter 的 client_order_index 只给意图序号留了 32 位
@@ -94,7 +163,7 @@ impl Store {
         Ok(self.conn.query_row(&format!("SELECT {LIVE_COLS} FROM bot_live WHERE bot_id=?1"), params![bot_id], live_of).optional()?)
     }
 
-    /// 写入（覆盖）一个 Bot 的实盘配置。首次实盘时间保持不变。
+    /// 写入（覆盖）一个 Bot 的实盘配置（同时同步到 `bot_live_legs`）。首次实盘时间保持不变。
     pub fn put_bot_live(&self, bot_id: i64, i: &BotLiveInput, now_ms: i64) -> Result<BotLiveRow> {
         let n = self.conn.execute(
             "INSERT INTO bot_live (bot_id, hl_account_id, lt_account_id, lt_tier, key_open, key_guard, leverage, set_leverage, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
@@ -106,7 +175,63 @@ impl Store {
             Err(e) if crate::catalog::is_fk(&e) => return Err(StoreError::Data("Bot 或账户不存在".into())),
             Err(e) => return Err(e.into()),
         }
+        let ex_a: String = self.conn.query_row("SELECT exchange FROM accounts WHERE id=?1", params![i.hl_account_id], |r| r.get(0)).unwrap_or_else(|_| "hyperliquid".into());
+        let ex_b: String = self.conn.query_row("SELECT exchange FROM accounts WHERE id=?1", params![i.lt_account_id], |r| r.get(0)).unwrap_or_else(|_| "lighter".into());
+        let legs = [
+            BotLiveLegInput {
+                leg: "leg_a".into(),
+                account_id: i.hl_account_id,
+                venue_id: ex_a,
+                tier: String::new(),
+                options_json: serde_json::json!({ "set_leverage": i.set_leverage, "leverage": i.leverage }).to_string(),
+            },
+            BotLiveLegInput {
+                leg: "leg_b".into(),
+                account_id: i.lt_account_id,
+                venue_id: ex_b,
+                tier: i.lt_tier.clone(),
+                options_json: serde_json::json!({ "key_open": i.key_open, "key_guard": i.key_guard, "leverage": i.leverage }).to_string(),
+            },
+        ];
+        let _ = self.put_bot_live_legs(bot_id, &legs);
         self.get_bot_live(bot_id)?.ok_or(StoreError::NotFound)
+    }
+
+    pub fn put_bot_live_legs(&self, bot_id: i64, legs: &[BotLiveLegInput]) -> Result<()> {
+        for l in legs {
+            let r = self.conn.execute(
+                "INSERT INTO bot_live_legs (bot_id, leg, account_id, venue_id, tier, options_json) VALUES (?1,?2,?3,?4,?5,?6)
+                 ON CONFLICT(bot_id, leg) DO UPDATE SET account_id=?3, venue_id=?4, tier=?5, options_json=?6",
+                params![bot_id, l.leg, l.account_id, l.venue_id, l.tier, l.options_json],
+            );
+            if let Err(e) = r {
+                if crate::catalog::is_fk(&e) {
+                    return Err(StoreError::Data("Bot 或账户不存在".into()));
+                }
+                return Err(e.into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn get_bot_live_legs(&self, bot_id: i64) -> Result<Vec<BotLiveLegRow>> {
+        let mut st = self.conn.prepare("SELECT bot_id, leg, account_id, venue_id, tier, options_json FROM bot_live_legs WHERE bot_id=?1 ORDER BY leg")?;
+        let rows = st
+            .query_map(params![bot_id], |r| {
+                Ok(BotLiveLegRow { bot_id: r.get(0)?, leg: r.get(1)?, account_id: r.get(2)?, venue_id: r.get(3)?, tier: r.get(4)?, options_json: r.get(5)? })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_bot_live_legs(&self) -> Result<Vec<BotLiveLegRow>> {
+        let mut st = self.conn.prepare("SELECT bot_id, leg, account_id, venue_id, tier, options_json FROM bot_live_legs ORDER BY bot_id, leg")?;
+        let rows = st
+            .query_map([], |r| {
+                Ok(BotLiveLegRow { bot_id: r.get(0)?, leg: r.get(1)?, account_id: r.get(2)?, venue_id: r.get(3)?, tier: r.get(4)?, options_json: r.get(5)? })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     pub fn list_bot_lives(&self) -> Result<Vec<BotLiveRow>> {
@@ -116,7 +241,9 @@ impl Store {
     }
 
     pub fn delete_bot_live(&self, bot_id: i64) -> Result<bool> {
-        Ok(self.conn.execute("DELETE FROM bot_live WHERE bot_id=?1", params![bot_id])? > 0)
+        let a = self.conn.execute("DELETE FROM bot_live_legs WHERE bot_id=?1", params![bot_id])?;
+        let b = self.conn.execute("DELETE FROM bot_live WHERE bot_id=?1", params![bot_id])?;
+        Ok(a > 0 || b > 0)
     }
 
     /// 切换 Bot 的运行模式（`paper` / `live`）。调用方负责先确认 Bot 已停止。
@@ -180,24 +307,24 @@ impl Store {
 
     /// 为一次实盘启动保留意图序号起点：`高水位 + INTENT_STEP`，并立刻把它写成新的高水位——
     /// 就算这次启动后马上崩溃，下一次也一定比它大。序号空间（32 位）用尽时返回错误，不回绕。
-    pub fn reserve_intent_base(&self, lt_account_id: i64, now_ms: i64) -> Result<u64> {
-        let hwm: i64 = self.conn.query_row("SELECT hwm FROM account_seq WHERE lt_account_id=?1", params![lt_account_id], |r| r.get(0)).optional()?.unwrap_or(0);
+    pub fn reserve_intent_base(&self, account_id: i64, now_ms: i64) -> Result<u64> {
+        let hwm: i64 = self.conn.query_row("SELECT hwm FROM account_seq WHERE account_id=?1", params![account_id], |r| r.get(0)).optional()?.unwrap_or(0);
         let base = (hwm.max(0) as u64) + INTENT_STEP;
         if base > INTENT_LIMIT {
-            return Err(StoreError::Data("这个 Lighter 账户的意图序号空间已用尽（32 位），不能再启动实盘；请联系开发者".into()));
+            return Err(StoreError::Data("该账户的意图序号空间已用尽（32 位），不能再启动实盘；请联系开发者".into()));
         }
         self.conn.execute(
-            "INSERT INTO account_seq (lt_account_id, hwm, updated_at) VALUES (?1,?2,?3) ON CONFLICT(lt_account_id) DO UPDATE SET hwm=?2, updated_at=?3",
-            params![lt_account_id, base as i64, now_ms],
+            "INSERT INTO account_seq (account_id, hwm, updated_at) VALUES (?1,?2,?3) ON CONFLICT(account_id) DO UPDATE SET hwm=?2, updated_at=?3",
+            params![account_id, base as i64, now_ms],
         )?;
         Ok(base)
     }
 
     /// 记录运行中实际用到的最大意图序号（只升不降）
-    pub fn note_intent_high_water(&self, lt_account_id: i64, value: u64, now_ms: i64) -> Result<()> {
+    pub fn note_intent_high_water(&self, account_id: i64, value: u64, now_ms: i64) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO account_seq (lt_account_id, hwm, updated_at) VALUES (?1,?2,?3) ON CONFLICT(lt_account_id) DO UPDATE SET hwm=MAX(hwm, ?2), updated_at=?3",
-            params![lt_account_id, value.min(i64::MAX as u64) as i64, now_ms],
+            "INSERT INTO account_seq (account_id, hwm, updated_at) VALUES (?1,?2,?3) ON CONFLICT(account_id) DO UPDATE SET hwm=MAX(hwm, ?2), updated_at=?3",
+            params![account_id, value.min(i64::MAX as u64) as i64, now_ms],
         )?;
         Ok(())
     }

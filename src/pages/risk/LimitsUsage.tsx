@@ -2,9 +2,11 @@ import { useCallback, useState, type ReactNode } from 'react';
 import { api } from '../../lib/api';
 import { fmtPnl, fmtUsd } from '../../lib/format';
 import { usePolling } from '../../lib/usePolling';
+import { useVenues } from '../../lib/venues';
+import { useGlobalStatus } from '../../layout/globalStatus';
 import { Badge, Card } from '../../ui/misc';
 import { Term } from '../../ui/Term';
-import type { BotSnapshot } from '../bots/types';
+import { botVenues, type BotSnapshot } from '../bots/types';
 import type { RiskData } from './useRiskData';
 
 const num = (v: unknown, d: number) => (typeof v === 'number' && Number.isFinite(v) ? v : d);
@@ -36,6 +38,8 @@ function Usage({ label, value, text, frac, hint }: { label: string; value: strin
  * 净 Delta 和单品种名义额需要逐品种定价，这里没有汇总——要看去 Bot 详情的持仓。
  */
 export function LimitsUsage({ data }: { data: RiskData }) {
+  const { venueShort } = useVenues();
+  const { data: global } = useGlobalStatus();
   const running = data.exposure.bots.filter((b) => b.state === 'running');
   const [snaps, setSnaps] = useState<Record<number, BotSnapshot | null>>({});
   const ids = running.map((b) => b.id).join(',');
@@ -74,16 +78,23 @@ export function LimitsUsage({ data }: { data: RiskData }) {
                     const line = frac * equity;
                     const lossFrac = equity > 0 && pnl < 0 ? -pnl / line : 0;
                     const util = (m: { equity_usd: number; margin_used_usd: number }) => (m.equity_usd <= 0 ? 1 : m.margin_used_usd / m.equity_usd);
-                    const u = Math.max(util(lane.margin_a), util(lane.margin_b));
+                    const full = global?.bots.find((x) => x.id === b.id);
+                    const [va, vb] = full ? botVenues(full) : ['hyperliquid', 'lighter'];
+                    const labelA = venueShort(lane.venue_a ?? va);
+                    const labelB = venueShort(lane.venue_b ?? vb);
+                    const uA = util(lane.margin_a);
+                    const uB = util(lane.margin_b);
+                    const u = Math.max(uA, uB);
+                    const peakVenue = uA >= uB ? labelA : labelB;
                     return (
                       <>
                         <Usage label="单日盈亏" value={fmtPnl(pnl)} text={equity > 0 ? `熔断线 −${fmtUsd(line, 2)}（权益 ${fmtUsd(equity, 0)} 的 ${(frac * 100).toFixed(1)}%）` : '权益未知，不判断'} frac={lossFrac} hint={<>已实现 + 未实现；亏过熔断线会自动转 <Term k="reduceOnly">reduce-only</Term>（<Term k="kill">Kill</Term> L2）</>} />
                         <Usage
-                          label="保证金占用"
+                          label={`保证金占用（${peakVenue} 最高）`}
                           value={`${(u * 100).toFixed(0)}%`}
-                          text={`降仓线 ${(mReduce * 100).toFixed(0)}%（${(mWarn * 100).toFixed(0)}% 告警 · ${(mNoOpen * 100).toFixed(0)}% 不再开仓）`}
+                          text={`${labelA} ${(uA * 100).toFixed(0)}% / ${labelB} ${(uB * 100).toFixed(0)}% · 降仓线 ${(mReduce * 100).toFixed(0)}%（${(mWarn * 100).toFixed(0)}% 告警 · ${(mNoOpen * 100).toFixed(0)}% 不再开仓）`}
                           frac={u / mReduce}
-                          hint={<>两个交易所里较高的那个；到降仓线自动转 <Term k="reduceOnly">reduce-only</Term></>}
+                          hint={<>取两所中占用较高的一侧；到降仓线自动转 <Term k="reduceOnly">reduce-only</Term></>}
                         />
                       </>
                     );

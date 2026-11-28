@@ -98,8 +98,22 @@ CREATE INDEX idx_audit_ts ON audit_log(ts DESC);
 ";
 
 /// 按 `user_version` 逐版迁移；以后加表/加列就在这里追加一项。
-/// v8 曾用于跨所对冲策略，现已移除（保留空槽位兼容历史库版本，v10 清理旧表）。
-const MIGRATIONS: &[&str] = &[SCHEMA_V1, catalog::SCHEMA_V2, strategy::SCHEMA_V3, bots::SCHEMA_V4, backtests::SCHEMA_V5, live::SCHEMA_V6, users::SCHEMA_V7, "", bots::SCHEMA_V9, "DROP TABLE IF EXISTS hedge_rounds;"];
+/// v8 曾用于跨所对冲策略，现已移除（保留空槽位兼容历史库版本，v10 清理旧表）；v11 解除双所硬编码约束；v12 泛化 bots/bot_live_legs/account_seq；v13 增加分层 kill。
+const MIGRATIONS: &[&str] = &[
+    SCHEMA_V1,
+    catalog::SCHEMA_V2,
+    strategy::SCHEMA_V3,
+    bots::SCHEMA_V4,
+    backtests::SCHEMA_V5,
+    live::SCHEMA_V6,
+    users::SCHEMA_V7,
+    "",
+    bots::SCHEMA_V9,
+    "DROP TABLE IF EXISTS hedge_rounds;",
+    catalog::SCHEMA_V11,
+    live::SCHEMA_V12,
+    bots::SCHEMA_V13,
+];
 
 pub struct Store {
     conn: Connection,
@@ -235,11 +249,25 @@ impl Store {
         if cur > MIGRATIONS.len() {
             return Err(StoreError::Data(format!("数据库版本 {cur} 比程序支持的 {} 新", MIGRATIONS.len())));
         }
-        for (i, sql) in MIGRATIONS.iter().enumerate().skip(cur) {
-            let tx = self.conn.transaction()?;
-            tx.execute_batch(sql)?;
-            tx.pragma_update(None, "user_version", (i + 1) as i64)?;
-            tx.commit()?;
+        if cur == MIGRATIONS.len() {
+            return Ok(());
+        }
+        // SQLite 重建表（去除 CHECK / 重命名列）时需先在事务外关闭外键，迁移完再重新打开并做一致性检查
+        self.conn.pragma_update(None, "foreign_keys", "OFF")?;
+        let res = (|| -> Result<()> {
+            for (i, sql) in MIGRATIONS.iter().enumerate().skip(cur) {
+                let tx = self.conn.transaction()?;
+                tx.execute_batch(sql)?;
+                tx.pragma_update(None, "user_version", (i + 1) as i64)?;
+                tx.commit()?;
+            }
+            Ok(())
+        })();
+        self.conn.pragma_update(None, "foreign_keys", "ON")?;
+        res?;
+        let fk_err: Option<String> = self.conn.query_row("PRAGMA foreign_key_check", [], |r| r.get::<_, String>(0)).optional()?;
+        if let Some(table) = fk_err {
+            return Err(StoreError::Data(format!("数据库迁移后外键校验失败：{table}")));
         }
         Ok(())
     }

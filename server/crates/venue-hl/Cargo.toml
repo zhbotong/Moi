@@ -22,3 +22,4 @@ rmp-serde.workspace = true
 hex.workspace = true
 moi-accounts.workspace = true
 thiserror.workspace = true
+zeroize.workspace = true

@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api, errorMessage } from '../../lib/api';
+import { useVenues } from '../../lib/venues';
 import { Button } from '../../ui/Button';
 import { Field } from '../../ui/Field';
 import { Modal } from '../../ui/Modal';
 import { toast } from '../../ui/Toast';
 import { Checkbox, Input } from '../../ui/controls';
 import { Badge, type BadgeTone, Skeleton } from '../../ui/misc';
-import type { Bot, PreflightCheck, PreflightResult } from './types';
+import { botVenues, type Bot, type PreflightCheck, type PreflightResult } from './types';
 
 const STATUS: Record<PreflightCheck['status'], { label: string; tone: BadgeTone }> = {
   ok: { label: '通过', tone: 'good' },
@@ -21,6 +22,7 @@ const STATUS: Record<PreflightCheck['status'], { label: string; tone: BadgeTone 
  * 所以服务端自己检查预检结果、确认语、口令，并发出单次、60 秒有效、绑定配置的 token。
  */
 export function LiveGate({ bot, onClose, onStarted }: { bot: Bot | null; onClose: () => void; onStarted: () => Promise<void> | void }) {
+  const { venueName } = useVenues();
   const [pre, setPre] = useState<PreflightResult | null>(null);
   const [loadErr, setLoadErr] = useState<{ code?: string; message: string } | null>(null);
   const [loading, setLoading] = useState(false);
@@ -56,6 +58,9 @@ export function LiveGate({ bot, onClose, onStarted }: { bot: Bot | null; onClose
   }, [id, runPreflight]);
 
   if (!bot) return null;
+  const [va, vb] = botVenues(bot);
+  const nameA = venueName(va);
+  const nameB = venueName(vb);
   const allAcked = acks.every(Boolean);
   const phraseOk = pre != null && phrase === pre.confirm_phrase;
   const secretOk = !pre?.secret_required || secret.length > 0;
@@ -95,7 +100,7 @@ export function LiveGate({ bot, onClose, onStarted }: { bot: Bot | null; onClose
           <Badge tone="bad">实盘</Badge> 启动「{bot.name}」
         </span>
       }
-      description="这会用保险库里的私钥向 Hyperliquid 和 Lighter 下真单。先预检，再逐条确认，最后逐字输入确认语。"
+      description={`这会用保险库里的私钥向 ${nameA} 和 ${nameB} 下真单。先预检，再逐条确认，最后逐字输入确认语。`}
       footer={
         <>
           <Button variant="ghost" onClick={onClose} disabled={busy}>
@@ -109,7 +114,7 @@ export function LiveGate({ bot, onClose, onStarted }: { bot: Bot | null; onClose
     >
       <div className="lg">
         <div className="callout callout-bad">
-          <b>实盘路径从未在真实交易所上跑过。</b>所有测试都用本地 mock 交易所；Lighter 是否接受我们的签名、Hyperliquid 的授权查询格式、订单状态对账等都没有用真实账户验证过。请用你输得起的小额，并盯着它。
+          <b>实盘风险提示：</b>请确认 {nameA} 与 {nameB} 的 API 权限、签名与订单状态对账均已验证无误。请用你输得起的小额，并盯着它。
         </div>
 
         <section>

@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
-import { api, errorMessage } from '../../lib/api';
+import { VenueBadge } from '../../components/VenueBadge';
+import { api, ApiError, errorMessage } from '../../lib/api';
 import { fmtTime } from '../../lib/format';
+import { useVenues } from '../../lib/venues';
 import { Button, IconButton } from '../../ui/Button';
 import { Field } from '../../ui/Field';
 import { Modal } from '../../ui/Modal';
@@ -10,64 +12,93 @@ import { toast } from '../../ui/Toast';
 import { confirm } from '../../ui/confirm';
 import { Input, Segmented, Switch } from '../../ui/controls';
 import { Badge, Card, Empty } from '../../ui/misc';
-import type { ExchangePreset } from '../accounts/types';
-import { EXCHANGE_NAME, type ExchangeId, type HlDex, type Source, type SyncDiff, type SyncResult } from './types';
+import type { ExchangeId, Source, SyncDiff, SyncResult, VenueScope } from './types';
 
 const MAIN = '__main__';
 const diffText = (d: SyncDiff) => `共 ${d.total} 个 · 新增 ${d.added.length} · 消失 ${d.removed.length} · 变更 ${d.changed.length}`;
 
-/** 追加数据源：Hyperliquid 选 dex（从 perpDexs 里拉），Lighter 选实例 */
+interface LegacyDexResp {
+  dexes?: { index: number; name: string; full_name: string }[];
+  scopes?: VenueScope[];
+}
+
+/** 追加数据源：完全由 `VenueMeta.source_schema` 驱动（支持任意交易所的网络与可选子作用域）。 */
 function AddSourceModal({ open, onClose, onAdded }: { open: boolean; onClose: () => void; onAdded: () => void }) {
-  const [presets, setPresets] = useState<ExchangePreset[]>([]);
-  const [exchange, setExchange] = useState<ExchangeId>('hyperliquid');
-  const [network, setNetwork] = useState('mainnet');
+  const { venues, byId, defaultNetwork } = useVenues();
+  const [exchange, setExchange] = useState<ExchangeId>(() => venues[0]?.id ?? 'hyperliquid');
+  const [network, setNetwork] = useState('');
   const [restUrl, setRestUrl] = useState('');
-  const [dex, setDex] = useState(MAIN);
-  const [dexes, setDexes] = useState<HlDex[] | null>(null);
-  const [dexErr, setDexErr] = useState<string | null>(null);
+  const [scope, setScope] = useState(MAIN);
+  const [scopes, setScopes] = useState<VenueScope[] | null>(null);
+  const [scopeErr, setScopeErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
+    const first = venues[0]?.id ?? 'hyperliquid';
+    setExchange(first);
+    setNetwork(defaultNetwork(first));
+    setRestUrl('');
     setErr(null);
-    setDex(MAIN);
-    api.get<ExchangePreset[]>('/api/exchanges').then(setPresets).catch(() => undefined);
+    setScope(MAIN);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
-  const networks = presets.find((p) => p.id === exchange)?.networks ?? [];
+  const venue = byId(exchange);
+  const networks = venue?.networks ?? [];
+  const sourceSchema = venue?.source_schema;
+  const hasScope = Boolean(sourceSchema?.has_scope);
+  const scopesEndpoint = sourceSchema?.scopes_endpoint ?? null;
   const custom = network === 'custom';
 
   const switchExchange = (ex: ExchangeId) => {
     setExchange(ex);
-    setNetwork(ex === 'hyperliquid' ? 'mainnet' : 'robinhood');
+    setNetwork(defaultNetwork(ex));
     setRestUrl('');
-    setDex(MAIN);
+    setScope(MAIN);
+    setScopes(null);
+    setScopeErr(null);
   };
 
-  // Hyperliquid：网络确定后拉 dex 列表（自定义网络要先填好 REST 地址）
+  // 如果该交易所支持动态子作用域（如 Hyperliquid 的 HIP-3 dex），按端点拉取列表
   useEffect(() => {
-    if (!open || exchange !== 'hyperliquid') return;
+    if (!open || !hasScope || !scopesEndpoint) return;
     if (custom && !/^https?:\/\/\S+$/.test(restUrl.trim())) {
-      setDexes(null);
+      setScopes(null);
       return;
     }
     let live = true;
-    setDexes(null);
-    setDexErr(null);
+    setScopes(null);
+    setScopeErr(null);
     const h = window.setTimeout(() => {
       const params = new URLSearchParams({ network });
       if (custom) params.set('rest_url', restUrl.trim());
+      const parseResp = (r: LegacyDexResp): VenueScope[] => {
+        if (r.scopes) return r.scopes;
+        return (r.dexes ?? []).map((d) => ({
+          id: d.name,
+          label: d.name === '' ? (sourceSchema?.scope_placeholder ?? '主市场') : `${d.name}（${d.full_name}）`,
+          index: d.index,
+        }));
+      };
       api
-        .get<{ dexes: HlDex[] }>(`/api/market-sources/hl-dexes?${params}`)
-        .then((r) => live && setDexes(r.dexes))
-        .catch((e) => live && setDexErr(errorMessage(e)));
+        .get<LegacyDexResp>(`${scopesEndpoint}?${params}`)
+        .catch((e) => {
+          // 兼容旧后端只有 `/api/market-sources/hl-dexes` 的情况
+          if (e instanceof ApiError && e.status === 404 && exchange === 'hyperliquid') {
+            return api.get<LegacyDexResp>(`/api/market-sources/hl-dexes?${params}`);
+          }
+          throw e;
+        })
+        .then((r) => live && setScopes(parseResp(r)))
+        .catch((e) => live && setScopeErr(errorMessage(e)));
     }, custom ? 500 : 0);
     return () => {
       live = false;
       window.clearTimeout(h);
     };
-  }, [open, exchange, network, custom, restUrl]);
+  }, [open, hasScope, scopesEndpoint, exchange, network, custom, restUrl, sourceSchema?.scope_placeholder]);
 
   const submit = async () => {
     if (custom && !/^https?:\/\/\S+$/.test(restUrl.trim())) {
@@ -76,12 +107,14 @@ function AddSourceModal({ open, onClose, onAdded }: { open: boolean; onClose: ()
     }
     setBusy(true);
     setErr(null);
+    const resolvedScope = hasScope && scope !== MAIN ? scope : null;
     try {
       const r = await api.post<{ source: Source; sync: SyncResult }>('/api/market-sources', {
         exchange,
         network,
         rest_url: custom ? restUrl.trim() : null,
-        dex: exchange === 'hyperliquid' && dex !== MAIN ? dex : null,
+        scope: resolvedScope,
+        dex: resolvedScope,
       });
       if (r.sync.ok && r.sync.diff) toast.success({ title: `已追加「${r.source.label}」`, description: `已同步：${diffText(r.sync.diff)}` });
       else toast.warning({ title: `已追加「${r.source.label}」，但同步失败`, description: r.sync.error ?? undefined });
@@ -94,13 +127,17 @@ function AddSourceModal({ open, onClose, onAdded }: { open: boolean; onClose: ()
     }
   };
 
+  const venueOptions = venues.map((v) => ({ value: v.id, label: v.name }));
+  const scopeLabel = sourceSchema?.scope_label ?? '作用域';
+  const scopeDefault = sourceSchema?.scope_placeholder ?? '默认';
+
   return (
     <Modal
       open={open}
       onClose={onClose}
       width={480}
       title="追加数据源"
-      description="数据源 = 交易所 + 网络 + dex。账户会自动派生自己用到的数据源；这里可以再追加别的（例如 Hyperliquid 的其他 HIP-3 dex）。"
+      description="数据源 = 交易所 + 网络（+ 可选子作用域）。账户会自动派生自己用到的数据源；这里可以再手动追加别的。"
       footer={
         <>
           <Button variant="ghost" onClick={onClose} disabled={busy}>
@@ -114,12 +151,11 @@ function AddSourceModal({ open, onClose, onAdded }: { open: boolean; onClose: ()
     >
       <div className="form-stack">
         <Field label="交易所">
-          <Segmented<ExchangeId>
-            aria-label="交易所"
-            value={exchange}
-            onChange={switchExchange}
-            options={(Object.keys(EXCHANGE_NAME) as ExchangeId[]).map((v) => ({ value: v, label: EXCHANGE_NAME[v] }))}
-          />
+          {venueOptions.length > 3 ? (
+            <Select<string> aria-label="交易所" value={exchange} onChange={switchExchange} options={venueOptions} />
+          ) : (
+            <Segmented<string> aria-label="交易所" value={exchange} onChange={switchExchange} options={venueOptions} />
+          )}
         </Field>
         <Field label="网络">
           <Select<string> aria-label="网络" value={network} onChange={setNetwork} options={networks.map((n) => ({ value: n.id, label: n.label }))} />
@@ -129,16 +165,20 @@ function AddSourceModal({ open, onClose, onAdded }: { open: boolean; onClose: ()
             <Input mono aria-label="REST 地址" value={restUrl} onChange={setRestUrl} placeholder="https://" />
           </Field>
         )}
-        {exchange === 'hyperliquid' && (
-          <Field label="dex" hint={dexErr ? undefined : '主 dex 是 Hyperliquid 原生永续（BTC、ETH…）；其余是 HIP-3 builder dex（io = Entropy、xyz = XYZ…）'} error={dexErr}>
-            <Select<string>
-              aria-label="dex"
-              value={dex}
-              onChange={setDex}
-              placeholder={dexes ? '选择 dex' : '加载中…'}
-              disabled={!dexes}
-              options={(dexes ?? []).map((d) => ({ value: d.name === '' ? MAIN : d.name, label: d.name === '' ? '主 dex' : `${d.name}（${d.full_name}）` }))}
-            />
+        {hasScope && (
+          <Field label={scopeLabel} error={scopeErr}>
+            {scopesEndpoint ? (
+              <Select<string>
+                aria-label={scopeLabel}
+                value={scope}
+                onChange={setScope}
+                placeholder={scopes ? `选择 ${scopeLabel}` : '加载中…'}
+                disabled={!scopes}
+                options={(scopes ?? []).map((d) => ({ value: d.id === '' ? MAIN : d.id, label: d.id === '' ? scopeDefault : d.label }))}
+              />
+            ) : (
+              <Input mono aria-label={scopeLabel} value={scope === MAIN ? '' : scope} onChange={(v) => setScope(v.trim() ? v.trim() : MAIN)} placeholder={scopeDefault} />
+            )}
           </Field>
         )}
         {err && (
@@ -205,7 +245,6 @@ export function SourcesPanel({ sources, onChanged }: { sources: Source[]; onChan
       <Card
         title={`数据源 · ${sources.length}`}
         flush
-        // 页头 / 卡头的「新建」只留一个：列表空着时空状态里有，这里不重复
         extra={
           sources.length > 0 && (
             <Button size="sm" variant="primary" icon="plus" onClick={() => setAdding(true)}>
@@ -250,7 +289,7 @@ export function SourcesPanel({ sources, onChanged }: { sources: Source[]; onChan
                         <div className="mk-sub muted">{s.rest_url}</div>
                       </td>
                       <td>
-                        <Badge tone="neutral">{EXCHANGE_NAME[s.exchange]}</Badge>
+                        <VenueBadge venue={s.exchange} />
                       </td>
                       <td className="muted">{s.network}</td>
                       <td>

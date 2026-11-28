@@ -3,12 +3,13 @@ import { LineChart, type LineBand, type LineSeries } from '../../charts/LineChar
 import { api } from '../../lib/api';
 import { fmt, fmtBp, fmtPrice, fmtUsd } from '../../lib/format';
 import { usePolling } from '../../lib/usePolling';
+import { useVenues } from '../../lib/venues';
 import { Drawer } from '../../ui/Modal';
 import { Segmented } from '../../ui/controls';
 import { Badge, Card } from '../../ui/misc';
 import { ChecksList } from './ChecksList';
 import { SESSION_LABEL, signalOf } from './signal';
-import { SESSION_KIND_LABEL, type Bar, type DirView, type PairSignal, type VenueView } from './types';
+import { SESSION_KIND_LABEL, signalLegASymbol, signalLegBSymbol, signalVenueA, signalVenueB, type Bar, type DirView, type PairSignal, type VenueView } from './types';
 
 type Range = '1h' | '6h' | '24h';
 const RANGE_MS: Record<Range, number> = { '1h': 3_600_000, '6h': 6 * 3_600_000, '24h': 24 * 3_600_000 };
@@ -110,6 +111,7 @@ function Direction({ title, d }: { title: string; d: DirView }) {
 
 /** 一个观察对的详情：价差图（x / μ / ±σ、边际 vs 阈值）、两边盘口、两个方向、检查清单 */
 export function PairDrawer({ open, onClose, strategyId, pair }: { open: boolean; onClose: () => void; strategyId: number; pair: PairSignal | null }) {
+  const { venueName, venueShort } = useVenues();
   // 关闭动画期间 pair 可能已经被清掉：保留最后一次的内容，免得抽屉内容闪空
   const [shown, setShown] = useState<PairSignal | null>(pair);
   useEffect(() => {
@@ -138,17 +140,24 @@ export function PairDrawer({ open, onClose, strategyId, pair }: { open: boolean;
     }),
     [bars],
   );
+  const p = shown;
+  const va = p ? signalVenueA(p) : 'hyperliquid';
+  const vb = p ? signalVenueB(p) : 'lighter';
+  const nameA = venueName(va);
+  const nameB = venueName(vb);
+  const shortA = venueShort(va);
+  const shortB = venueShort(vb);
+
   const edge: LineSeries[] = useMemo(
     () => [
-      { key: 'mp', label: '边际 M⁺（卖 HL 买 Lighter）', color: 'var(--good)', values: bars.map((b) => b.m_plus_bp) },
+      { key: 'mp', label: `边际 M⁺（卖 ${shortA} 买 ${shortB}）`, color: 'var(--good)', values: bars.map((b) => b.m_plus_bp) },
       { key: 'tp', label: '阈值 E₀⁺', color: 'var(--good)', dashed: true, width: 1.25, values: bars.map((b) => b.thr_plus_bp) },
-      { key: 'mm', label: '边际 M⁻（买 HL 卖 Lighter）', color: 'var(--warn)', values: bars.map((b) => b.m_minus_bp) },
+      { key: 'mm', label: `边际 M⁻（买 ${shortA} 卖 ${shortB}）`, color: 'var(--warn)', values: bars.map((b) => b.m_minus_bp) },
       { key: 'tm', label: '阈值 E₀⁻', color: 'var(--warn)', dashed: true, width: 1.25, values: bars.map((b) => b.thr_minus_bp) },
     ],
-    [bars],
+    [bars, shortA, shortB],
   );
 
-  const p = shown;
   const s = p ? signalOf(p) : null;
   return (
     <Drawer
@@ -156,7 +165,11 @@ export function PairDrawer({ open, onClose, strategyId, pair }: { open: boolean;
       onClose={onClose}
       width={760}
       title={p ? `${p.symbol} · 实时信号` : '实时信号'}
-      description={p ? `${p.meta.hl_coin}（Hyperliquid${p.meta.hl_asset_id != null ? ` #${p.meta.hl_asset_id}` : ''}）↔ Lighter #${p.meta.lighter_market_id}` : undefined}
+      description={
+        p
+          ? `${signalLegASymbol(p)}（${nameA}${p.meta.hl_asset_id != null ? ` #${p.meta.hl_asset_id}` : ''}）↔ ${nameB} ${signalLegBSymbol(p)}`
+          : undefined
+      }
     >
       {p && s && (
         <div className="pd">
@@ -187,12 +200,12 @@ export function PairDrawer({ open, onClose, strategyId, pair }: { open: boolean;
           </Card>
 
           <div className="pd-venues">
-            <Venue name="Hyperliquid" v={p.a} />
-            <Venue name="Lighter" v={p.b} />
+            <Venue name={nameA} v={p.a} />
+            <Venue name={nameB} v={p.b} />
           </div>
           <div className="pd-dirs">
-            <Direction title="卖 HL · 买 Lighter（+）" d={p.plus} />
-            <Direction title="买 HL · 卖 Lighter（−）" d={p.minus} />
+            <Direction title={`卖 ${shortA} · 买 ${shortB}（+）`} d={p.plus} />
+            <Direction title={`买 ${shortA} · 卖 ${shortB}（−）`} d={p.minus} />
           </div>
           <Card title="为什么没交易">
             <ChecksList checks={p.checks} />

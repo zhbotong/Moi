@@ -1,4 +1,5 @@
 import { fmtDuration } from '../../lib/format';
+import { fallbackVenueName } from '../../lib/venues';
 import { Tooltip } from '../../ui/Tooltip';
 import { Badge } from '../../ui/misc';
 import { SESSION_LABEL } from '../strategies/signal';
@@ -154,10 +155,10 @@ export const EVENT_KIND_LABEL: Record<string, string> = {
 
 const n = (v: unknown, d = 2) => (typeof v === 'number' && Number.isFinite(v) ? v.toFixed(d) : '—');
 
-/** 一条事件的一句话描述。`symbolOf` 把引擎里的本地品种序号换成品种名 */
-export function describeEvent(e: BotEvent, symbolOf: (idx: unknown) => string): string {
+/** 一条事件的一句话描述。`symbolOf` 把引擎里的本地品种序号换成品种名；`legs` 为两条腿简称（默认 HL / LT） */
+export function describeEvent(e: BotEvent, symbolOf: (idx: unknown) => string, legs: [string, string] = ['HL', 'LT']): string {
   const v = (e.data[e.kind] ?? {}) as Record<string, unknown>;
-  const dir = (d: unknown) => (d === '+' ? '卖 HL 买 Lighter' : '买 HL 卖 Lighter');
+  const dir = (d: unknown) => (d === '+' ? `卖 ${legs[0]} 买 ${legs[1]}` : `买 ${legs[0]} 卖 ${legs[1]}`);
   switch (e.kind) {
     case 'Control':
     case 'Risk':
@@ -171,7 +172,7 @@ export function describeEvent(e: BotEvent, symbolOf: (idx: unknown) => string): 
       return `${symbolOf(c.pair)} ${CLOSE_REASON[String(c.reason)] ?? String(c.reason)} · 净 ${n(c.net_bp, 1)}bp（${typeof c.net_usd === 'number' ? (c.net_usd >= 0 ? '+' : '−') + '$' + Math.abs(c.net_usd).toFixed(2) : '—'}）`;
     }
     case 'Fill':
-      return `${symbolOf(v.pair)} ${v.venue === 'hyperliquid' ? 'Hyperliquid' : 'Lighter'} ${v.side === 'buy' || v.side === 'Buy' ? '买' : '卖'} ${n(v.qty, 4)} @ ${n(v.px, 2)}${v.guard ? '（守护单）' : ''}`;
+      return `${symbolOf(v.pair)} ${fallbackVenueName(typeof v.venue === 'string' ? v.venue : '')} ${v.side === 'buy' || v.side === 'Buy' ? '买' : '卖'} ${n(v.qty, 4)} @ ${n(v.px, 2)}${v.guard ? '（守护单）' : ''}`;
     case 'Execution': {
       if (v.stage === 'close_budget_blocked') return `${symbolOf(v.pair)} 暂缓止盈 · 当前可执行价格和成本预算无法满足净收益底线 ${n(v.target_bp, 1)}bp`;
       if (v.stage === 'close_budget') return `${symbolOf(v.pair)} 止盈预算 · 计划净收益 $${n(v.planned_net_usd, 4)} / 要求 $${n(v.target_usd, 4)} · 首腿限价 ${n(v.first_limit)} · 常态补腿预留 ${n(v.hedge_slip_bp, 1)}bp + 延迟余量 ${n(v.latency_buffer_bp, 1)}bp`;

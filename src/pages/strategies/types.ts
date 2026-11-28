@@ -1,5 +1,6 @@
 /** 与 `moi-api` 的策略接口一一对应（snake_case 原样保留） */
 
+import type { VenueId } from '../../lib/venues';
 import type { Pair } from '../markets/types';
 
 export type { Pair };
@@ -46,6 +47,10 @@ export interface WatchItem {
   session_kind: SessionKind;
   position: number;
   symbol: string;
+  leg_a_venue?: VenueId;
+  leg_b_venue?: VenueId;
+  leg_a_symbol?: string;
+  leg_b_symbol?: string;
   hl_symbol: string;
   lt_symbol: string;
   hl_dex: string;
@@ -141,6 +146,12 @@ export interface PairSignal {
   symbol: string;
   enabled: boolean;
   meta: {
+    venue_a?: VenueId;
+    venue_b?: VenueId;
+    leg_a_symbol?: string;
+    leg_b_symbol?: string;
+    leg_a_ext_id?: string;
+    leg_b_ext_id?: string;
     hl_coin: string;
     hl_asset_id: number | null;
     hl_growth: boolean;
@@ -266,6 +277,11 @@ export interface RecorderStatus {
   retention_days: number;
   stats: { frames: number; raw_bytes: number; files: number; write_errors: number; disk_bytes: number } | null;
 }
+
+export const signalVenueA = (p: PairSignal): VenueId => p.meta.venue_a ?? 'hyperliquid';
+export const signalVenueB = (p: PairSignal): VenueId => p.meta.venue_b ?? 'lighter';
+export const signalLegASymbol = (p: PairSignal): string => p.meta.leg_a_symbol ?? p.meta.hl_coin;
+export const signalLegBSymbol = (p: PairSignal): string => p.meta.leg_b_symbol ?? `#${p.meta.lighter_market_id}`;
 
 // ───────────── 参数路径工具
 

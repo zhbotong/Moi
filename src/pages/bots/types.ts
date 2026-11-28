@@ -3,6 +3,7 @@
 /** 停止 Bot 时先平仓最多等多久（秒）。对应后端 `runtime::bot::FLATTEN_TIMEOUT`——改了那边要同步这里 */
 export const STOP_WAIT_SECS = 15;
 
+import type { VenueId } from '../../lib/venues';
 import type { PairSignal, SessionKind } from '../strategies/types';
 
 export interface BotPair {
@@ -11,6 +12,10 @@ export interface BotPair {
   enabled: boolean;
   position: number;
   symbol: string;
+  leg_a_venue?: VenueId;
+  leg_b_venue?: VenueId;
+  leg_a_symbol?: string;
+  leg_b_symbol?: string;
   hl_symbol: string;
   lt_symbol: string;
   hl_dex: string;
@@ -60,32 +65,51 @@ export interface PaperCfg {
   init_equity_usd: number;
   hl_latency_ms: number;
   lighter_latency_ms: number;
+  /** 新接口：按交易所 id 指定的模拟延迟（毫秒） */
+  latencies_ms?: Record<string, number>;
   jitter_ms: number;
   depth_haircut: number;
   seed: number;
 }
 
 export type BotAlgo = 'e1';
-export type BotFirstLeg = 'hyperliquid' | 'lighter' | 'auto';
+export type BotFirstLeg = 'leg_a' | 'leg_b' | 'auto' | 'hyperliquid' | 'lighter' | (string & {});
+
+export interface LiveLegConfig {
+  account_id: number;
+  venue: VenueId;
+  fee_tier?: string;
+  key_open?: number;
+  key_guard?: number;
+  set_leverage?: boolean;
+}
 
 /** 实盘配置：账户只以 id 引用，密钥始终在保险库里 */
 export interface LiveConfigRow {
   bot_id: number;
   hl_account_id: number;
   lt_account_id: number;
-  lt_tier: 'standard' | 'plus' | 'premium';
+  lt_tier: 'standard' | 'plus' | 'premium' | string;
   key_open: number;
   key_guard: number;
   leverage: number;
   set_leverage: boolean;
+  legs?: { leg_a: LiveLegConfig; leg_b: LiveLegConfig };
   live_since: number | null;
   updated_at: number;
+}
+
+export interface StreamHealth {
+  venue: VenueId;
+  required: boolean;
+  up: boolean;
 }
 
 export interface LiveStatus {
   clamps: string[];
   lighter_stream_up: boolean;
   hl_stream_up: boolean;
+  streams?: StreamHealth[];
   startup_issues: string[];
   /** 系统自己暂停开仓的原因（私有流断开、持仓轮询连续失败、连续拒单……）；人工恢复后清掉。旧后端没有这个字段 */
   auto_pause?: string | null;
@@ -165,6 +189,8 @@ export interface PositionView {
   lane: number;
   pair: number;
   symbol: string;
+  qty_a?: number;
+  qty_b?: number;
   hl: number;
   lighter: number;
   net: number;
@@ -183,6 +209,8 @@ export interface LaneView {
   enabled: boolean;
   frozen: boolean;
   tier: string;
+  venue_a?: VenueId;
+  venue_b?: VenueId;
   margin_a: MarginView;
   margin_b: MarginView;
 }
@@ -260,6 +288,29 @@ export interface Pnl {
 }
 
 export const ALGO_LABEL: Record<BotAlgo, string> = { e1: 'E1 吃单对冲' };
-export const FIRST_LEG_LABEL: Record<BotFirstLeg, string> = { hyperliquid: 'Hyperliquid 先', lighter: 'Lighter 先', auto: '自动（动态选薄腿/慢腿）' };
-
 export const DEFAULT_PAPER: PaperCfg = { init_equity_usd: 5000, hl_latency_ms: 900, lighter_latency_ms: 400, jitter_ms: 150, depth_haircut: 0.5, seed: 42 };
+
+/** 推断一个 Bot 的两条腿交易所 id（优先实盘配置 legs，其次首个匹配对，兜底 hyperliquid / lighter） */
+export function botVenues(b: Pick<Bot, 'pairs' | 'live'>): [VenueId, VenueId] {
+  const legs = b.live?.config.legs;
+  if (legs?.leg_a?.venue && legs?.leg_b?.venue) return [legs.leg_a.venue, legs.leg_b.venue];
+  const p = b.pairs[0];
+  return [p?.leg_a_venue ?? 'hyperliquid', p?.leg_b_venue ?? 'lighter'];
+}
+
+/** 归一化实盘私有流健康列表（优先新字段 `streams`，兼容旧 `hl_stream_up`/`lighter_stream_up`） */
+export function liveStreams(st: LiveStatus | null | undefined, venues: [VenueId, VenueId]): StreamHealth[] {
+  if (!st) return [];
+  if (st.streams && st.streams.length > 0) return st.streams;
+  return [
+    { venue: venues[1], required: true, up: st.lighter_stream_up },
+    { venue: venues[0], required: false, up: st.hl_stream_up },
+  ];
+}
+
+export function firstLegLabel(v: BotFirstLeg, nameA: string, nameB: string): string {
+  if (v === 'auto') return '自动（动态选薄腿/慢腿）';
+  if (v === 'leg_a' || v === 'hyperliquid') return `${nameA} 先`;
+  if (v === 'leg_b' || v === 'lighter') return `${nameB} 先`;
+  return `${v} 先`;
+}

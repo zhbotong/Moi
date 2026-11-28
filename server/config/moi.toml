@@ -15,10 +15,11 @@ log_to_file = true
 log_max_mb = 20
 log_keep = 5
 
-[lighter]
+[venues.lighter]
 # 官方 lighter-go 的共享库（Apache-2.0）：已经构建好放在 server/lib/ 里（线上是 /opt/moi/lib/），相对路径按本配置文件所在目录解析。
 # 留空 = 只做只读校验（查账户、查 nonce），不检查 API 私钥能否签名，实盘预检也会失败。
 # 加载它不会打开实盘——实盘总闸是下面 [strategy] 的 allow_live。重新构建：scripts/build-signer.sh；说明见 server/lib/README.md
+# 注：旧版 `[lighter]` 节点仍保留向后兼容。
 signer_lib = "../lib/lighter-signer-linux.so"
 
 [catalog]

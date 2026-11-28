@@ -1,11 +1,12 @@
-//! 行情原始帧录制：`[u32 len][i64 ts_ms][u8 venue][payload]` 帧流 + zstd，按小时滚动。
-//! 录制的是 WebSocket 原文，所以回放时可以走与实盘完全相同的解析路径。
+//! 行情原始帧录制：v1 `[u32 len][i64 ts_ms][u8 venue][payload]` 帧流 + zstd，按小时滚动；
+//! 同时支持 v2 扩展帧（`venue_code = 0xFF` + `[u16 venue_len][venue_utf8]`）与目录级 `feed.meta.json`，
+//! 完全兼容既有 v1 录制文件的读取。
 
 use anyhow::Result;
-use moi_core::Venue;
+use moi_core::{Venue, VenueId};
 use moi_venue_api::RawFrame;
 use chrono::{Datelike, TimeZone, Timelike, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -13,6 +14,31 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+
+/// v2 扩展帧标记：紧跟 `[u16 venue_len][venue_utf8]`，允许录制任意 `VenueId`
+const VENUE_EXT_CODE: u8 = 0xFF;
+
+/// 每个录制 feed 目录下的元数据文件（`feed.meta.json`），让回放无需猜测目录前缀。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedMeta {
+    pub venue: String,
+    pub endpoint: String,
+    #[serde(default)]
+    pub scope: String,
+}
+
+pub fn write_feed_meta(dir: &Path, meta: &FeedMeta) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join("feed.meta.json");
+    let json = serde_json::to_string_pretty(meta)?;
+    std::fs::write(path, json)?;
+    Ok(())
+}
+
+pub fn read_feed_meta(dir: &Path) -> Option<FeedMeta> {
+    let raw = std::fs::read_to_string(dir.join("feed.meta.json")).ok()?;
+    serde_json::from_str(&raw).ok()
+}
 
 #[derive(Debug, Default)]
 pub struct RecorderStats {
@@ -124,25 +150,73 @@ pub struct FrameRec {
     pub text: String,
 }
 
-/// 读取一个录制文件的全部帧（遇到被截断的尾部帧就停止，不报错）。
-pub fn read_frames(path: &Path) -> Result<Vec<FrameRec>> {
+/// v2 通用帧记录：支持任意 `VenueId`（读取 v1 文件时自动将 `0/1` 映射为 `"hyperliquid"`/`"lighter"`）。
+#[derive(Debug, PartialEq, Eq)]
+pub struct FrameRecV2 {
+    pub ts_ms: i64,
+    pub venue: VenueId,
+    pub text: String,
+}
+
+/// 编码一条 v2 帧：对于 HL/Lighter 仍写紧凑的 v1 格式，其它交易所写 `0xFF + [u16 len][utf8]` 扩展头。
+pub fn encode_frame_v2(buf: &mut Vec<u8>, ts_ms: i64, venue: &VenueId, text: &str) {
+    buf.clear();
+    if let Some(legacy) = venue.to_legacy() {
+        buf.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&ts_ms.to_le_bytes());
+        buf.push(legacy.code());
+        buf.extend_from_slice(text.as_bytes());
+    } else {
+        let vb = venue.as_str().as_bytes();
+        let vlen = (vb.len().min(u16::MAX as usize)) as u16;
+        buf.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&ts_ms.to_le_bytes());
+        buf.push(VENUE_EXT_CODE);
+        buf.extend_from_slice(&vlen.to_le_bytes());
+        buf.extend_from_slice(&vb[..vlen as usize]);
+        buf.extend_from_slice(text.as_bytes());
+    }
+}
+
+/// 读取一个录制文件的全部帧（同时兼容 v1 和 v2 格式，尾部截断则停止不报错）。
+pub fn read_frames_v2(path: &Path) -> Result<Vec<FrameRecV2>> {
     let mut dec = zstd::stream::read::Decoder::new(BufReader::new(File::open(path)?))?;
     let mut data = Vec::new();
-    // 多段 zstd frame（追加写入）由 Decoder 自动串联；尾部被截断时保留已读部分
     let _ = dec.read_to_end(&mut data);
     let mut out = Vec::new();
     let mut i = 0usize;
     while i + 13 <= data.len() {
         let len = u32::from_le_bytes(data[i..i + 4].try_into().unwrap()) as usize;
         let ts = i64::from_le_bytes(data[i + 4..i + 12].try_into().unwrap());
-        let Some(venue) = Venue::from_code(data[i + 12]) else { break };
-        if i + 13 + len > data.len() {
+        let code = data[i + 12];
+        let (venue, payload_start) = if code == VENUE_EXT_CODE {
+            if i + 15 > data.len() {
+                break;
+            }
+            let vlen = u16::from_le_bytes(data[i + 13..i + 15].try_into().unwrap()) as usize;
+            let vstart = i + 15;
+            if vstart + vlen > data.len() {
+                break;
+            }
+            let vstr = String::from_utf8_lossy(&data[vstart..vstart + vlen]).into_owned();
+            (VenueId::new(vstr), vstart + vlen)
+        } else {
+            let Some(v) = Venue::from_code(code) else { break };
+            (VenueId::from(v), i + 13)
+        };
+        if payload_start + len > data.len() {
             break;
         }
-        out.push(FrameRec { ts_ms: ts, venue, text: String::from_utf8_lossy(&data[i + 13..i + 13 + len]).into_owned() });
-        i += 13 + len;
+        out.push(FrameRecV2 { ts_ms: ts, venue, text: String::from_utf8_lossy(&data[payload_start..payload_start + len]).into_owned() });
+        i = payload_start + len;
     }
     Ok(out)
+}
+
+/// 读取一个录制文件的全部帧（v1 兼容入口：过滤并转换为 `Venue`）。
+pub fn read_frames(path: &Path) -> Result<Vec<FrameRec>> {
+    let v2 = read_frames_v2(path)?;
+    Ok(v2.into_iter().filter_map(|f| Some(FrameRec { ts_ms: f.ts_ms, venue: f.venue.to_legacy()?, text: f.text })).collect())
 }
 
 #[cfg(test)]

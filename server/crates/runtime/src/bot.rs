@@ -14,7 +14,7 @@
 
 use crate::health::{self, BotHealth};
 use crate::hub::{Hub, Subscription};
-use crate::live::{clamp_params, clamp_risk, LaneAttach, LiveAttach, LiveLimits, LiveStatus};
+use crate::live::{clamp_params, clamp_risk, LaneAttach, LiveAttach, LiveLimits, LiveStatus, StreamHealth};
 use crate::monitor::{bar_row, estimator_hash, PairSnapshot};
 use crate::pairs::BuiltPair;
 use crate::persist::Persist;
@@ -54,6 +54,9 @@ pub struct PaperCfg {
     pub init_equity_usd: f64,
     pub hl_latency_ms: i64,
     pub lighter_latency_ms: i64,
+    /// 按交易所 id 指定的模拟延迟（毫秒）；存在时优先于旧版字段
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub latencies_ms: std::collections::BTreeMap<String, i64>,
     pub jitter_ms: i64,
     /// 保守成交：只能吃到显示数量的这一比例
     pub depth_haircut: f64,
@@ -63,15 +66,17 @@ pub struct PaperCfg {
 impl Default for PaperCfg {
     fn default() -> Self {
         let d = SimConfig::default();
-        Self { init_equity_usd: d.init_equity_usd, hl_latency_ms: d.hl_latency_ms, lighter_latency_ms: d.lighter_latency_ms, jitter_ms: d.jitter_ms, depth_haircut: d.depth_haircut, seed: d.seed }
+        Self { init_equity_usd: d.init_equity_usd, hl_latency_ms: d.hl_latency_ms, lighter_latency_ms: d.lighter_latency_ms, latencies_ms: std::collections::BTreeMap::new(), jitter_ms: d.jitter_ms, depth_haircut: d.depth_haircut, seed: d.seed }
     }
 }
 
 impl PaperCfg {
     pub fn validate(&self) -> Result<(), String> {
+        let map_ok = self.latencies_ms.values().all(|v| (0..=10_000).contains(v));
         let ok = (100.0..=10_000_000.0).contains(&self.init_equity_usd)
             && (0..=10_000).contains(&self.hl_latency_ms)
             && (0..=10_000).contains(&self.lighter_latency_ms)
+            && map_ok
             && (0..=5_000).contains(&self.jitter_ms)
             && (0.05..=1.0).contains(&self.depth_haircut);
         if ok {
@@ -81,10 +86,13 @@ impl PaperCfg {
         }
     }
     fn sim(&self) -> SimConfig {
+        let hl_lat = self.latencies_ms.get("hyperliquid").copied().unwrap_or(self.hl_latency_ms);
+        let lt_lat = self.latencies_ms.get("lighter").copied().unwrap_or(self.lighter_latency_ms);
         SimConfig {
             seed: self.seed,
-            hl_latency_ms: self.hl_latency_ms,
-            lighter_latency_ms: self.lighter_latency_ms,
+            hl_latency_ms: hl_lat,
+            lighter_latency_ms: lt_lat,
+            latencies_ms: self.latencies_ms.clone(),
             jitter_ms: self.jitter_ms,
             depth_haircut: self.depth_haircut,
             init_equity_usd: self.init_equity_usd,
@@ -119,6 +127,10 @@ pub struct BotSpec {
     pub calendar: Calendar,
     /// 实盘接入件（`None` = 纸面）。Bot 启动时被取走
     pub live: Option<LiveAttach>,
+    /// 本 Bot 涉及的交易所 id 集合（供按交易所作用域 kill 匹配）
+    pub venues: Vec<String>,
+    /// 本 Bot 绑定的实盘账户 id 集合（供按账户作用域 kill 匹配）
+    pub accounts: Vec<i64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -177,12 +189,16 @@ pub struct Bot {
     pub strategy_id: i64,
     /// 实盘 Bot（用真钱）还是纸面 Bot（模拟）
     pub live: bool,
+    pub venues: Vec<String>,
+    pub accounts: Vec<i64>,
 }
 
 impl Bot {
     pub fn spawn(hub: &Hub, mut spec: BotSpec, persist: Persist) -> Bot {
         let live = spec.live.take();
         let is_live = live.is_some();
+        let venues = spec.venues.clone();
+        let accounts = spec.accounts.clone();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let initial = Arc::new(BotSnapshot {
             bot_id: spec.bot_id,
@@ -213,7 +229,7 @@ impl Bot {
         let bot_id = spec.bot_id;
         let inner = tokio::spawn(run(spec, live, sub, persist.clone(), cmd_rx, snap_tx.clone()));
         let task = tokio::spawn(supervise(inner, snap_tx, persist, bot_id, is_live));
-        Bot { cmd: cmd_tx, snap: snap_rx, task, pair_ids, strategy_id, live: is_live }
+        Bot { cmd: cmd_tx, snap: snap_rx, task, pair_ids, strategy_id, live: is_live, venues, accounts }
     }
 
     pub fn snapshot(&self) -> Arc<BotSnapshot> {
@@ -448,12 +464,20 @@ fn lots_key(r: &Runner) -> u64 {
 }
 
 fn live_status(l: &Option<LiveRun>) -> Option<LiveStatus> {
-    l.as_ref().map(|l| LiveStatus {
-        clamps: l.clamps.clone(),
-        lighter_stream_up: l.health.lighter_stream_up.load(std::sync::atomic::Ordering::Relaxed),
-        hl_stream_up: l.health.hl_stream_up.load(std::sync::atomic::Ordering::Relaxed),
-        startup_issues: l.issues.clone(),
-        auto_pause: l.auto_pause.clone(),
+    l.as_ref().map(|l| {
+        let hl_up = l.health.hl_stream_up.load(std::sync::atomic::Ordering::Relaxed);
+        let lt_up = l.health.lighter_stream_up.load(std::sync::atomic::Ordering::Relaxed);
+        LiveStatus {
+            clamps: l.clamps.clone(),
+            lighter_stream_up: lt_up,
+            hl_stream_up: hl_up,
+            streams: vec![
+                StreamHealth { venue: "hyperliquid".into(), required: false, up: hl_up },
+                StreamHealth { venue: "lighter".into(), required: true, up: lt_up },
+            ],
+            startup_issues: l.issues.clone(),
+            auto_pause: l.auto_pause.clone(),
+        }
     })
 }
 

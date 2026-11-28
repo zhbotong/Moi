@@ -1,14 +1,16 @@
 import { useNavigate } from 'react-router-dom';
 import { fmtPnl, fmtUsd, pnlClass } from '../../lib/format';
+import { useVenues } from '../../lib/venues';
 import { Button } from '../../ui/Button';
 import { Term } from '../../ui/Term';
 import { Badge, Card, Empty } from '../../ui/misc';
 import { StatusBadge } from '../bots/status';
-import type { Bot } from '../bots/types';
+import { botVenues, type Bot } from '../bots/types';
 
 /** 所有 Bot 一览。点一行直接打开那个 Bot 的详情 */
 export function BotsCard({ bots }: { bots: Bot[] }) {
   const navigate = useNavigate();
+  const { venueShort } = useVenues();
   const open = (id: number) => navigate(`/bots?bot=${id}`);
   return (
     <Card
@@ -48,6 +50,7 @@ export function BotsCard({ bots }: { bots: Bot[] }) {
               {bots.map((b) => {
                 const s = b.summary;
                 const on = b.state === 'running';
+                const [va, vb] = botVenues(b);
                 return (
                   <tr key={b.id} className="is-clickable" onClick={() => open(b.id)}>
                     <td>
@@ -55,6 +58,9 @@ export function BotsCard({ bots }: { bots: Bot[] }) {
                         {b.name}
                       </button>{' '}
                       <Badge tone={b.mode === 'live' ? 'bad' : 'neutral'}>{b.mode === 'live' ? '实盘' : '纸面'}</Badge>
+                      <div className="mk-sub muted">
+                        {venueShort(va)} ↔ {venueShort(vb)}
+                      </div>
                     </td>
                     <td>
                       <StatusBadge b={b} withReason />

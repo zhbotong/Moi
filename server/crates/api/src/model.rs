@@ -62,26 +62,44 @@ struct LtParamsIn {
     chain_id: Option<u32>,
 }
 
-/// 请求里的机密。释放时清零。
+/// 请求里的机密。释放时清零。同时支持通用 `slots` 映射与旧版 `agent_key` / `api_keys`。
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct SecretsIn {
-    /// Hyperliquid agent 私钥
+    /// 通用槽位映射：如 `{"agent": "0x..."}`、`{"api:4": "..."}`、`{"api_key": "...", "api_secret": "..."}`
+    #[serde(default)]
+    pub slots: BTreeMap<String, String>,
+    /// Hyperliquid agent 私钥（兼容旧前端）
     #[serde(default)]
     pub agent_key: Option<String>,
-    /// Lighter：API key 下标（字符串）→ 私钥
+    /// Lighter：API key 下标（字符串）→ 私钥（兼容旧前端）
     #[serde(default)]
     pub api_keys: BTreeMap<String, String>,
 }
 
 impl SecretsIn {
     pub fn is_empty(&self) -> bool {
-        self.agent_key.is_none() && self.api_keys.is_empty()
+        self.slots.is_empty() && self.agent_key.is_none() && self.api_keys.is_empty()
+    }
+
+    /// 合并通用 `slots` 与旧字段为统一的 `slot -> plaintext` 映射。
+    pub fn to_slot_map(&self) -> BTreeMap<String, String> {
+        let mut out = self.slots.clone();
+        if let Some(k) = &self.agent_key {
+            out.entry("agent".into()).or_insert_with(|| k.clone());
+        }
+        for (idx, v) in &self.api_keys {
+            out.entry(format!("api:{idx}")).or_insert_with(|| v.clone());
+        }
+        out
     }
 }
 
 impl Drop for SecretsIn {
     fn drop(&mut self) {
+        for v in self.slots.values_mut() {
+            v.zeroize();
+        }
         if let Some(k) = self.agent_key.as_mut() {
             k.zeroize();
         }
@@ -282,23 +300,20 @@ pub struct AccountView {
     pub updated_at: i64,
 }
 
-pub fn view(row: &AccountRow) -> AccountView {
-    let ex = Exchange::parse(&row.exchange);
+pub fn view_with(registry: &moi_venue_api::VenueRegistry, row: &AccountRow) -> AccountView {
     let params: Value = serde_json::from_str(&row.params_json).unwrap_or(Value::Null);
-    let resolved_chain_id = match ex {
-        Some(Exchange::Lighter) => {
-            let explicit = params.get("chain_id").and_then(|c| c.as_u64()).map(|c| c as u32);
-            exchanges::resolve_chain_id(&row.network, explicit).ok()
-        }
-        _ => None,
-    };
+    let resolved_rest = registry.resolve_rest(&row.exchange, &row.network, row.rest_url.as_deref()).ok();
+    let resolved_chain_id = registry.get(&row.exchange).and_then(|p| {
+        let explicit = params.get("chain_id").and_then(|c| c.as_u64()).map(|c| c as u32);
+        explicit.or_else(|| p.descriptor().networks.into_iter().find(|n| n.id == row.network).and_then(|n| n.chain_id))
+    });
     AccountView {
         id: row.id,
         exchange: row.exchange.clone(),
         label: row.label.clone(),
         network: row.network.clone(),
         rest_url: row.rest_url.clone(),
-        resolved_rest: ex.and_then(|e| exchanges::resolve_rest(e, &row.network, row.rest_url.as_deref()).ok()),
+        resolved_rest,
         resolved_chain_id,
         enabled: row.enabled,
         notes: row.notes.clone(),
@@ -308,6 +323,11 @@ pub fn view(row: &AccountRow) -> AccountView {
         created_at: row.created_at,
         updated_at: row.updated_at,
     }
+}
+
+pub fn view(row: &AccountRow) -> AccountView {
+    let reg = crate::default_registry(std::sync::Arc::new(crate::NoSigner));
+    view_with(&reg, row)
 }
 
 #[cfg(test)]

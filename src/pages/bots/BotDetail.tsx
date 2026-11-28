@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LineChart } from '../../charts/LineChart';
+import { PairLabel } from '../../components/VenueBadge';
 import { api, errorMessage } from '../../lib/api';
 import { fmt, fmtBp, fmtPnl, fmtTime, fmtUsd, pnlClass } from '../../lib/format';
 import { usePolling } from '../../lib/usePolling';
+import { useVenues } from '../../lib/venues';
 import { Button } from '../../ui/Button';
 import { Drawer } from '../../ui/Modal';
 import { StaleBanner } from '../../ui/StaleBanner';
@@ -17,7 +19,7 @@ import { SignalsGrid } from '../strategies/SignalsTable';
 import { SESSION_KIND_LABEL, type PairSignal } from '../strategies/types';
 import type { BotActions } from './BotsTable';
 import { CLOSE_REASON, EVENT_KIND_LABEL, StatusBadge, botHealth, closedText, describeEvent } from './status';
-import { ALGO_LABEL, FIRST_LEG_LABEL, STOP_WAIT_SECS, type Bot, type BotEvent, type BotSnapshot, type Pnl } from './types';
+import { ALGO_LABEL, STOP_WAIT_SECS, botVenues, firstLegLabel, liveStreams, type Bot, type BotEvent, type BotSnapshot, type Pnl } from './types';
 
 type Tab = 'overview' | 'signals' | 'lots' | 'events' | 'pnl' | 'config';
 
@@ -100,24 +102,27 @@ function HealthNote({ bot }: { bot: Bot }) {
   );
 }
 
-/** 实盘网关的健康：Lighter 私有流（下单结果只来自它）、Hyperliquid 私有流。这是实盘能不能安全交易的前提，放在总览里而不是配置页 */
+/** 实盘网关的健康：各交易所私有流状态。 */
 function LiveChips({ bot }: { bot: Bot }) {
+  const { venueName } = useVenues();
   const st = bot.live?.status;
   if (bot.mode !== 'live' || !st) return null;
+  const streams = liveStreams(st, botVenues(bot));
   return (
     <div className="bd-chips" aria-label="实盘网关状态">
-      <Badge tone={st.lighter_stream_up ? 'good' : 'bad'} dot>
-        Lighter 私有流 {st.lighter_stream_up ? '已连上' : '断开'}
-      </Badge>
-      <Badge tone={st.hl_stream_up ? 'good' : 'neutral'} dot>
-        Hyperliquid 私有流 {st.hl_stream_up ? '已连上' : '未连接'}
-      </Badge>
+      {streams.map((s) => (
+        <Badge key={s.venue} tone={s.up ? 'good' : s.required ? 'bad' : 'neutral'} dot>
+          {venueName(s.venue)} 私有流 {s.up ? '已连上' : s.required ? '断开' : '未连接'}
+        </Badge>
+      ))}
       {st.startup_issues.length > 0 && <Badge tone="bad">启动对账有 {st.startup_issues.length} 个问题</Badge>}
     </div>
   );
 }
 
 function Overview({ bot, snap, onUnfreeze }: { bot: Bot; snap: BotSnapshot | null; onUnfreeze: (marketPairId: number, symbol: string) => void }) {
+  const { venueName } = useVenues();
+  const [va, vb] = botVenues(bot);
   const t = snap?.trading;
   // 首帧还没拿到快照：运行中的 Bot 显示骨架，别闪一下“Bot 没有在运行”
   if (!snap && bot.state === 'running')
@@ -137,6 +142,8 @@ function Overview({ bot, snap, onUnfreeze }: { bot: Bot; snap: BotSnapshot | nul
       </Card>
     );
   const lane = t.lanes[0];
+  const nameA = venueName(lane?.venue_a ?? va);
+  const nameB = venueName(lane?.venue_b ?? vb);
   return (
     <div className="bd-stack">
       <HealthNote bot={bot} />
@@ -175,8 +182,8 @@ function Overview({ bot, snap, onUnfreeze }: { bot: Bot; snap: BotSnapshot | nul
             <thead>
               <tr>
                 <th>品种</th>
-                <th className="num">Hyperliquid</th>
-                <th className="num">Lighter</th>
+                <th className="num">{nameA}</th>
+                <th className="num">{nameB}</th>
                 <th className="num">净敞口</th>
                 <th>状态</th>
                 <th aria-label="操作" />
@@ -188,8 +195,8 @@ function Overview({ bot, snap, onUnfreeze }: { bot: Bot; snap: BotSnapshot | nul
                 return (
                   <tr key={`${p.lane}-${p.pair}`}>
                     <td>{p.symbol}</td>
-                    <td className="num">{fmt(p.hl, 4)}</td>
-                    <td className="num">{fmt(p.lighter, 4)}</td>
+                    <td className="num">{fmt(p.qty_a ?? p.hl, 4)}</td>
+                    <td className="num">{fmt(p.qty_b ?? p.lighter, 4)}</td>
                     <td className={`num ${Math.abs(p.net) > 1e-9 ? 'down' : ''}`}>{fmt(p.net, 4)}</td>
                     <td>{p.frozen ? <Badge tone="bad">已冻结</Badge> : <Badge tone="neutral">正常</Badge>}</td>
                     <td className="c-act">
@@ -209,16 +216,20 @@ function Overview({ bot, snap, onUnfreeze }: { bot: Bot; snap: BotSnapshot | nul
       {lane && (
         <Card title={bot.mode === 'live' ? '账户权益与保证金（交易所）' : '模拟账户的保证金'}>
           <dl className="kv bd-kv">
-            <dt>Hyperliquid 权益 / 已用</dt>
+            <dt>{nameA} 权益 / 已用</dt>
             <dd className="mono-sm">
               {fmtUsd(lane.margin_a.equity_usd, 0)} / {fmtUsd(lane.margin_a.margin_used_usd, 0)}
             </dd>
-            <dt>Lighter 权益 / 已用</dt>
+            <dt>{nameB} 权益 / 已用</dt>
             <dd className="mono-sm">
               {fmtUsd(lane.margin_b.equity_usd, 0)} / {fmtUsd(lane.margin_b.margin_used_usd, 0)}
             </dd>
-            <dt>Lighter 费率档</dt>
-            <dd className="mono-sm">{lane.tier}</dd>
+            {lane.tier && (
+              <>
+                <dt>{nameB} 费率档</dt>
+                <dd className="mono-sm">{lane.tier}</dd>
+              </>
+            )}
           </dl>
         </Card>
       )}
@@ -232,7 +243,11 @@ function Overview({ bot, snap, onUnfreeze }: { bot: Bot; snap: BotSnapshot | nul
 
 // ───────────── 持仓 lot
 
-function Lots({ snap }: { snap: BotSnapshot | null }) {
+function Lots({ bot, snap }: { bot: Bot; snap: BotSnapshot | null }) {
+  const { venueShort } = useVenues();
+  const [va, vb] = botVenues(bot);
+  const shortA = venueShort(va);
+  const shortB = venueShort(vb);
   const lots = snap?.trading?.lots ?? [];
   if (lots.length === 0) return <Card><Empty icon="layers" title="当前没有持仓" description="Bot 开仓后，每一层的 lot 会列在这里，带着实时的盈亏和止损线。" /></Card>;
   return (
@@ -258,7 +273,7 @@ function Lots({ snap }: { snap: BotSnapshot | null }) {
                 <td>
                   {l.symbol} {l.closing && <Badge tone="warn">平仓中</Badge>}
                 </td>
-                <td className="muted">{l.dir === '+' ? '卖 HL 买 Lighter' : '买 HL 卖 Lighter'}</td>
+                <td className="muted">{l.dir === '+' ? `卖 ${shortA} 买 ${shortB}` : `买 ${shortA} 卖 ${shortB}`}</td>
                 <td className="num">{l.layer + 1}</td>
                 <td className="num">{fmt(l.qty, 4)}</td>
                 <td className="num muted">{l.age_s < 120 ? `${l.age_s}秒` : `${Math.round(l.age_s / 60)}分钟`}</td>
@@ -286,6 +301,9 @@ const FILTERS: Record<EventFilter, (e: BotEvent) => boolean> = {
 };
 
 function Events({ bot, snapshotPairs, active, highlight }: { bot: Bot; snapshotPairs: PairSignal[]; active: boolean; /** 从告警点过来：高亮这一条并滚到它那里 */ highlight?: number | null }) {
+  const { venueShort } = useVenues();
+  const [va, vb] = botVenues(bot);
+  const legs: [string, string] = [venueShort(va), venueShort(vb)];
   const [events, setEvents] = useState<BotEvent[]>([]);
   const [filter, setFilter] = useState<EventFilter>('all');
   const [error, setError] = useState<string | null>(null);
@@ -350,7 +368,7 @@ function Events({ bot, snapshotPairs, active, highlight }: { bot: Bot; snapshotP
             >
               <span className="ev-time muted mono-sm">{fmtTime(e.ts)}</span>
               <Badge tone={e.level === 'alert' ? 'bad' : e.level === 'warn' ? 'warn' : 'neutral'}>{EVENT_KIND_LABEL[e.kind] ?? e.kind}</Badge>
-              <span className="ev-text">{describeEvent(e, symbolOf)}</span>
+              <span className="ev-text">{describeEvent(e, symbolOf, legs)}</span>
             </li>
           ))}
         </ul>
@@ -416,7 +434,14 @@ function PnlTab({ bot, symbols, active }: { bot: Bot; symbols: string[]; active:
 // ───────────── 配置
 
 function Config({ bot, onEdit, onRefresh }: { bot: Bot; onEdit: (b: Bot) => void; onRefresh: () => Promise<void> | void }) {
+  const { venueName, venueShort } = useVenues();
+  const [va, vb] = botVenues(bot);
   const p = bot.paper;
+  const latSummary = p.latencies_ms
+    ? Object.entries(p.latencies_ms)
+        .map(([v, ms]) => `${venueShort(v)} ${ms}`)
+        .join(' / ')
+    : `${venueShort(va)} ${p.hl_latency_ms} / ${venueShort(vb)} ${p.lighter_latency_ms}`;
   return (
     <div className="bd-stack">
       <Card title="配置" extra={<Button size="sm" icon="pencil" disabled={bot.state === 'running'} onClick={() => onEdit(bot)}>{bot.state === 'running' ? '停止后才能编辑' : '编辑'}</Button>}>
@@ -435,13 +460,17 @@ function Config({ bot, onEdit, onRefresh }: { bot: Bot; onEdit: (b: Bot) => void
           <dt>下单算法</dt>
           <dd>{ALGO_LABEL[bot.algo]}</dd>
           <dt>先打哪一腿</dt>
-          <dd>{FIRST_LEG_LABEL[bot.first_leg]}</dd>
+          <dd>{firstLegLabel(bot.first_leg, venueName(va), venueName(vb))}</dd>
           <dt>匹配对</dt>
           <dd>
             <ul className="bd-pairs">
               {bot.pairs.map((x) => (
                 <li key={x.market_pair_id}>
-                  <b>{x.symbol}</b> <span className="muted">{x.hl_symbol} ↔ {x.lt_symbol}</span> <Badge tone="neutral">{SESSION_KIND_LABEL[x.session_kind]}</Badge> {!x.enabled && <Badge tone="warn">只看信号</Badge>}
+                  <b>{x.symbol}</b>{' '}
+                  <span className="muted">
+                    <PairLabel legA={{ venue: x.leg_a_venue ?? va, symbol: x.leg_a_symbol ?? x.hl_symbol }} legB={{ venue: x.leg_b_venue ?? vb, symbol: x.leg_b_symbol ?? x.lt_symbol }} compact />
+                  </span>{' '}
+                  <Badge tone="neutral">{SESSION_KIND_LABEL[x.session_kind]}</Badge> {!x.enabled && <Badge tone="warn">只看信号</Badge>}
                 </li>
               ))}
             </ul>
@@ -462,9 +491,9 @@ function Config({ bot, onEdit, onRefresh }: { bot: Bot; onEdit: (b: Bot) => void
         <dl className="kv bd-kv">
           <dt>初始权益（两边各）</dt>
           <dd className="mono-sm">{fmtUsd(p.init_equity_usd, 0)}</dd>
-          <dt>延迟（HL / Lighter / 抖动）</dt>
+          <dt>延迟（各所 / 抖动）</dt>
           <dd className="mono-sm">
-            {p.hl_latency_ms} / {p.lighter_latency_ms} / ±{p.jitter_ms} 毫秒
+            {latSummary} / ±{p.jitter_ms} 毫秒
           </dd>
           <dt>吃单比例</dt>
           <dd className="mono-sm">{p.depth_haircut}</dd>
@@ -566,7 +595,7 @@ export function BotDetail({ bot, focus = null, staleSince = null, open, onClose,
                   <SignalsGrid pairs={pairs} onOpen={(p) => setOpenPair(p.market_pair_id)} />
                 </Card>
               ))}
-            {tab === 'lots' && <Lots snap={snap} />}
+            {tab === 'lots' && <Lots bot={b} snap={snap} />}
             {tab === 'events' && <Events bot={b} snapshotPairs={pairs} active={open && tab === 'events'} highlight={focus?.tab === 'events' ? focus.event : null} />}
             {tab === 'pnl' && <PnlTab bot={b} symbols={b.pairs.map((p) => p.symbol)} active={open && tab === 'pnl'} />}
             {tab === 'config' && <Config bot={b} onEdit={onEdit} onRefresh={onRefresh} />}

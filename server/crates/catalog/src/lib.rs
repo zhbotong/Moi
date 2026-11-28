@@ -8,6 +8,7 @@
 
 use anyhow::{anyhow, Result};
 use moi_store::{MarketView, NewMarket, PairView, SourceRow};
+use moi_venue_api::{VenueMarket, VenueRegistry};
 use moi_venue_hl::HlMarketInfo;
 use moi_venue_lighter::LtMarketDetail;
 use serde::Serialize;
@@ -69,6 +70,17 @@ pub fn choose_prices(live_hl: Option<f64>, live_lt: Option<f64>, hl: &MarketView
         Some(DeviationCheck { dev_bp: deviation_bp(a, b)?, basis, hl_px: a, lt_px: b })
     };
     pick(live_hl, live_lt, "mid").or_else(|| pick(hl.mark_px, lt.mark_px, "mark"))
+}
+
+async fn fetch_mid_one(registry: &VenueRegistry, http: &reqwest::Client, m: &MarketView, t: Duration) -> Option<f64> {
+    let plugin = registry.get(&m.exchange)?;
+    tokio::time::timeout(t, plugin.fetch_mid(http, &m.rest_url, &m.ext_id, &m.symbol)).await.ok().and_then(|r| r.ok())
+}
+
+/// 通过插件注册表实时取两腿的中间价（各 8 秒超时，失败为 None）。
+pub async fn live_mids_via(registry: &VenueRegistry, http: &reqwest::Client, leg_a: &MarketView, leg_b: &MarketView) -> (Option<f64>, Option<f64>) {
+    let t = Duration::from_secs(8);
+    tokio::join!(fetch_mid_one(registry, http, leg_a, t), fetch_mid_one(registry, http, leg_b, t))
 }
 
 /// 实时取两边的中间价（各 8 秒超时，失败为 None）。HL 用 `l2Book`，Lighter 用 `orderBookOrders`。
@@ -203,18 +215,28 @@ fn market_problem(side: &str, m: &MarketView) -> Option<String> {
     }
 }
 
+fn venue_display_name(exchange: &str) -> &str {
+    match exchange {
+        "hyperliquid" => "Hyperliquid",
+        "lighter" => "Lighter",
+        other => other,
+    }
+}
+
 /// 一对的健康状态：两边任何一个不可交易 → `bad`；价差超阈值、数据源停用 / 太久没同步 → `warn`。
 pub fn health(p: &PairView, now_ms: i64, cfg: &HealthCfg) -> Health {
     let mut bad = Vec::new();
     let mut warn = Vec::new();
-    bad.extend(market_problem("Hyperliquid", &p.hl));
-    bad.extend(market_problem("Lighter", &p.lt));
+    let name_a = venue_display_name(&p.hl.exchange);
+    let name_b = venue_display_name(&p.lt.exchange);
+    bad.extend(market_problem(name_a, &p.hl));
+    bad.extend(market_problem(name_b, &p.lt));
     if let Some(d) = current_deviation_bp(&p.hl, &p.lt) {
         if d.abs() > cfg.deviation_bp {
             warn.push(format!("两边标记价相差 {:.0}bp，超过 {:.0}bp 阈值", d.abs(), cfg.deviation_bp));
         }
     }
-    for (side, m) in [("Hyperliquid", &p.hl), ("Lighter", &p.lt)] {
+    for (side, m) in [(name_a, &p.hl), (name_b, &p.lt)] {
         if !m.source_enabled {
             warn.push(format!("{side} 数据源已停用，价格不再更新"));
         } else {
@@ -284,7 +306,35 @@ fn map_lt(m: &LtMarketDetail) -> NewMarket {
     }
 }
 
-/// 抓一个数据源的全部永续市场（只读、公开接口）
+fn map_venue_market(m: VenueMarket) -> NewMarket {
+    let base = normalize_base(&m.symbol);
+    NewMarket {
+        ext_id: m.ext_id,
+        symbol: m.symbol,
+        base,
+        status: m.status,
+        size_decimals: m.size_decimals,
+        price_decimals: m.price_decimals,
+        min_base: m.min_base,
+        min_quote: m.min_quote,
+        max_leverage: m.max_leverage,
+        mark_px: m.mark_px,
+        index_px: m.index_px,
+        funding_bp_h: m.funding_bp_h,
+        open_interest: m.open_interest,
+        day_ntl_vlm: m.day_ntl_vlm,
+        extra_json: m.extra_json,
+    }
+}
+
+/// 通过插件注册表抓一个数据源的全部永续市场（只读、公开接口）
+pub async fn fetch_source_via(registry: &VenueRegistry, http: &reqwest::Client, s: &SourceRow) -> Result<Vec<NewMarket>> {
+    let plugin = registry.get(&s.exchange).ok_or_else(|| anyhow!("不支持的交易所 {}", s.exchange))?;
+    let markets = plugin.fetch_markets(http, &s.rest_url, &s.dex).await?;
+    Ok(markets.into_iter().map(map_venue_market).collect())
+}
+
+/// 抓一个数据源的全部永续市场（只读、公开接口，兼容无注册表调用方）
 pub async fn fetch_source(http: &reqwest::Client, s: &SourceRow) -> Result<Vec<NewMarket>> {
     match s.exchange.as_str() {
         "hyperliquid" => {

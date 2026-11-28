@@ -4,6 +4,7 @@
 //! 每个 `l2Book` 都是整本快照，不需要增量逻辑。
 
 pub mod exchange;
+pub mod plugin;
 pub mod sign;
 pub mod wire;
 

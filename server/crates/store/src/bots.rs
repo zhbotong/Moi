@@ -16,6 +16,27 @@ use serde::Serialize;
 
 pub(crate) const SCHEMA_V9: &str = "ALTER TABLE bots ADD COLUMN sizing_json TEXT NOT NULL DEFAULT '';";
 
+/// 迁移 v13：按作用域（venue / account / bot）的精细 kill 开关。
+pub(crate) const SCHEMA_V13: &str = "
+CREATE TABLE risk_kill_scopes (
+  scope_type TEXT NOT NULL CHECK (scope_type IN ('venue','account','bot')),
+  scope_id   TEXT NOT NULL,
+  kill_level INTEGER NOT NULL,
+  reason     TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (scope_type, scope_id)
+);
+";
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct KillScopeRow {
+    pub scope_type: String,
+    pub scope_id: String,
+    pub kill_level: i64,
+    pub reason: String,
+    pub updated_at: i64,
+}
+
 pub(crate) const SCHEMA_V4: &str = "
 CREATE TABLE bots (
   id                     INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -473,6 +494,38 @@ impl Store {
             return Err(StoreError::NotFound);
         }
         Ok(())
+    }
+
+    pub fn set_kill_scope(&self, scope_type: &str, scope_id: &str, level: i64, reason: &str, now_ms: i64) -> Result<()> {
+        let lvl = level.clamp(0, 4);
+        if lvl == 0 {
+            self.conn.execute("DELETE FROM risk_kill_scopes WHERE scope_type=?1 AND scope_id=?2", params![scope_type, scope_id])?;
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO risk_kill_scopes (scope_type, scope_id, kill_level, reason, updated_at) VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(scope_type, scope_id) DO UPDATE SET kill_level=?3, reason=?4, updated_at=?5",
+            params![scope_type, scope_id, lvl, reason, now_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_kill_scope(&self, scope_type: &str, scope_id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM risk_kill_scopes WHERE scope_type=?1 AND scope_id=?2", params![scope_type, scope_id])?;
+        Ok(())
+    }
+
+    pub fn clear_all_kill_scopes(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM risk_kill_scopes", [])?;
+        Ok(())
+    }
+
+    pub fn list_kill_scopes(&self) -> Result<Vec<KillScopeRow>> {
+        let mut st = self.conn.prepare("SELECT scope_type, scope_id, kill_level, reason, updated_at FROM risk_kill_scopes WHERE kill_level > 0 ORDER BY scope_type, scope_id")?;
+        let rows = st
+            .query_map([], |r| Ok(KillScopeRow { scope_type: r.get(0)?, scope_id: r.get(1)?, kill_level: r.get(2)?, reason: r.get(3)?, updated_at: r.get(4)? }))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     pub fn risk_history(&self, limit: usize) -> Result<Vec<RiskHistoryRow>> {

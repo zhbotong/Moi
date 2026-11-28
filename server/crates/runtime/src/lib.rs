@@ -24,7 +24,7 @@ pub mod recording;
 pub use backtest::{BacktestConfig, BacktestRequest, BtPair};
 pub use bot::{Bot, BotCmd, BotSnapshot, PaperCfg, StopOutcome};
 pub use health::{BotHealth, PairIssue};
-pub use live::{LaneAttach, LiveAttach, LiveLimits, LiveStatus};
+pub use live::{LaneAttach, LiveAttach, LiveLimits, LiveStatus, StreamHealth};
 pub use hub::{FeedHealth, FeedKey, Hub, PairSub, RawFactory, Subscription};
 pub use monitor::{Monitor, MonitorSnapshot, MonitorSpec, PairSnapshot};
 pub use pairs::{build_pair, default_session_kind, BuiltPair};
@@ -38,7 +38,7 @@ use moi_store::NewBotEvent;
 use moi_strategy::{Calendar, SessionKind};
 use moi_trader::hotparams::ParamSet;
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -47,8 +47,29 @@ use std::time::Duration;
 pub struct RiskState {
     pub limits: RiskLimits,
     pub version: i64,
-    /// 0 = 没有 kill；1–4 = kill 等级
+    /// 0 = 没有 kill；1–4 = 全局 kill 等级
     pub kill_level: u8,
+    /// 按交易所作用域的 kill 等级（仅存 > 0 的）
+    pub venue_kills: BTreeMap<String, u8>,
+    /// 按账户作用域的 kill 等级（仅存 > 0 的）
+    pub account_kills: BTreeMap<i64, u8>,
+}
+
+impl RiskState {
+    pub fn effective_kill(&self, venues: &[String], accounts: &[i64]) -> u8 {
+        let mut eff = self.kill_level;
+        for v in venues {
+            if let Some(&k) = self.venue_kills.get(v) {
+                eff = eff.max(k);
+            }
+        }
+        for a in accounts {
+            if let Some(&k) = self.account_kills.get(a) {
+                eff = eff.max(k);
+            }
+        }
+        eff
+    }
 }
 
 /// 自动恢复交易的默认稳定时间（秒）：连接恢复后要连续这么久都正常
@@ -162,7 +183,7 @@ impl Runtime {
             bots: Mutex::new(HashMap::new()),
             starting: Mutex::new(Default::default()),
             stopping: Mutex::new(Default::default()),
-            risk: Mutex::new(RiskState { limits: RiskLimits::default(), version: 0, kill_level: 0 }),
+            risk: Mutex::new(RiskState { limits: RiskLimits::default(), version: 0, kill_level: 0, venue_kills: BTreeMap::new(), account_kills: BTreeMap::new() }),
             recorder: Mutex::new(None),
             recording_on: std::sync::atomic::AtomicBool::new(false),
             bt_jobs: Mutex::new(HashMap::new()),
@@ -308,15 +329,46 @@ impl Runtime {
     /// 读出全局风控；第一次用时写入默认限额
     pub async fn init_risk(&self) -> Result<RiskState, String> {
         let default_json = serde_json::to_string(&RiskLimits::default()).map_err(|e| e.to_string())?;
-        let s = self.db(move |s| s.init_risk_settings(&default_json, moi_core::now_wall_ms())).await?;
+        let (s, scopes) = self.db(move |s| Ok((s.init_risk_settings(&default_json, moi_core::now_wall_ms())?, s.list_kill_scopes()?))).await?;
         let limits: RiskLimits = serde_json::from_str(&s.limits_json).map_err(|e| format!("全局风控数据损坏：{e}"))?;
-        let st = RiskState { limits, version: s.version, kill_level: s.kill_level.clamp(0, 4) as u8 };
+        let mut venue_kills = BTreeMap::new();
+        let mut account_kills = BTreeMap::new();
+        for sc in scopes {
+            let lvl = sc.kill_level.clamp(0, 4) as u8;
+            if lvl == 0 {
+                continue;
+            }
+            match sc.scope_type.as_str() {
+                "venue" => {
+                    venue_kills.insert(sc.scope_id, lvl);
+                }
+                "account" => {
+                    if let Ok(id) = sc.scope_id.parse::<i64>() {
+                        account_kills.insert(id, lvl);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let st = RiskState { limits, version: s.version, kill_level: s.kill_level.clamp(0, 4) as u8, venue_kills, account_kills };
         *self.risk.lock() = st.clone();
         Ok(st)
     }
 
     pub fn risk_state(&self) -> RiskState {
         self.risk.lock().clone()
+    }
+
+    fn fanout_effective_kills(&self) {
+        let rs = self.risk.lock().clone();
+        for b in self.bots.lock().values() {
+            let eff = rs.effective_kill(&b.venues, &b.accounts);
+            if eff == 0 {
+                b.send(BotCmd::ClearKill);
+            } else {
+                b.send(BotCmd::Kill(eff));
+            }
+        }
     }
 
     /// 限额应用成功后（数据库已写入）：更新缓存并推给所有运行中的 Bot
@@ -336,18 +388,67 @@ impl Runtime {
         let level = level.clamp(1, 4);
         self.db(move |s| s.set_kill_level(level as i64, moi_core::now_wall_ms())).await?;
         self.risk.lock().kill_level = level;
-        for b in self.bots.lock().values() {
-            b.send(BotCmd::Kill(level));
+        self.fanout_effective_kills();
+        Ok(())
+    }
+
+    /// 按作用域设置 kill：`scope` 为 `"venue"` 或 `"account"`，`target_id` 为交易所 id 或账户 id。
+    pub async fn set_kill_scope(&self, scope: &str, target_id: &str, level: u8, reason: &str) -> Result<(), String> {
+        let level = level.clamp(1, 4);
+        let (sc, tid, rsn) = (scope.to_string(), target_id.to_string(), reason.to_string());
+        self.db(move |s| s.set_kill_scope(&sc, &tid, level as i64, &rsn, moi_core::now_wall_ms())).await?;
+        {
+            let mut r = self.risk.lock();
+            match scope {
+                "venue" => {
+                    r.venue_kills.insert(target_id.to_string(), level);
+                }
+                "account" => {
+                    if let Ok(id) = target_id.parse::<i64>() {
+                        r.account_kills.insert(id, level);
+                    }
+                }
+                _ => {}
+            }
         }
+        self.fanout_effective_kills();
         Ok(())
     }
 
     pub async fn clear_kill(&self) -> Result<(), String> {
-        self.db(|s| s.set_kill_level(0, moi_core::now_wall_ms())).await?;
-        self.risk.lock().kill_level = 0;
-        for b in self.bots.lock().values() {
-            b.send(BotCmd::ClearKill);
+        self.db(|s| {
+            s.set_kill_level(0, moi_core::now_wall_ms())?;
+            s.clear_all_kill_scopes()
+        })
+        .await?;
+        {
+            let mut r = self.risk.lock();
+            r.kill_level = 0;
+            r.venue_kills.clear();
+            r.account_kills.clear();
         }
+        self.fanout_effective_kills();
+        Ok(())
+    }
+
+    pub async fn clear_kill_scope(&self, scope: &str, target_id: &str) -> Result<(), String> {
+        let (sc, tid) = (scope.to_string(), target_id.to_string());
+        self.db(move |s| s.clear_kill_scope(&sc, &tid)).await?;
+        {
+            let mut r = self.risk.lock();
+            match scope {
+                "venue" => {
+                    r.venue_kills.remove(target_id);
+                }
+                "account" => {
+                    if let Ok(id) = target_id.parse::<i64>() {
+                        r.account_kills.remove(&id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.fanout_effective_kills();
         Ok(())
     }
 
@@ -558,10 +659,16 @@ impl Runtime {
         paper.validate().map_err(BotError::Invalid)?;
 
         let mut specs = Vec::new();
+        let mut bot_venues: Vec<String> = Vec::new();
         for bp in &bot_pairs {
             let view = pairs.iter().find(|p| p.pair.id == bp.market_pair_id).ok_or_else(|| BotError::Invalid(format!("匹配对 {} 已经不存在", bp.market_pair_id)))?;
             let kind = SessionKind::parse(&bp.session_kind).unwrap_or_else(|| default_session_kind(view));
             let built = build_pair(view, kind).map_err(BotError::Invalid)?;
+            for ex in [&view.hl.exchange, &view.lt.exchange] {
+                if !bot_venues.contains(ex) {
+                    bot_venues.push(ex.clone());
+                }
+            }
             specs.push((BotPairSpec { built, enabled: bp.enabled }, view.hl.dex.clone(), view.hl.source_id, view.lt.source_id));
         }
         if !specs.iter().any(|(s, ..)| s.enabled) {
@@ -576,7 +683,7 @@ impl Runtime {
             return Err(BotError::Invalid("一个 Bot 的所有匹配对必须来自同一个 Hyperliquid 数据源（同一网络、同一个 dex）和同一个 Lighter 数据源".into()));
         }
         let first_leg = match bot.first_leg.as_str() {
-            "lighter" => FirstLeg::Lighter,
+            "lighter" | "leg_b" => FirstLeg::Lighter,
             "auto" => FirstLeg::Auto,
             _ => FirstLeg::Hyperliquid,
         };
@@ -617,6 +724,8 @@ impl Runtime {
             }
         }
         let _ = restored_lots;
+        let bot_accounts: Vec<i64> = accounts.map(|(a, b)| vec![a, b]).unwrap_or_default();
+        let eff_kill = risk.effective_kill(&bot_venues, &bot_accounts);
         let spec = BotSpec {
             bot_id: id,
             name: bot.name.clone(),
@@ -629,10 +738,12 @@ impl Runtime {
             first_leg,
             paper,
             pairs: specs.into_iter().map(|(s, ..)| s).collect(),
-            kill_level: risk.kill_level,
+            kill_level: eff_kill,
             disabled_pairs: disabled.iter().map(|d| d.market_pair_id).collect(),
             calendar: self.calendar.clone(),
             live,
+            venues: bot_venues,
+            accounts: bot_accounts,
         };
         // 认领：全有或全无
         let claim_ids: Vec<i64> = spec.pairs.iter().filter(|p| p.enabled).map(|p| p.built.market_pair_id).collect();

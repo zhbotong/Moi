@@ -4,6 +4,7 @@ import { Icon } from '../../icons';
 import { api, ApiError, errorMessage } from '../../lib/api';
 import { cn } from '../../lib/cn';
 import { fmtBp, fmtCompact, fmtPrice } from '../../lib/format';
+import { useVenues, type VenueId } from '../../lib/venues';
 import { Button } from '../../ui/Button';
 import { Field } from '../../ui/Field';
 import { Drawer } from '../../ui/Modal';
@@ -13,86 +14,126 @@ import { confirm } from '../../ui/confirm';
 import { Checkbox, Input, Segmented, Switch } from '../../ui/controls';
 import { Badge, Empty, Skeleton } from '../../ui/misc';
 import { Dev } from './PairsTable';
-import { devOver, type Market, type Pair, type Source, type Suggestion } from './types';
+import { devOver, marketSubLabel, sourceScope, sugLegA, sugLegAId, sugLegB, sugLegBId, type Market, type Pair, type Source, type Suggestion } from './types';
 
 type Mode = 'suggest' | 'manual';
-const keyOf = (s: { hl_market_id: number; lt_market_id: number }) => `${s.hl_market_id}:${s.lt_market_id}`;
-/** HL 相对 Lighter 的价差（bp）。和后端的 `deviation_bp` 同一个公式 */
-const devBp = (hl: number | null, lt: number | null) => (hl != null && lt != null && hl > 0 && lt > 0 ? 1e4 * Math.log(hl / lt) : null);
+const keyOf = (s: Suggestion) => `${sugLegAId(s)}:${sugLegBId(s)}`;
+/** 腿 A 相对腿 B 的价差（bp）。和后端 `deviation_bp` 同一个公式 */
+const devBp = (pxA: number | null, pxB: number | null) => (pxA != null && pxB != null && pxA > 0 && pxB > 0 ? 1e4 * Math.log(pxA / pxB) : null);
 
 interface Props {
   open: boolean;
   sources: Source[];
   threshold: number;
   onClose: () => void;
-  /** 创建了至少一对之后（让页面重新加载匹配对） */
   onCreated: () => void;
-  /** 没有数据源时的出路：关掉这个抽屉、切到页面的「数据源」标签 */
   onOpenSources?: () => void;
 }
 
-/** 新建匹配：「建议」批量确认同名候选，「手动」逐个配（别名、不同名的市场）。永远由用户确认；后端创建时会再实时校验价差。 */
+/**
+ * 新建跨交易所匹配（Leg A ↔ Leg B，支持任意两个不同交易所）：
+ * 「建议」批量确认同名 / 别名候选，「手动」逐个配。永远由用户确认；后端创建时会实时校验价差。
+ */
 export function MatchDrawer({ open, sources, threshold, onClose, onCreated, onOpenSources }: Props) {
   const navigate = useNavigate();
-  const ltSources = useMemo(() => sources.filter((s) => s.exchange === 'lighter'), [sources]);
-  const hlSources = useMemo(() => sources.filter((s) => s.exchange === 'hyperliquid'), [sources]);
+  const { venueName, venueShort } = useVenues();
 
+  // 当前已有数据源的交易所列表（去重，保序）
+  const activeVenues = useMemo(() => {
+    const seen: VenueId[] = [];
+    for (const s of sources) {
+      if (!seen.includes(s.exchange)) seen.push(s.exchange);
+    }
+    return seen;
+  }, [sources]);
+
+  const [venueA, setVenueA] = useState<VenueId>('');
+  const [venueB, setVenueB] = useState<VenueId>('');
   const [mode, setMode] = useState<Mode>('suggest');
-  const [ltId, setLtId] = useState<string>('');
-  const [hlIds, setHlIds] = useState<Set<number>>(new Set());
+  const [legBSourceId, setLegBSourceId] = useState<string>('');
+  const [legASourceIds, setLegASourceIds] = useState<Set<number>>(new Set());
   const [sug, setSug] = useState<Suggestion[] | null>(null);
   const [loadErr, setLoadErr] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
 
-  // 每次打开：重置选择（默认 = 第一个 Lighter 数据源 + 全部已启用的 HL 数据源）
+  const sourcesA = useMemo(() => sources.filter((s) => s.exchange === venueA), [sources, venueA]);
+  const sourcesB = useMemo(() => sources.filter((s) => s.exchange === venueB), [sources, venueB]);
+
+  const initForPair = useCallback(
+    (va: VenueId, vb: VenueId) => {
+      const sa = sources.filter((s) => s.exchange === va);
+      const sb = sources.filter((s) => s.exchange === vb);
+      setVenueA(va);
+      setVenueB(vb);
+      setLegASourceIds(new Set((sa.some((s) => s.enabled) ? sa.filter((s) => s.enabled) : sa).map((s) => s.id)));
+      setLegBSourceId(String((sb.find((s) => s.enabled) ?? sb[0])?.id ?? ''));
+    },
+    [sources],
+  );
+
+  // 每次打开：选前两个不同交易所初始化
   useEffect(() => {
     if (!open) return;
     setMode('suggest');
-    setLtId(String((ltSources.find((s) => s.enabled) ?? ltSources[0])?.id ?? ''));
-    setHlIds(new Set(hlSources.filter((s) => s.enabled).map((s) => s.id)));
+    const va = activeVenues[0] ?? '';
+    const vb = activeVenues[1] ?? '';
+    initForPair(va, vb);
     setTick((t) => t + 1);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
+  const changeVenueA = (va: VenueId) => {
+    const vb = va === venueB ? (activeVenues.find((v) => v !== va) ?? '') : venueB;
+    initForPair(va, vb);
+  };
+  const changeVenueB = (vb: VenueId) => {
+    const va = vb === venueA ? (activeVenues.find((v) => v !== vb) ?? '') : venueA;
+    initForPair(va, vb);
+  };
+
   // 加载建议
-  const hlKey = [...hlIds].sort((a, b) => a - b).join(',');
+  const aKey = [...legASourceIds].sort((a, b) => a - b).join(',');
   useEffect(() => {
-    if (!open || !ltId) {
-      setSug(ltId ? null : []);
+    if (!open || !legBSourceId) {
+      setSug(legBSourceId ? null : []);
       return;
     }
     let live = true;
     setSug(null);
     setLoadErr(null);
-    const params = new URLSearchParams({ lt_source_id: ltId });
-    if (hlKey) params.set('hl_source_ids', hlKey);
+    const params = new URLSearchParams({ leg_b_source_id: legBSourceId, lt_source_id: legBSourceId });
+    if (aKey) {
+      params.set('leg_a_source_ids', aKey);
+      params.set('hl_source_ids', aKey);
+    }
     api
       .get<{ suggestions: Suggestion[] }>(`/api/market-pairs/suggestions?${params}`)
-      .then((r) => live && setSug(hlKey ? r.suggestions : []))
+      .then((r) => live && setSug(aKey ? r.suggestions : []))
       .catch((e) => live && setLoadErr(errorMessage(e)));
     return () => {
       live = false;
     };
-  }, [open, ltId, hlKey, tick]);
+  }, [open, legBSourceId, aKey, tick]);
 
   const refresh = useCallback(() => setTick((t) => t + 1), []);
-  const toggleHl = (id: number) =>
-    setHlIds((s) => {
+  const toggleA = (id: number) =>
+    setLegASourceIds((s) => {
       const n = new Set(s);
       if (n.has(id)) n.delete(id);
       else n.add(id);
       return n;
     });
 
-  const noSources = ltSources.length === 0 || hlSources.length === 0;
+  const notEnoughVenues = activeVenues.length < 2;
+  const venueOptions = activeVenues.map((v) => ({ value: v, label: venueName(v) }));
 
   return (
-    <Drawer open={open} onClose={onClose} width={820} title="新建匹配" description="每一对都要你确认：同名不等于同一标的。创建时会实时取两边中间价，偏差超过阈值要二次确认。">
-      {noSources ? (
+    <Drawer open={open} onClose={onClose} width={840} title="新建匹配" description="每一对都要你确认：同名不等于同一标的。创建时会实时取两边中间价，偏差超过阈值要二次确认。">
+      {notEnoughVenues ? (
         <Empty
           icon="layers"
-          title="需要两边都有数据源"
-          description={`还缺 ${ltSources.length === 0 ? 'Lighter' : 'Hyperliquid'} 的数据源：到「数据源」标签追加，或先在账户管理里添加对应交易所的账户（会自动派生数据源；纸面 Bot 不需要私钥，只读账户就够）。`}
+          title="至少需要两个不同交易所的数据源"
+          description="跨交易所匹配需要两个不同交易所的市场目录。到「数据源」标签追加，或在账户管理里添加交易所账户（会自动派生数据源；纸面 Bot 不需要私钥，只读账户就够）。"
           actions={
             <>
               {onOpenSources && (
@@ -113,20 +154,30 @@ export function MatchDrawer({ open, sources, threshold, onClose, onCreated, onOp
         />
       ) : (
         <div className="match">
+          {activeVenues.length > 2 && (
+            <div className="form-row">
+              <Field label="腿 A 交易所">
+                <Select<string> aria-label="腿 A 交易所" value={venueA} onChange={changeVenueA} options={venueOptions} />
+              </Field>
+              <Field label="腿 B 交易所">
+                <Select<string> aria-label="腿 B 交易所" value={venueB} onChange={changeVenueB} options={venueOptions.filter((o) => o.value !== venueA)} />
+              </Field>
+            </div>
+          )}
           <div className="match-top">
-            <Field label="Lighter 数据源">
-              {ltSources.length === 1 ? (
-                <span className="src-fixed">{ltSources[0].label}</span>
+            <Field label={`${venueName(venueB)} 数据源（腿 B）`}>
+              {sourcesB.length === 1 ? (
+                <span className="src-fixed">{sourcesB[0].label}</span>
               ) : (
-                <Select<string> aria-label="Lighter 数据源" value={ltId} onChange={setLtId} options={ltSources.map((s) => ({ value: String(s.id), label: s.label }))} />
+                <Select<string> aria-label={`${venueName(venueB)} 数据源`} value={legBSourceId} onChange={setLegBSourceId} options={sourcesB.map((s) => ({ value: String(s.id), label: s.label }))} />
               )}
             </Field>
-            <Field label="Hyperliquid 数据源（可多选）">
+            <Field label={`${venueName(venueA)} 数据源（腿 A，可多选）`}>
               <div className="src-chips">
-                {hlSources.map((s) => (
-                  <button key={s.id} type="button" className={cn('src-chip', hlIds.has(s.id) && 'is-on')} aria-pressed={hlIds.has(s.id)} onClick={() => toggleHl(s.id)}>
-                    {hlIds.has(s.id) && <Icon name="check" size={12} />}
-                    {s.dex || '主 dex'}
+                {sourcesA.map((s) => (
+                  <button key={s.id} type="button" className={cn('src-chip', legASourceIds.has(s.id) && 'is-on')} aria-pressed={legASourceIds.has(s.id)} onClick={() => toggleA(s.id)}>
+                    {legASourceIds.has(s.id) && <Icon name="check" size={12} />}
+                    {sourceScope(s) || s.label}
                     <span className="muted">{s.market_count}</span>
                   </button>
                 ))}
@@ -144,9 +195,9 @@ export function MatchDrawer({ open, sources, threshold, onClose, onCreated, onOp
           />
           {loadErr && <p className="form-err">{loadErr}</p>}
           {mode === 'suggest' ? (
-            <SuggestPane sug={sug} threshold={threshold} onCreated={() => (onCreated(), refresh())} onDone={onClose} />
+            <SuggestPane venueA={venueA} venueB={venueB} sug={sug} threshold={threshold} onCreated={() => (onCreated(), refresh())} onDone={onClose} />
           ) : (
-            <ManualPane ltId={ltId} hlIds={hlKey} sug={sug} threshold={threshold} onCreated={() => (onCreated(), refresh())} />
+            <ManualPane venueA={venueA} venueB={venueB} venueShortA={venueShort(venueA)} venueShortB={venueShort(venueB)} legBSourceId={legBSourceId} legASourceIds={aKey} sug={sug} threshold={threshold} onCreated={() => (onCreated(), refresh())} />
           )}
         </div>
       )}
@@ -156,14 +207,28 @@ export function MatchDrawer({ open, sources, threshold, onClose, onCreated, onOp
 
 // ---------------------------------------------------------------- 建议
 
-function SuggestPane({ sug, threshold, onCreated, onDone }: { sug: Suggestion[] | null; threshold: number; onCreated: () => void; onDone: () => void }) {
+function SuggestPane({
+  venueA,
+  venueB,
+  sug,
+  threshold,
+  onCreated,
+  onDone,
+}: {
+  venueA: VenueId;
+  venueB: VenueId;
+  sug: Suggestion[] | null;
+  threshold: number;
+  onCreated: () => void;
+  onDone: () => void;
+}) {
+  const { venueName, byId } = useVenues();
   const [q, setQ] = useState('');
   const [onlyOk, setOnlyOk] = useState(false);
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [errs, setErrs] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
 
-  // 建议重新加载后，丢掉已经不存在 / 已配过的选择
   useEffect(() => {
     if (!sug) return;
     const live = new Set(sug.filter((s) => !s.already_paired).map(keyOf));
@@ -172,7 +237,11 @@ function SuggestPane({ sug, threshold, onCreated, onDone }: { sug: Suggestion[] 
 
   const rows = useMemo(() => {
     const s = q.trim().toLowerCase();
-    return (sug ?? []).filter((x) => (!onlyOk || x.price_ok === true) && (!s || `${x.lt.symbol} ${x.hl.symbol}`.toLowerCase().includes(s)));
+    return (sug ?? []).filter((x) => {
+      const a = sugLegA(x);
+      const b = sugLegB(x);
+      return (!onlyOk || x.price_ok === true) && (!s || `${b.symbol} ${a.symbol}`.toLowerCase().includes(s));
+    });
   }, [sug, q, onlyOk]);
 
   const toggle = (k: string) =>
@@ -193,7 +262,7 @@ function SuggestPane({ sug, threshold, onCreated, onDone }: { sug: Suggestion[] 
         title: `其中 ${flagged.length} 对价差超过 ${threshold}bp 或没有价格`,
         description: `${flagged
           .slice(0, 6)
-          .map((x) => `${x.hl.symbol} ↔ ${x.lt.symbol}（${x.dev_bp == null ? '无价格' : fmtBp(x.dev_bp)}）`)
+          .map((x) => `${sugLegA(x).symbol} ↔ ${sugLegB(x).symbol}（${x.dev_bp == null ? '无价格' : fmtBp(x.dev_bp)}）`)
           .join('、')}${flagged.length > 6 ? ' 等' : ''}。请确认它们真的是同一标的，否则会在套利时亏钱。`,
         confirmText: '我已确认，继续',
         danger: true,
@@ -208,8 +277,11 @@ function SuggestPane({ sug, threshold, onCreated, onDone }: { sug: Suggestion[] 
     for (const x of chosen) {
       const k = keyOf(x);
       try {
-        // 只有用户在上面确认过的"异常"行才带 confirm_deviation；正常行如果实时价差超阈值，让后端拒绝
-        await api.post('/api/market-pairs', { hl_market_id: x.hl_market_id, lt_market_id: x.lt_market_id, confirm_deviation: x.price_ok !== true });
+        await api.post('/api/market-pairs', {
+          leg_a_market_id: sugLegAId(x),
+          leg_b_market_id: sugLegBId(x),
+          confirm_deviation: x.price_ok !== true,
+        });
         created += 1;
       } catch (e) {
         if (e instanceof ApiError && e.code === 'pair_exists') skipped += 1;
@@ -242,6 +314,9 @@ function SuggestPane({ sug, threshold, onCreated, onDone }: { sug: Suggestion[] 
     return <Empty icon="search" title="没有同名 / 别名候选" description="这两边的市场里没有名字对得上的可交易市场。可以去「手动」里自己配，或者换一个 / 多选几个数据源。" />;
   }
 
+  const scopeDefaultA = byId(venueA)?.source_schema.scope_placeholder ?? '主市场';
+  const scopeDefaultB = byId(venueB)?.source_schema.scope_placeholder ?? '主市场';
+
   return (
     <div className="sug">
       <div className="sug-bar">
@@ -264,8 +339,8 @@ function SuggestPane({ sug, threshold, onCreated, onDone }: { sug: Suggestion[] 
           <thead>
             <tr>
               <th className="c-chk" aria-label="选择" />
-              <th>Lighter</th>
-              <th>Hyperliquid 候选</th>
+              <th>{venueName(venueB)}（腿 B）</th>
+              <th>{venueName(venueA)} 候选（腿 A）</th>
               <th className="num">价差</th>
               <th className="num">24h 成交额</th>
               <th>关系</th>
@@ -274,27 +349,33 @@ function SuggestPane({ sug, threshold, onCreated, onDone }: { sug: Suggestion[] 
           <tbody>
             {rows.map((x, i) => {
               const k = keyOf(x);
-              const first = i === 0 || rows[i - 1].lt_market_id !== x.lt_market_id;
+              const a = sugLegA(x);
+              const b = sugLegB(x);
+              const first = i === 0 || sugLegBId(rows[i - 1]) !== sugLegBId(x);
               const over = devOver(x.dev_bp, threshold);
+              const subA = marketSubLabel(a, scopeDefaultA);
+              const subB = marketSubLabel(b, scopeDefaultB);
               return (
                 <tr key={k} className={cn(first && 'sug-first', x.already_paired && 'is-off')} data-selected={picked.has(k) || undefined}>
                   <td className="c-chk">
-                    <Checkbox aria-label={`选择 ${x.hl.symbol} ↔ ${x.lt.symbol}`} checked={picked.has(k)} disabled={x.already_paired || busy} onChange={() => toggle(k)} />
+                    <Checkbox aria-label={`选择 ${a.symbol} ↔ ${b.symbol}`} checked={picked.has(k)} disabled={x.already_paired || busy} onChange={() => toggle(k)} />
                   </td>
                   <td>
                     {first && (
                       <>
-                        <div className="mk-name">{x.lt.symbol}</div>
+                        <div className="mk-name">{b.symbol}</div>
                         <div className="mk-sub muted">
-                          #{x.lt.ext_id} · {fmtPrice(x.lt.mark_px)}
+                          {subB ? `${subB} · ` : ''}
+                          {fmtPrice(b.mark_px)}
                         </div>
                       </>
                     )}
                   </td>
                   <td>
-                    <div className="mk-name">{x.hl.symbol}</div>
+                    <div className="mk-name">{a.symbol}</div>
                     <div className="mk-sub muted">
-                      {x.hl.dex || '主 dex'} · {fmtPrice(x.hl.mark_px)}
+                      {subA ? `${subA} · ` : ''}
+                      {fmtPrice(a.mark_px)}
                     </div>
                     {errs[k] && (
                       <div className="field-err mk-err" role="alert">
@@ -308,7 +389,7 @@ function SuggestPane({ sug, threshold, onCreated, onDone }: { sug: Suggestion[] 
                     {over === null && <div className="mk-sub muted">无价格</div>}
                   </td>
                   <td className="num mono-sm">
-                    ${fmtCompact(x.hl.day_ntl_vlm)} / ${fmtCompact(x.lt.day_ntl_vlm)}
+                    ${fmtCompact(a.day_ntl_vlm)} / ${fmtCompact(b.day_ntl_vlm)}
                   </td>
                   <td>
                     {x.already_paired ? <Badge tone="accent">已匹配</Badge> : x.reason === 'alias' ? <Badge tone="info">别名</Badge> : <Badge tone="neutral">同名</Badge>}
@@ -333,91 +414,118 @@ function SuggestPane({ sug, threshold, onCreated, onDone }: { sug: Suggestion[] 
 
 // ---------------------------------------------------------------- 手动
 
-function ManualPane({ ltId, hlIds, sug, threshold, onCreated }: { ltId: string; hlIds: string; sug: Suggestion[] | null; threshold: number; onCreated: () => void }) {
-  const [ltMarkets, setLtMarkets] = useState<Market[] | null>(null);
-  const [lq, setLq] = useState('');
+interface ServerDevDetails {
+  dev_bp: number;
+  basis: string;
+  leg_a_px?: number;
+  leg_b_px?: number;
+  hl_px?: number;
+  lt_px?: number;
+}
+
+function ManualPane({
+  venueA,
+  venueB,
+  venueShortA,
+  venueShortB,
+  legBSourceId,
+  legASourceIds,
+  sug,
+  threshold,
+  onCreated,
+}: {
+  venueA: VenueId;
+  venueB: VenueId;
+  venueShortA: string;
+  venueShortB: string;
+  legBSourceId: string;
+  legASourceIds: string;
+  sug: Suggestion[] | null;
+  threshold: number;
+  onCreated: () => void;
+}) {
+  const { venueName, byId } = useVenues();
+  const [bMarkets, setBMarkets] = useState<Market[] | null>(null);
+  const [bq, setBq] = useState('');
   const [onlyFree, setOnlyFree] = useState(false);
-  const [lt, setLt] = useState<Market | null>(null);
-  const [hl, setHl] = useState<Market | null>(null);
-  const [hq, setHq] = useState('');
-  const [found, setFound] = useState<Market[] | null>(null);
+  const [pickedB, setPickedB] = useState<Market | null>(null);
+  const [pickedA, setPickedA] = useState<Market | null>(null);
+  const [aq, setAq] = useState('');
+  const [foundA, setFoundA] = useState<Market[] | null>(null);
   const [symbol, setSymbol] = useState('');
   const [note, setNote] = useState('');
   const [confirmed, setConfirmed] = useState(false);
-  const [serverDev, setServerDev] = useState<{ dev_bp: number; basis: string; hl_px: number; lt_px: number } | null>(null);
+  const [serverDev, setServerDev] = useState<ServerDevDetails | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
-  // Lighter 的全部可交易市场
-  const reloadLt = useCallback(() => {
-    if (!ltId) return;
+  const reloadB = useCallback(() => {
+    if (!legBSourceId) return;
     api
-      .get<{ markets: Market[] }>(`/api/markets?source_ids=${ltId}&status=tradable&limit=500`)
-      .then((r) => setLtMarkets(r.markets))
+      .get<{ markets: Market[] }>(`/api/markets?source_ids=${legBSourceId}&status=tradable&limit=500`)
+      .then((r) => setBMarkets(r.markets))
       .catch((e) => setErr(errorMessage(e)));
-  }, [ltId]);
+  }, [legBSourceId]);
   useEffect(() => {
-    setLtMarkets(null);
-    setLt(null);
-    setHl(null);
-    reloadLt();
-  }, [reloadLt]);
+    setBMarkets(null);
+    setPickedB(null);
+    setPickedA(null);
+    reloadB();
+  }, [reloadB]);
 
-  // 在已选 HL 数据源里搜索其他市场
   useEffect(() => {
-    if (!hq.trim() || !hlIds) {
-      setFound(null);
+    if (!aq.trim() || !legASourceIds) {
+      setFoundA(null);
       return;
     }
     let live = true;
     const h = window.setTimeout(() => {
       api
-        .get<{ markets: Market[] }>(`/api/markets?exchange=hyperliquid&source_ids=${hlIds}&status=tradable&q=${encodeURIComponent(hq.trim())}&limit=30`)
-        .then((r) => live && setFound(r.markets))
-        .catch(() => live && setFound([]));
+        .get<{ markets: Market[] }>(`/api/markets?exchange=${encodeURIComponent(venueA)}&source_ids=${legASourceIds}&status=tradable&q=${encodeURIComponent(aq.trim())}&limit=30`)
+        .then((r) => live && setFoundA(r.markets))
+        .catch(() => live && setFoundA([]));
     }, 250);
     return () => {
       live = false;
       window.clearTimeout(h);
     };
-  }, [hq, hlIds]);
+  }, [aq, legASourceIds, venueA]);
 
-  const pickLt = (m: Market) => {
-    setLt(m);
-    setHl(null);
+  const selectB = (m: Market) => {
+    setPickedB(m);
+    setPickedA(null);
     setSymbol(m.base);
     setNote('');
     setConfirmed(false);
     setServerDev(null);
     setErr(null);
   };
-  const pickHl = (m: Market) => {
-    setHl(m);
+  const selectA = (m: Market) => {
+    setPickedA(m);
     setConfirmed(false);
     setServerDev(null);
     setErr(null);
   };
 
-  const ltRows = useMemo(() => {
-    const s = lq.trim().toLowerCase();
-    return (ltMarkets ?? []).filter((m) => (!onlyFree || m.pair_count === 0) && (!s || m.symbol.toLowerCase().includes(s)));
-  }, [ltMarkets, lq, onlyFree]);
+  const bRows = useMemo(() => {
+    const s = bq.trim().toLowerCase();
+    return (bMarkets ?? []).filter((m) => (!onlyFree || m.pair_count === 0) && (!s || m.symbol.toLowerCase().includes(s)));
+  }, [bMarkets, bq, onlyFree]);
 
-  // 同名候选置顶，其次是搜索结果（去重）
   const candidates: Market[] = useMemo(() => {
-    if (!lt) return [];
-    const same = (sug ?? []).filter((s) => s.lt_market_id === lt.id).map((s) => s.hl);
+    if (!pickedB) return [];
+    const same = (sug ?? []).filter((s) => sugLegBId(s) === pickedB.id).map(sugLegA);
     const ids = new Set(same.map((m) => m.id));
-    return [...same, ...(found ?? []).filter((m) => !ids.has(m.id))];
-  }, [lt, sug, found]);
-  const sameCount = lt ? (sug ?? []).filter((s) => s.lt_market_id === lt.id).length : 0;
+    return [...same, ...(foundA ?? []).filter((m) => !ids.has(m.id))];
+  }, [pickedB, sug, foundA]);
+  const sameCount = pickedB ? (sug ?? []).filter((s) => sugLegBId(s) === pickedB.id).length : 0;
 
-  const dev = hl && lt ? devBp(hl.mark_px, lt.mark_px) : null;
-  const over = hl && lt ? devOver(dev, threshold) : null;
+  const dev = pickedA && pickedB ? devBp(pickedA.mark_px, pickedB.mark_px) : null;
+  const over = pickedA && pickedB ? devOver(dev, threshold) : null;
   const needConfirm = over !== false || serverDev != null;
 
   const submit = async () => {
-    if (!hl || !lt) return;
+    if (!pickedA || !pickedB) return;
     if (needConfirm && !confirmed) {
       setErr('价差超过阈值（或没有价格）：请勾选「我已确认是同一标的」');
       return;
@@ -425,17 +533,22 @@ function ManualPane({ ltId, hlIds, sug, threshold, onCreated }: { ltId: string; 
     setBusy(true);
     setErr(null);
     try {
-      await api.post<Pair>('/api/market-pairs', { hl_market_id: hl.id, lt_market_id: lt.id, symbol: symbol.trim() || undefined, note, confirm_deviation: needConfirm && confirmed });
-      toast.success(`已匹配 ${hl.symbol} ↔ ${lt.symbol}`);
+      await api.post<Pair>('/api/market-pairs', {
+        leg_a_market_id: pickedA.id,
+        leg_b_market_id: pickedB.id,
+        symbol: symbol.trim() || undefined,
+        note,
+        confirm_deviation: needConfirm && confirmed,
+      });
+      toast.success(`已匹配 ${pickedA.symbol} ↔ ${pickedB.symbol}`);
       onCreated();
-      reloadLt();
-      setHl(null);
+      reloadB();
+      setPickedA(null);
       setConfirmed(false);
       setServerDev(null);
     } catch (e) {
       if (e instanceof ApiError && (e.code === 'deviation_high' || e.code === 'no_price') && e.details) {
-        // 同步价看着正常，但实时价差超了阈值：把实时数字亮出来，要求二次确认
-        setServerDev(e.details as unknown as { dev_bp: number; basis: string; hl_px: number; lt_px: number });
+        setServerDev(e.details as unknown as ServerDevDetails);
         setConfirmed(false);
       }
       setErr(errorMessage(e));
@@ -444,29 +557,34 @@ function ManualPane({ ltId, hlIds, sug, threshold, onCreated }: { ltId: string; 
     }
   };
 
+  const nameA = venueName(venueA);
+  const nameB = venueName(venueB);
+  const scopeDefaultA = byId(venueA)?.source_schema.scope_placeholder ?? '主市场';
+  const scopeDefaultB = byId(venueB)?.source_schema.scope_placeholder ?? '主市场';
+
   return (
     <div className="manual">
       <div className="match-grid">
-        <section className="pick" aria-label="Lighter 市场">
+        <section className="pick" aria-label={`${nameB} 市场`}>
           <header className="pick-hd">
-            <span className="pick-title">1 · 选一个 Lighter 市场</span>
+            <span className="pick-title">1 · 选一个 {nameB} 市场（腿 B）</span>
             <label className="sug-only">
               <Switch aria-label="只看未匹配的" checked={onlyFree} onChange={setOnlyFree} />
               <span>只看未匹配</span>
             </label>
           </header>
-          <Input icon="search" size="sm" clearable value={lq} onChange={setLq} placeholder="搜索 Lighter 市场" aria-label="搜索 Lighter 市场" />
-          <div className="pick-list" role="listbox" aria-label="Lighter 市场列表">
-            {!ltMarkets ? (
+          <Input icon="search" size="sm" clearable value={bq} onChange={setBq} placeholder={`搜索 ${nameB} 市场`} aria-label={`搜索 ${nameB} 市场`} />
+          <div className="pick-list" role="listbox" aria-label={`${nameB} 市场列表`}>
+            {!bMarkets ? (
               <Skeleton h={36} />
-            ) : ltRows.length === 0 ? (
+            ) : bRows.length === 0 ? (
               <p className="muted pick-empty">没有符合条件的市场</p>
             ) : (
-              ltRows.map((m) => (
-                <button key={m.id} type="button" role="option" aria-selected={lt?.id === m.id} className={cn('pick-item', lt?.id === m.id && 'is-on')} onClick={() => pickLt(m)}>
+              bRows.map((m) => (
+                <button key={m.id} type="button" role="option" aria-selected={pickedB?.id === m.id} className={cn('pick-item', pickedB?.id === m.id && 'is-on')} onClick={() => selectB(m)}>
                   <span className="pick-main">
                     <b>{m.symbol}</b>
-                    <span className="muted">#{m.ext_id}</span>
+                    {marketSubLabel(m, scopeDefaultB) && <span className="muted">{marketSubLabel(m, scopeDefaultB)}</span>}
                   </span>
                   <span className="pick-side mono-sm">
                     {fmtPrice(m.mark_px)}
@@ -478,24 +596,24 @@ function ManualPane({ ltId, hlIds, sug, threshold, onCreated }: { ltId: string; 
           </div>
         </section>
 
-        <section className="pick" aria-label="Hyperliquid 市场">
+        <section className="pick" aria-label={`${nameA} 市场`}>
           <header className="pick-hd">
-            <span className="pick-title">2 · 选对应的 Hyperliquid 市场</span>
+            <span className="pick-title">2 · 选对应的 {nameA} 市场（腿 A）</span>
           </header>
-          <Input icon="search" size="sm" clearable value={hq} onChange={setHq} placeholder={lt ? `搜索其他 HL 市场（如 GOLD）` : '先选左边的 Lighter 市场'} aria-label="搜索 Hyperliquid 市场" disabled={!lt} />
-          <div className="pick-list" role="listbox" aria-label="Hyperliquid 候选列表">
-            {!lt ? (
+          <Input icon="search" size="sm" clearable value={aq} onChange={setAq} placeholder={pickedB ? `搜索其他 ${nameA} 市场` : `先选左边的 ${nameB} 市场`} aria-label={`搜索 ${nameA} 市场`} disabled={!pickedB} />
+          <div className="pick-list" role="listbox" aria-label={`${nameA} 候选列表`}>
+            {!pickedB ? (
               <p className="muted pick-empty">选了左边的市场，这里会先列出同名 / 别名的候选。</p>
             ) : candidates.length === 0 ? (
               <p className="muted pick-empty">没有同名候选，试试上面的搜索框。</p>
             ) : (
               candidates.map((m, i) => {
-                const d = devBp(m.mark_px, lt.mark_px);
+                const d = devBp(m.mark_px, pickedB.mark_px);
                 return (
-                  <button key={m.id} type="button" role="option" aria-selected={hl?.id === m.id} className={cn('pick-item', hl?.id === m.id && 'is-on', i === sameCount && sameCount > 0 && 'pick-split')} onClick={() => pickHl(m)}>
+                  <button key={m.id} type="button" role="option" aria-selected={pickedA?.id === m.id} className={cn('pick-item', pickedA?.id === m.id && 'is-on', i === sameCount && sameCount > 0 && 'pick-split')} onClick={() => selectA(m)}>
                     <span className="pick-main">
                       <b>{m.symbol}</b>
-                      <span className="muted">{m.dex || '主 dex'}</span>
+                      {marketSubLabel(m, scopeDefaultA) && <span className="muted">{marketSubLabel(m, scopeDefaultA)}</span>}
                       {i < sameCount && <Badge tone="neutral">同名</Badge>}
                     </span>
                     <span className="pick-side mono-sm">
@@ -510,15 +628,15 @@ function ManualPane({ ltId, hlIds, sug, threshold, onCreated }: { ltId: string; 
         </section>
       </div>
 
-      {lt && hl && (
+      {pickedB && pickedA && (
         <div className="confirm-box">
           <div className="confirm-line">
             <span>
-              <b>{hl.symbol}</b> <span className="muted">{fmtPrice(hl.mark_px)}</span>
+              <b>{pickedA.symbol}</b> <span className="muted">{venueShortA} · {fmtPrice(pickedA.mark_px)}</span>
             </span>
             <Icon name="link" size={15} />
             <span>
-              <b>{lt.symbol}</b> <span className="muted">{fmtPrice(lt.mark_px)}</span>
+              <b>{pickedB.symbol}</b> <span className="muted">{venueShortB} · {fmtPrice(pickedB.mark_px)}</span>
             </span>
             <span className="confirm-dev">
               同步价价差 <Dev dev={dev} threshold={threshold} />
@@ -528,7 +646,7 @@ function ManualPane({ ltId, hlIds, sug, threshold, onCreated }: { ltId: string; 
             <div className="callout callout-bad" role="alert">
               {serverDev ? (
                 <>
-                  实时价差 <b>{fmtBp(serverDev.dev_bp)}</b>（{serverDev.basis === 'mid' ? '实时中间价' : '同步标记价'}：HL {fmtPrice(serverDev.hl_px)} / Lighter {fmtPrice(serverDev.lt_px)}），超过 {threshold}bp 阈值。
+                  实时价差 <b>{fmtBp(serverDev.dev_bp)}</b>（{serverDev.basis === 'mid' ? '实时中间价' : '同步标记价'}：{venueShortA} {fmtPrice(serverDev.leg_a_px ?? serverDev.hl_px)} / {venueShortB} {fmtPrice(serverDev.leg_b_px ?? serverDev.lt_px)}），超过 {threshold}bp 阈值。
                 </>
               ) : dev == null ? (
                 <>其中一边没有价格，无法校验价差。</>
@@ -559,8 +677,8 @@ function ManualPane({ ltId, hlIds, sug, threshold, onCreated }: { ltId: string; 
         </p>
       )}
       <div className="match-foot">
-        <span className="muted">{lt && hl ? '确认后会再实时取一次两边中间价校验。' : '选好两边的市场后确认。'}</span>
-        <Button variant="primary" icon="link" disabled={!lt || !hl} loading={busy} onClick={() => void submit()}>
+        <span className="muted">{pickedB && pickedA ? '确认后会再实时取一次两边中间价校验。' : '选好两边的市场后确认。'}</span>
+        <Button variant="primary" icon="link" disabled={!pickedB || !pickedA} loading={busy} onClick={() => void submit()}>
           确认匹配
         </Button>
       </div>

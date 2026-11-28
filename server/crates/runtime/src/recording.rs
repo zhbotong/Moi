@@ -9,7 +9,6 @@
 
 use crate::hub::{FeedKey, RawFactory};
 use chrono::{NaiveDate, TimeZone, Utc};
-use moi_core::Venue;
 use moi_recorder::{spawn_recorder, RecorderStats, RecorderView};
 use moi_venue_api::RawFrame;
 use parking_lot::Mutex;
@@ -40,7 +39,7 @@ pub fn feed_dir_name(key: &FeedKey) -> String {
 pub struct RecordingInfo {
     /// 目录名，回测时用它指定数据来源
     pub feed: String,
-    pub venue: &'static str,
+    pub venue: String,
     /// 这个目录里最早 / 最晚的小时（毫秒，UTC 整点；最晚那个小时可能只录了一部分）
     pub first_ms: i64,
     pub last_ms: i64,
@@ -71,8 +70,10 @@ impl Recorder {
         Arc::new(move |key: &FeedKey| {
             let mut g = me.senders.lock();
             let tx = g.entry(key.clone()).or_insert_with(|| {
+                let dir = me.feed_dir(key);
+                let _ = moi_recorder::write_feed_meta(&dir, &moi_recorder::FeedMeta { venue: key.venue.as_str().into(), endpoint: key.rest_url.clone(), scope: String::new() });
                 let (tx, rx) = mpsc::channel(8192);
-                spawn_recorder(me.feed_dir(key), rx, me.stats.clone());
+                spawn_recorder(dir, rx, me.stats.clone());
                 tx
             });
             Some(tx.clone())
@@ -94,10 +95,14 @@ impl Recorder {
         let mut out = Vec::new();
         for feed in rd.filter_map(|e| e.ok()).filter(|e| e.path().is_dir()) {
             let name = feed.file_name().to_string_lossy().to_string();
-            let venue = if name.starts_with("hyperliquid_") {
-                Venue::Hyperliquid.as_str()
-            } else if name.starts_with("lighter_") {
-                Venue::Lighter.as_str()
+            let venue = if let Some(meta) = moi_recorder::read_feed_meta(&feed.path()) {
+                meta.venue
+            } else if let Some((prefix, _)) = name.split_once('_') {
+                if moi_core::VenueId::is_valid(prefix) {
+                    prefix.to_string()
+                } else {
+                    continue;
+                }
             } else {
                 continue;
             };
@@ -171,6 +176,7 @@ impl Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use moi_core::Venue;
 
     #[test]
     fn feed_dirs_are_named_after_venue_and_host() {
@@ -223,7 +229,7 @@ mod tests {
         touch("lighter_b", "20261105", "03");
         std::fs::create_dir_all(tmp.path().join("junk")).unwrap(); // 不认识的目录忽略
         let l = rec.list();
-        assert_eq!(l.iter().map(|r| (r.feed.as_str(), r.venue, r.files)).collect::<Vec<_>>(), vec![("hyperliquid_a", "hyperliquid", 3), ("lighter_b", "lighter", 1)]);
+        assert_eq!(l.iter().map(|r| (r.feed.as_str(), r.venue.as_str(), r.files)).collect::<Vec<_>>(), vec![("hyperliquid_a", "hyperliquid", 3), ("lighter_b", "lighter", 1)]);
         let ms = |y, m, d, h| Utc.with_ymd_and_hms(y, m, d, h, 0, 0).unwrap().timestamp_millis();
         assert_eq!((l[0].first_ms, l[0].last_ms), (ms(2026, 11, 1, 10), ms(2026, 11, 5, 4)));
         assert_eq!(l[0].bytes, 3);

@@ -8,6 +8,8 @@ export interface PaperConfig {
   init_equity_usd: number;
   hl_latency_ms: number;
   lighter_latency_ms: number;
+  /** 新接口：按交易所 id 指定的模拟延迟（毫秒） */
+  latencies_ms?: Record<string, number>;
   jitter_ms: number;
   depth_haircut: number;
   seed: number;
@@ -20,8 +22,11 @@ export interface JobConfig {
   algo: 'e1';
   first_leg: string;
   paper: PaperConfig;
+  venue_a?: VenueId;
+  venue_b?: VenueId;
   hl_feed: string;
   lt_feed: string;
+  feeds?: Record<string, string>;
 }
 
 export interface Job {
@@ -95,9 +100,11 @@ export interface JobDetail extends Job {
   report: Report | null;
 }
 
+import type { VenueId } from '../../../lib/venues';
+
 export interface Recording {
   feed: string;
-  venue: 'hyperliquid' | 'lighter';
+  venue: VenueId;
   first_ms: number;
   last_ms: number;
   files: number;

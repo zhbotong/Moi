@@ -172,15 +172,18 @@ pub enum DeltaError {
     Gap { have: u64, begin: u64 },
 }
 
-/// Lighter 订单簿：快照 + 增量，每条增量检查 `begin_nonce == 上一条 nonce`。
+/// 增量订单簿：快照 + 增量，每条增量检查 `begin_nonce == 上一条 nonce`。
 #[derive(Clone, Debug, Default)]
-pub struct LighterBook {
+pub struct IncrementalBook {
     pub book: Book,
     nonce: Option<u64>,
     pub gaps: u64,
 }
 
-impl LighterBook {
+/// 兼容旧名
+pub type LighterBook = IncrementalBook;
+
+impl IncrementalBook {
     pub fn is_synced(&self) -> bool {
         self.nonce.is_some()
     }

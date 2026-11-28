@@ -3,7 +3,9 @@
 //! REST 引导：`orderBooks`、`orderBookOrders`。WS：`order_book/{id}`（快照 + 增量）、`market_stats/{id}`。
 //! 增量的 `begin_nonce` 必须等于上一条的 `nonce`，连续性检查在引擎里（见 `moi-book::LighterBook`）。
 
+pub mod plugin;
 pub mod signer;
+pub mod signer_factory;
 pub mod trade;
 
 use anyhow::{anyhow, bail, Result};

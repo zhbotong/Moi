@@ -1,7 +1,9 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
+import { VenueBadge } from '../components/VenueBadge';
 import { api, errorMessage } from '../lib/api';
-import { fmtUsd } from '../lib/format';
+import { fmtTime, fmtUsd } from '../lib/format';
 import { usePolling } from '../lib/usePolling';
+import { useVenues } from '../lib/venues';
 import { useGlobalStatus } from '../layout/globalStatus';
 import { PageHeader } from '../layout/PageContainer';
 import { BackendDown } from '../ui/BackendDown';
@@ -15,18 +17,21 @@ import { toast } from '../ui/Toast';
 import { Input, Segmented } from '../ui/controls';
 import { Badge, Card, Empty, Skeleton } from '../ui/misc';
 import { StatusBadge } from './bots/status';
+import { botVenues } from './bots/types';
+import { pairLegA, pairLegB, type Pair } from './markets/types';
 import { HistoryPanel } from './strategies/HistoryPanel';
 import { LimitsUsage } from './risk/LimitsUsage';
 import { RuntimeCard } from './risk/RuntimeCard';
 import { ParamsEditor } from './strategies/ParamsEditor';
-import { useRiskData, type RiskData } from './risk/useRiskData';
-import { fmtTime } from '../lib/format';
+import { useRiskData, type RiskData, type VenueExposureRow } from './risk/useRiskData';
 
 type Tab = 'overview' | 'limits' | 'history';
 
 function KillPanel({ data, onChanged }: { data: RiskData; onChanged: () => Promise<void> }) {
+  const { venues } = useVenues();
   const [busy, setBusy] = useState(false);
-  const level = data.kill_level;
+  const level = data.kills?.global ?? data.kill_level;
+  const byVenue = data.kills?.by_venue ?? {};
   const run = async (f: () => Promise<boolean>) => {
     setBusy(true);
     try {
@@ -68,12 +73,68 @@ function KillPanel({ data, onChanged }: { data: RiskData; onChanged: () => Promi
             暂停所有 Bot 的开仓
           </Button>
           {level > 0 && (
-            <Button variant="primary" icon="unlock" loading={busy} onClick={() => void run(clearKill)}>
-              解除 Kill
+            <Button variant="primary" icon="unlock" loading={busy} onClick={() => void run(() => clearKill())}>
+              解除全局 Kill
             </Button>
           )}
           <span className="muted">L1 / L2 一击生效；L3 / L4 不可逆，按住 {KILL_HOLD_MS / 1000} 秒才触发。Kill 会落库，重启后依然有效；顶栏的「紧急」按钮在任何页面都能用。</span>
         </div>
+
+        {venues.length > 0 && (
+          <div className="rk-venue-kill">
+            <h4 className="rk-rt-h">按交易所熔断</h4>
+            <div className="tbl-wrap">
+              <table className="tbl">
+                <thead>
+                  <tr>
+                    <th>交易所</th>
+                    <th>状态</th>
+                    <th aria-label="操作" />
+                  </tr>
+                </thead>
+                <tbody>
+                  {venues.map((v) => {
+                    const vLv = byVenue[v.id] ?? 0;
+                    const target = { scope: 'venue' as const, target_id: v.id, label: v.name };
+                    return (
+                      <tr key={v.id}>
+                        <td>
+                          <VenueBadge venue={v.id} />
+                        </td>
+                        <td>
+                          {vLv > 0 ? (
+                            <Badge tone="bad" dot>
+                              Kill L{vLv}
+                            </Badge>
+                          ) : (
+                            <Badge tone="good" dot>
+                              正常
+                            </Badge>
+                          )}
+                        </td>
+                        <td className="c-act">
+                          <span className="rk-vk-acts">
+                            <Button size="sm" variant="secondary" disabled={busy || vLv >= 1} onClick={() => void run(() => sendKill(1, target))}>
+                              L1
+                            </Button>
+                            <Button size="sm" variant="secondary" disabled={busy || vLv >= 2} onClick={() => void run(() => sendKill(2, target))}>
+                              L2
+                            </Button>
+                            {vLv > 0 && (
+                              <Button size="sm" variant="ghost" disabled={busy} onClick={() => void run(() => clearKill(target))}>
+                                解除
+                              </Button>
+                            )}
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
       </div>
     </Card>
   );
@@ -96,18 +157,98 @@ function Bar({ label, total, cap }: { label: string; total: number; cap: number 
   );
 }
 
+type ExposureView = 'bots' | 'venues' | 'accounts';
+
 function Exposure({ data }: { data: RiskData }) {
-  // 状态徽标要带“受限 / 无成交 / 系统自停”这些体检结果：它们在 Bot 列表（全局状态）里，风控接口的敞口行里只有暂停和 kill
   const { data: global } = useGlobalStatus();
-  const { bots, live_notional_usd: liveTotal, paper_notional_usd: paperTotal, max_total_notional_usd: cap, max_live_total_notional_usd: liveCap } = data.exposure;
+  const [view, setView] = useState<ExposureView>('bots');
+  const { bots, live_notional_usd: liveTotal, paper_notional_usd: paperTotal, max_total_notional_usd: cap, max_live_total_notional_usd: liveCap, by_venue: serverByVenue, by_account: byAccount } = data.exposure;
   const hasLive = bots.some((b) => b.live);
+
+  // 后端未返回 by_venue 时，按全局 Bot 列表聚合一个按交易所的近似视图
+  const byVenue = useMemo<VenueExposureRow[]>(() => {
+    if (serverByVenue && serverByVenue.length > 0) return serverByVenue;
+    const map = new Map<string, VenueExposureRow>();
+    for (const b of bots) {
+      const full = global?.bots.find((x) => x.id === b.id);
+      const vs = full ? botVenues(full) : ['hyperliquid', 'lighter'];
+      for (const v of new Set(vs)) {
+        const cur = map.get(v) ?? { venue: v, live_notional_usd: 0, paper_notional_usd: 0, bots: 0 };
+        if (b.live) cur.live_notional_usd += b.notional_usd;
+        else cur.paper_notional_usd += b.notional_usd;
+        cur.bots += 1;
+        map.set(v, cur);
+      }
+    }
+    return [...map.values()];
+  }, [serverByVenue, bots, global?.bots]);
+
+  const viewOptions: { value: ExposureView; label: string }[] = [
+    { value: 'bots', label: '按 Bot' },
+    { value: 'venues', label: '按交易所' },
+    ...(byAccount && byAccount.length > 0 ? [{ value: 'accounts' as const, label: '按账户' }] : []),
+  ];
+
   return (
-    <Card title="敞口">
+    <Card
+      title="敞口"
+      extra={bots.length > 0 && <Segmented<ExposureView> size="sm" aria-label="敞口维度" value={view} onChange={setView} options={viewOptions} />}
+    >
       <div className="rk-exp">
         <Bar label={hasLive ? '纸面 Bot 未平名义额' : '全部 Bot 未平名义额'} total={paperTotal} cap={cap} />
         {hasLive && <Bar label="实盘 Bot 未平名义额" total={liveTotal} cap={liveCap} />}
         {bots.length === 0 ? (
           <p className="muted rk-none">没有运行中的 Bot。</p>
+        ) : view === 'venues' ? (
+          <div className="tbl-wrap">
+            <table className="tbl">
+              <thead>
+                <tr>
+                  <th>交易所</th>
+                  <th className="num">参与 Bot</th>
+                  <th className="num">实盘名义额</th>
+                  <th className="num">纸面名义额</th>
+                </tr>
+              </thead>
+              <tbody>
+                {byVenue.map((v) => (
+                  <tr key={v.venue}>
+                    <td>
+                      <VenueBadge venue={v.venue} />
+                    </td>
+                    <td className="num">{v.bots}</td>
+                    <td className="num">{fmtUsd(v.live_notional_usd, 0)}</td>
+                    <td className="num">{fmtUsd(v.paper_notional_usd, 0)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : view === 'accounts' && byAccount ? (
+          <div className="tbl-wrap">
+            <table className="tbl">
+              <thead>
+                <tr>
+                  <th>账户</th>
+                  <th>交易所</th>
+                  <th className="num">未平名义额</th>
+                  <th className="num">权益</th>
+                </tr>
+              </thead>
+              <tbody>
+                {byAccount.map((a) => (
+                  <tr key={a.account_id}>
+                    <td>{a.label}</td>
+                    <td>
+                      <VenueBadge venue={a.venue} compact />
+                    </td>
+                    <td className="num">{fmtUsd(a.notional_usd, 0)}</td>
+                    <td className="num">{a.equity_usd != null ? fmtUsd(a.equity_usd, 0) : '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         ) : (
           <div className="tbl-wrap">
             <table className="tbl">
@@ -140,12 +281,19 @@ function Exposure({ data }: { data: RiskData }) {
   );
 }
 
-function Disabled({ data, pairs, onChanged }: { data: RiskData; pairs: { id: number; symbol: string; hl: { symbol: string }; lt: { symbol: string } }[]; onChanged: () => Promise<void> }) {
+function Disabled({ data, pairs, onChanged }: { data: RiskData; pairs: Pair[]; onChanged: () => Promise<void> }) {
+  const { venueShort } = useVenues();
   const [pick, setPick] = useState('');
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
   const off = new Set(data.disabled_pairs.map((d) => d.market_pair_id));
-  const options = pairs.filter((p) => !off.has(p.id)).map((p) => ({ value: String(p.id), label: `${p.symbol}（${p.hl.symbol} ↔ ${p.lt.symbol}）` }));
+  const options = pairs
+    .filter((p) => !off.has(p.id))
+    .map((p) => {
+      const a = pairLegA(p);
+      const b = pairLegB(p);
+      return { value: String(p.id), label: `${p.symbol}（${venueShort(a.exchange)} ${a.symbol} ↔ ${venueShort(b.exchange)} ${b.symbol}）` };
+    });
   const disable = async () => {
     setBusy(true);
     try {

@@ -98,6 +98,98 @@ fn parse_fixed(s: &str) -> Option<i64> {
     Some(if neg { -(v as i64) } else { v as i64 })
 }
 
+/// 规范化的交易所标识（小写 ASCII slug，如 `"hyperliquid"`、`"lighter"`）。
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct VenueId(pub String);
+
+impl VenueId {
+    pub const HYPERLIQUID: &'static str = "hyperliquid";
+    pub const LIGHTER: &'static str = "lighter";
+
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into().trim().to_ascii_lowercase())
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+    pub fn is_valid(s: &str) -> bool {
+        !s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    }
+    pub fn to_legacy(&self) -> Option<Venue> {
+        match self.0.as_str() {
+            Self::HYPERLIQUID => Some(Venue::Hyperliquid),
+            Self::LIGHTER => Some(Venue::Lighter),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for VenueId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<Venue> for VenueId {
+    fn from(v: Venue) -> Self {
+        Self(v.as_str().to_string())
+    }
+}
+
+impl From<&str> for VenueId {
+    fn from(s: &str) -> Self {
+        Self::new(s)
+    }
+}
+
+/// 跨所套利中的两条腿（与具体交易所解耦）：`A` = 第一腿（传统为 Hyperliquid），`B` = 第二腿（传统为 Lighter）。
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Leg {
+    A = 0,
+    B = 1,
+}
+
+impl Leg {
+    pub const ALL: [Leg; 2] = [Leg::A, Leg::B];
+    #[inline]
+    pub fn idx(self) -> usize {
+        self as usize
+    }
+    #[inline]
+    pub fn other(self) -> Self {
+        match self {
+            Leg::A => Leg::B,
+            Leg::B => Leg::A,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Leg::A => "leg_a",
+            Leg::B => "leg_b",
+        }
+    }
+}
+
+/// 规范化数据源标识：`(交易所, 端点, 作用域/dex)`。
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct SourceKey {
+    pub venue: VenueId,
+    pub endpoint: String,
+    pub scope: String,
+}
+
+impl SourceKey {
+    pub fn new(venue: impl Into<VenueId>, endpoint: &str, scope: &str) -> Self {
+        Self {
+            venue: venue.into(),
+            endpoint: endpoint.trim().trim_end_matches('/').to_string(),
+            scope: scope.trim().to_string(),
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Venue {
@@ -111,6 +203,15 @@ impl Venue {
         match self {
             Venue::Hyperliquid => "hyperliquid",
             Venue::Lighter => "lighter",
+        }
+    }
+    pub fn id(self) -> VenueId {
+        VenueId::from(self)
+    }
+    pub fn leg(self) -> Leg {
+        match self {
+            Venue::Hyperliquid => Leg::A,
+            Venue::Lighter => Leg::B,
         }
     }
     pub fn code(self) -> u8 {

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { VenueBadge } from '../components/VenueBadge';
 import { api, errorMessage } from '../lib/api';
 import { usePolling } from '../lib/usePolling';
 import { PageHeader } from '../layout/PageContainer';
@@ -255,9 +256,7 @@ export default function Strategies() {
                     <div className="st-feeds" aria-label="行情连接">
                       {runtime.feeds.map((f) => (
                         <span key={`${f.venue}${f.rest_url}`} className="st-feed">
-                          <Badge tone={f.connected ? 'good' : 'warn'} dot>
-                            {f.venue === 'hyperliquid' ? 'Hyperliquid' : 'Lighter'}
-                          </Badge>
+                          <VenueBadge venue={f.venue} tone={f.connected ? 'good' : 'warn'} dot />
                           <span className="muted">{f.markets} 个市场 · {f.subscribers} 个订阅</span>
                         </span>
                       ))}

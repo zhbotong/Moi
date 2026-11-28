@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react';
 import { Icon } from '../../icons';
 import { api, ApiError, errorMessage } from '../../lib/api';
+import type { VaultSignerRow } from '../../lib/venues';
 import { Button } from '../../ui/Button';
 import { Field } from '../../ui/Field';
 import { Modal } from '../../ui/Modal';
@@ -119,27 +120,40 @@ export function VaultBar({ vault, onInit, onUnlock, onLocked }: { vault: VaultSt
     }
   };
 
-  const signer = vault.lighter_signer;
-  const signerBadge =
-    signer.state === 'loaded' ? (
-      <Badge tone="good" dot>
-        Lighter 签名库已加载
-      </Badge>
-    ) : signer.state === 'missing' ? (
-      <Tooltip content={signer.detail ?? '加载失败'}>
+  const signers: VaultSignerRow[] =
+    vault.signers && vault.signers.length > 0
+      ? vault.signers.filter((s) => s.required)
+      : vault.lighter_signer
+        ? [{ venue: 'lighter', name: 'Lighter', required: true, state: vault.lighter_signer.state, detail: vault.lighter_signer.detail }]
+        : [];
+
+  const signerBadges = signers.map((signer) => {
+    if (signer.state === 'loaded') {
+      return (
+        <Badge key={signer.venue} tone="good" dot>
+          {signer.name} 签名库已加载
+        </Badge>
+      );
+    }
+    if (signer.state === 'missing') {
+      return (
+        <Tooltip key={signer.venue} content={signer.detail ?? '加载失败'}>
+          <span>
+            <Badge tone="warn" dot>
+              {signer.name} 签名库加载失败
+            </Badge>
+          </span>
+        </Tooltip>
+      );
+    }
+    return (
+      <Tooltip key={signer.venue} content={signer.detail ?? `未配置 ${signer.name} 外部签名库：该交易所账户只做只读校验，不检查 API 私钥能否签名`}>
         <span>
-          <Badge tone="warn" dot>
-            Lighter 签名库加载失败
-          </Badge>
-        </span>
-      </Tooltip>
-    ) : (
-      <Tooltip content="未配置 lighter_signer_lib：Lighter 账户只做只读校验，不检查 API 私钥能否签名">
-        <span>
-          <Badge tone="neutral">Lighter 签名库未配置</Badge>
+          <Badge tone="neutral">{signer.name} 签名库未配置</Badge>
         </span>
       </Tooltip>
     );
+  });
 
   return (
     <div className={`vault-bar ${vault.unlocked ? 'is-open' : ''}`}>
@@ -170,7 +184,7 @@ export function VaultBar({ vault, onInit, onUnlock, onLocked }: { vault: VaultSt
         </div>
       </div>
       <div className="vault-actions">
-        {signerBadge}
+        {signerBadges}
         {!vault.initialized ? (
           <Button variant="primary" icon="lock" onClick={onInit}>
             设置口令

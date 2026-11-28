@@ -72,6 +72,68 @@ CREATE TABLE market_pairs (
 CREATE INDEX idx_pairs_lt ON market_pairs(lt_market_id);
 ";
 
+/// 迁移 v11：解除 `accounts` / `market_sources` 的双所 CHECK 约束，并将 `market_pairs` 泛化为 `leg_a_market_id` / `leg_b_market_id`。
+pub(crate) const SCHEMA_V11: &str = "
+CREATE TABLE accounts_new (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  exchange        TEXT NOT NULL CHECK (length(exchange) > 0),
+  label           TEXT NOT NULL UNIQUE,
+  network         TEXT NOT NULL,
+  rest_url        TEXT,
+  enabled         INTEGER NOT NULL DEFAULT 1,
+  notes           TEXT NOT NULL DEFAULT '',
+  params_json     TEXT NOT NULL,
+  last_check_at   INTEGER,
+  last_check_ok   INTEGER,
+  last_check_json TEXT,
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL
+);
+INSERT INTO accounts_new SELECT id, exchange, label, network, rest_url, enabled, notes, params_json, last_check_at, last_check_ok, last_check_json, created_at, updated_at FROM accounts;
+DROP TABLE accounts;
+ALTER TABLE accounts_new RENAME TO accounts;
+
+CREATE TABLE market_sources_new (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  exchange        TEXT NOT NULL CHECK (length(exchange) > 0),
+  network         TEXT NOT NULL,
+  rest_url        TEXT NOT NULL,
+  dex             TEXT NOT NULL DEFAULT '',
+  label           TEXT NOT NULL,
+  enabled         INTEGER NOT NULL DEFAULT 1,
+  origin          TEXT NOT NULL CHECK (origin IN ('account','manual')),
+  last_sync_at    INTEGER,
+  last_sync_ok    INTEGER,
+  last_sync_error TEXT,
+  market_count    INTEGER NOT NULL DEFAULT 0,
+  created_at      INTEGER NOT NULL,
+  UNIQUE (exchange, rest_url, dex)
+);
+INSERT INTO market_sources_new SELECT id, exchange, network, rest_url, dex, label, enabled, origin, last_sync_at, last_sync_ok, last_sync_error, market_count, created_at FROM market_sources;
+DROP TABLE market_sources;
+ALTER TABLE market_sources_new RENAME TO market_sources;
+
+CREATE TABLE market_pairs_new (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  symbol          TEXT NOT NULL,
+  leg_a_market_id INTEGER NOT NULL REFERENCES markets(id) ON DELETE RESTRICT,
+  leg_b_market_id INTEGER NOT NULL REFERENCES markets(id) ON DELETE RESTRICT,
+  state           TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active','paused','blacklisted')),
+  note            TEXT NOT NULL DEFAULT '',
+  dev_bp          REAL,
+  dev_basis       TEXT,
+  dev_at          INTEGER,
+  dev_confirmed   INTEGER NOT NULL DEFAULT 0,
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL,
+  UNIQUE (leg_a_market_id, leg_b_market_id)
+);
+INSERT INTO market_pairs_new SELECT id, symbol, hl_market_id, lt_market_id, state, note, dev_bp, dev_basis, dev_at, dev_confirmed, created_at, updated_at FROM market_pairs;
+DROP TABLE market_pairs;
+ALTER TABLE market_pairs_new RENAME TO market_pairs;
+CREATE INDEX idx_pairs_leg_b ON market_pairs(leg_b_market_id);
+";
+
 // ---------------------------------------------------------------- 数据源
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -199,7 +261,7 @@ impl MarketView {
 const MARKET_SELECT: &str = "SELECT m.id, m.source_id, m.ext_id, m.symbol, m.base, m.kind, m.status, m.active, m.size_decimals, m.price_decimals, m.min_base, m.min_quote, m.max_leverage,
        m.mark_px, m.index_px, m.funding_bp_h, m.open_interest, m.day_ntl_vlm, m.extra_json, m.first_seen, m.last_seen, m.updated_at,
        s.exchange, s.network, s.dex, s.label, s.enabled, s.last_sync_at,
-       (SELECT COUNT(*) FROM market_pairs p WHERE p.hl_market_id = m.id OR p.lt_market_id = m.id), s.rest_url
+       (SELECT COUNT(*) FROM market_pairs p WHERE p.leg_a_market_id = m.id OR p.leg_b_market_id = m.id), s.rest_url
   FROM markets m JOIN market_sources s ON s.id = m.source_id";
 
 fn market_of(r: &Row<'_>) -> rusqlite::Result<MarketView> {
@@ -316,7 +378,7 @@ pub struct PairView {
     pub lt: MarketView,
 }
 
-const PAIR_COLS: &str = "id, symbol, hl_market_id, lt_market_id, state, note, dev_bp, dev_basis, dev_at, dev_confirmed, created_at, updated_at";
+const PAIR_COLS: &str = "id, symbol, leg_a_market_id, leg_b_market_id, state, note, dev_bp, dev_basis, dev_at, dev_confirmed, created_at, updated_at";
 
 fn pair_of(r: &Row<'_>) -> rusqlite::Result<PairRow> {
     Ok(PairRow {
@@ -515,7 +577,7 @@ impl Store {
 
     pub fn create_pair(&self, p: &NewPair, now_ms: i64) -> Result<i64> {
         let r = self.conn.execute(
-            "INSERT INTO market_pairs(symbol, hl_market_id, lt_market_id, state, note, dev_bp, dev_basis, dev_at, dev_confirmed, created_at, updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10)",
+            "INSERT INTO market_pairs(symbol, leg_a_market_id, leg_b_market_id, state, note, dev_bp, dev_basis, dev_at, dev_confirmed, created_at, updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10)",
             params![p.symbol, p.hl_market_id, p.lt_market_id, p.state, p.note, p.dev_bp, p.dev_basis, p.dev_at, p.dev_confirmed as i64, now_ms],
         );
         match r {
@@ -817,5 +879,34 @@ mod tests {
         assert!(s.delete_source(hl).unwrap());
         assert!(s.markets_of_sources(&[hl]).unwrap().is_empty(), "市场随数据源一起删除");
         assert!(!s.delete_source(hl).unwrap());
+    }
+
+    #[test]
+    fn v11_allows_third_exchange_accounts_sources_and_pairs() {
+        let mut s = Store::open_memory().unwrap();
+        let acc = s
+            .create_account(
+                None,
+                &crate::NewAccount {
+                    exchange: "paradex".into(),
+                    label: "px-1".into(),
+                    network: "mainnet".into(),
+                    rest_url: Some("https://api.prod.paradex.trade".into()),
+                    enabled: true,
+                    notes: String::new(),
+                    params_json: "{}".into(),
+                },
+                &[],
+                1,
+            )
+            .unwrap();
+        assert_eq!(s.get_account(acc).unwrap().unwrap().exchange, "paradex");
+        let (px, _) = s.upsert_source(&src("paradex", ""), 1).unwrap();
+        let (hl, _) = s.upsert_source(&src("hyperliquid", ""), 1).unwrap();
+        s.replace_markets(px, &[mk("BTC-USD-PERP", "BTC-USD-PERP", "BTC")], 10).unwrap();
+        s.replace_markets(hl, &[mk("BTC", "BTC", "BTC")], 10).unwrap();
+        let p = s.create_pair(&pair(find(&s, px, "BTC-USD-PERP").id, find(&s, hl, "BTC").id), 20).unwrap();
+        let v = s.get_pair(p).unwrap().unwrap();
+        assert_eq!((v.hl.exchange.as_str(), v.lt.exchange.as_str()), ("paradex", "hyperliquid"));
     }
 }

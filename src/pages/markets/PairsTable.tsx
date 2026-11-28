@@ -1,12 +1,15 @@
 import { useMemo, useState } from 'react';
+import { VenueBadge } from '../../components/VenueBadge';
 import { cn } from '../../lib/cn';
 import { fmtBp, fmtPrice, fmtTime } from '../../lib/format';
+import { useVenues } from '../../lib/venues';
 import { Button, IconButton } from '../../ui/Button';
 import { Dropdown } from '../../ui/Dropdown';
+import { Select } from '../../ui/Select';
 import { Tooltip } from '../../ui/Tooltip';
 import { Input, Segmented } from '../../ui/controls';
 import { Badge, Card, Empty } from '../../ui/misc';
-import { STATE_LABEL, devOver, type Pair, type PairState } from './types';
+import { STATE_LABEL, devOver, marketSubLabel, pairLegA, pairLegB, type Pair, type PairState } from './types';
 
 interface Props {
   pairs: Pair[];
@@ -26,24 +29,46 @@ export function Dev({ dev, threshold }: { dev: number | null | undefined; thresh
   return <span className={cn('dev', over === true && 'dev-bad', over === false && 'dev-ok')}>{fmtBp(dev)}</span>;
 }
 
-/** 一个市场的两行摘要：名字 + 补充信息 */
-export function MarketCell({ name, sub, dim }: { name: string; sub?: string; dim?: boolean }) {
+/** 一个市场的两行摘要：交易所徽标 + 名字 + 补充信息 */
+export function MarketCell({ venue, name, sub, dim }: { venue: string; name: string; sub?: string; dim?: boolean }) {
   return (
     <div className={cn('mk-cell', dim && 'is-dim')}>
-      <div className="mk-name">{name}</div>
+      <div className="mk-name">
+        <VenueBadge venue={venue} compact /> {name}
+      </div>
       {sub && <div className="mk-sub muted">{sub}</div>}
     </div>
   );
 }
 
 export function PairsTable({ pairs, threshold, rechecking, onAdd, onEdit, onRecheck, onDelete }: Props) {
+  const { byId, venueShort, venueName } = useVenues();
   const [q, setQ] = useState('');
   const [state, setState] = useState<'all' | PairState>('all');
+  const [venuePair, setVenuePair] = useState<string>('all');
+
+  const venuePairOptions = useMemo(() => {
+    const seen = new Map<string, string>();
+    for (const p of pairs) {
+      const a = pairLegA(p);
+      const b = pairLegB(p);
+      const key = `${a.exchange}::${b.exchange}`;
+      if (!seen.has(key)) seen.set(key, `${venueShort(a.exchange)} ↔ ${venueShort(b.exchange)}`);
+    }
+    return [{ value: 'all', label: '全部交易所组合' }, ...Array.from(seen.entries()).map(([value, label]) => ({ value, label }))];
+  }, [pairs, venueShort]);
 
   const rows = useMemo(() => {
     const s = q.trim().toLowerCase();
-    return pairs.filter((p) => (state === 'all' || p.state === state) && (!s || `${p.symbol} ${p.note} ${p.hl.symbol} ${p.lt.symbol}`.toLowerCase().includes(s)));
-  }, [pairs, q, state]);
+    return pairs.filter((p) => {
+      const a = pairLegA(p);
+      const b = pairLegB(p);
+      if (state !== 'all' && p.state !== state) return false;
+      if (venuePair !== 'all' && `${a.exchange}::${b.exchange}` !== venuePair) return false;
+      if (!s) return true;
+      return `${p.symbol} ${p.note} ${a.symbol} ${b.symbol} ${venueName(a.exchange)} ${venueName(b.exchange)}`.toLowerCase().includes(s);
+    });
+  }, [pairs, q, state, venuePair, venueName]);
 
   return (
     <Card
@@ -51,7 +76,8 @@ export function PairsTable({ pairs, threshold, rechecking, onAdd, onEdit, onRech
       flush
       extra={
         <>
-          <Input icon="search" size="sm" clearable value={q} onChange={setQ} placeholder="搜索品种 / 市场" aria-label="搜索匹配对" className="rank-search" />
+          <Input icon="search" size="sm" clearable value={q} onChange={setQ} placeholder="搜索品种 / 市场 / 交易所" aria-label="搜索匹配对" className="rank-search" />
+          {venuePairOptions.length > 2 && <Select<string> size="sm" prefix="组合" aria-label="按交易所组合筛选" value={venuePair} onChange={setVenuePair} options={venuePairOptions} />}
           <Segmented<'all' | PairState>
             size="sm"
             aria-label="按状态筛选"
@@ -87,6 +113,7 @@ export function PairsTable({ pairs, threshold, rechecking, onAdd, onEdit, onRech
               onClick={() => {
                 setQ('');
                 setState('all');
+                setVenuePair('all');
               }}
             >
               清除筛选
@@ -99,8 +126,8 @@ export function PairsTable({ pairs, threshold, rechecking, onAdd, onEdit, onRech
             <thead>
               <tr>
                 <th>品种</th>
-                <th>Hyperliquid</th>
-                <th>Lighter</th>
+                <th>腿 A</th>
+                <th>腿 B</th>
                 <th className="num">价差</th>
                 <th>步长 / 最小量</th>
                 <th className="num">杠杆</th>
@@ -110,7 +137,11 @@ export function PairsTable({ pairs, threshold, rechecking, onAdd, onEdit, onRech
             </thead>
             <tbody>
               {rows.map((p) => {
-                const shared = Math.max(p.hl.pair_count, p.lt.pair_count);
+                const legA = pairLegA(p);
+                const legB = pairLegB(p);
+                const shared = Math.max(legA.pair_count, legB.pair_count);
+                const subA = marketSubLabel(legA, byId(legA.exchange)?.source_schema.scope_placeholder ?? '主市场');
+                const subB = marketSubLabel(legB, byId(legB.exchange)?.source_schema.scope_placeholder ?? '主市场');
                 return (
                   <tr
                     key={p.id}
@@ -138,16 +169,16 @@ export function PairsTable({ pairs, threshold, rechecking, onAdd, onEdit, onRech
                       {p.note && <div className="acct-note muted">{p.note}</div>}
                     </td>
                     <td>
-                      <MarketCell name={p.hl.symbol} sub={`${p.hl_asset_id != null ? `#${p.hl_asset_id} · ` : ''}${p.hl.dex || '主 dex'}`} dim={!p.hl.tradable} />
+                      <MarketCell venue={legA.exchange} name={legA.symbol} sub={subA || undefined} dim={!legA.tradable} />
                     </td>
                     <td>
-                      <MarketCell name={p.lt.symbol} sub={`#${p.lt.ext_id}`} dim={!p.lt.tradable} />
+                      <MarketCell venue={legB.exchange} name={legB.symbol} sub={subB || undefined} dim={!legB.tradable} />
                     </td>
                     <td className="num">
                       <Tooltip
                         content={
                           <>
-                            当前（同步价）：{fmtPrice(p.hl.mark_px)} ↔ {fmtPrice(p.lt.mark_px)}
+                            当前（同步价）：{venueShort(legA.exchange)} {fmtPrice(legA.mark_px)} ↔ {venueShort(legB.exchange)} {fmtPrice(legB.mark_px)}
                             <br />
                             {p.dev_at ? `上次校验：${fmtBp(p.dev_bp)}（${p.dev_basis === 'mid' ? '实时中间价' : '同步标记价'}，${fmtTime(p.dev_at)}）${p.dev_confirmed ? ' · 已二次确认' : ''}` : '没有校验记录'}
                           </>

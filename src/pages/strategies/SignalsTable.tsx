@@ -1,10 +1,11 @@
+import { PairLabel } from '../../components/VenueBadge';
 import { fmtBp, fmtPrice } from '../../lib/format';
 import { Button } from '../../ui/Button';
 import { Term } from '../../ui/Term';
 import { Tooltip } from '../../ui/Tooltip';
 import { Badge, Card, Empty } from '../../ui/misc';
 import { SESSION_LABEL, signalOf } from './signal';
-import { SESSION_KIND_LABEL, type DirView, type PairSignal, type Signals, type Strategy } from './types';
+import { SESSION_KIND_LABEL, signalLegASymbol, signalLegBSymbol, signalVenueA, signalVenueB, type DirView, type PairSignal, type Signals, type Strategy } from './types';
 
 /** 一个方向的“边际 M / 第一层阈值 E₀”：M 够得着 E₀ 就标成可开 */
 function Dir({ d, sign }: { d: DirView; sign: '+' | '−' }) {
@@ -50,7 +51,7 @@ export function SignalsGrid({ pairs, onOpen }: { pairs: PairSignal[]; onOpen: (p
                 <td>
                   <div className="mk-name">{p.symbol}</div>
                   <div className="mk-sub muted">
-                    {p.meta.hl_coin} ↔ #{p.meta.lighter_market_id}
+                    <PairLabel legA={{ venue: signalVenueA(p), symbol: signalLegASymbol(p) }} legB={{ venue: signalVenueB(p), symbol: signalLegBSymbol(p) }} compact />
                   </div>
                 </td>
                 <td>

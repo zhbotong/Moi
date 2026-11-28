@@ -3,9 +3,10 @@
 mod logfile;
 
 use anyhow::{bail, Context, Result};
-use moi_api::{ApiState, CatalogCfg, FfiSignerFactory, NoSigner, SignerFactory};
+use moi_api::{ApiState, CatalogCfg, FfiSignerFactory, NoSigner, SignerFactory, VenueRegistry};
 use moi_store::Store;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,8 +15,12 @@ use std::sync::Arc;
 struct Config {
     #[serde(default)]
     server: ServerCfg,
+    /// 旧版 `[lighter]` 节点（保留兼容）；推荐使用 `[venues.lighter]`
     #[serde(default)]
     lighter: LighterCfg,
+    /// 多交易所配置：`[venues.<venue_id>]`
+    #[serde(default)]
+    venues: HashMap<String, toml::Value>,
     #[serde(default)]
     catalog: CatalogToml,
     #[serde(default)]
@@ -231,7 +236,7 @@ async fn main() -> Result<()> {
         Ok(t) => toml::from_str(&t).with_context(|| format!("解析配置 {}", cfg_path.display()))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             tracing::warn!("找不到配置 {}，使用默认值", cfg_path.display());
-            Config { server: ServerCfg::default(), lighter: LighterCfg::default(), catalog: CatalogToml::default(), strategy: StrategyToml::default(), alerts: AlertsToml::default() }
+            Config { server: ServerCfg::default(), lighter: LighterCfg::default(), venues: HashMap::new(), catalog: CatalogToml::default(), strategy: StrategyToml::default(), alerts: AlertsToml::default() }
         }
         Err(e) => bail!("读取配置 {} 失败: {e}", cfg_path.display()),
     };
@@ -278,18 +283,34 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    let signers: Arc<dyn SignerFactory> = if cfg.lighter.signer_lib.is_empty() {
+    // 优先读 `[venues.lighter] signer_lib`，缺省回退旧版 `[lighter] signer_lib`
+    let lighter_signer_lib = cfg
+        .venues
+        .get("lighter")
+        .and_then(|v| v.get("signer_lib"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| cfg.lighter.signer_lib.clone());
+
+    let signers: Arc<dyn SignerFactory> = if lighter_signer_lib.is_empty() {
         Arc::new(NoSigner)
     } else {
         // 官方签名库内嵌 Go 运行时，必须在加载前限制它的线程数
         if std::env::var_os("GOMAXPROCS").is_none() {
             std::env::set_var("GOMAXPROCS", "1");
         }
-        let path = resolve(&base, &cfg.lighter.signer_lib);
+        let path = resolve(&base, &lighter_signer_lib);
         let f = FfiSignerFactory::load(&path.to_string_lossy());
         tracing::info!("Lighter 签名库 {}: {:?}", path.display(), f.status());
         Arc::new(f)
     };
+
+    let mut registry = VenueRegistry::new();
+    registry.register(Arc::new(moi_venue_hl::plugin::HyperliquidPlugin::new()));
+    registry.register(Arc::new(moi_venue_lighter::plugin::LighterPlugin::new(signers.clone())));
+    let registry = Arc::new(registry);
+    tracing::info!("已注册 {} 个交易所插件：{}", registry.ids().len(), registry.ids().iter().map(|v| v.as_str()).collect::<Vec<_>>().join(", "));
 
     let mut ports = vec![addr.port()];
     ports.extend(&cfg.server.dev_ports);
@@ -297,6 +318,7 @@ async fn main() -> Result<()> {
         bail!("[catalog] deviation_threshold_bp 必须大于 0，stale_minutes 必须大于 0");
     }
     let state = ApiState::new(store, signers, &ports, &cfg.server.extra_allowed_hosts)?
+        .with_registry(registry)
         .with_catalog(CatalogCfg { deviation_bp: cfg.catalog.deviation_threshold_bp, stale_ms: cfg.catalog.stale_minutes as i64 * 60_000 });
 
     // 市场目录：先对已有账户补齐数据源，再起后台同步（启动 5 秒后首次同步）

@@ -1,7 +1,11 @@
-//! moi-venue-api：行情源的公共设施（事件发射、原始帧录制钩子、统计、退避）。
+//! moi-venue-api：行情源公共设施 + 多交易所插件与注册表抽象。
 
+pub mod plugin;
+pub mod registry;
 mod ws;
 
+pub use plugin::*;
+pub use registry::VenueRegistry;
 pub use ws::ws_connect;
 
 use moi_core::{Event, Payload, Venue};

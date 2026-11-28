@@ -1,18 +1,24 @@
 import { api, errorMessage } from '../../lib/api';
 import { fmtTime } from '../../lib/format';
+import { useVenues } from '../../lib/venues';
 import { Button } from '../../ui/Button';
 import { toast } from '../../ui/Toast';
 import { confirm } from '../../ui/confirm';
 import { Badge, Card } from '../../ui/misc';
-import type { Bot } from './types';
-
-const TIER = { standard: 'Standard', plus: 'Plus', premium: 'Premium' } as const;
+import { botVenues, liveStreams, type Bot } from './types';
 
 /** 实盘 Bot 的详情卡：网关状态、做过的钳制、启动对账的问题、实盘配置 */
 export function LiveInfoCard({ bot, onChanged }: { bot: Bot; onChanged: () => Promise<void> | void }) {
+  const { venueName, venueShort, byId } = useVenues();
   const l = bot.live;
   if (bot.mode !== 'live' || !l) return null;
   const st = l.status;
+  const [va, vb] = botVenues(bot);
+  const streams = liveStreams(st, [va, vb]);
+  const brokenRequired = streams.filter((s) => s.required && !s.up);
+  const legA = l.config.legs?.leg_a;
+  const legB = l.config.legs?.leg_b;
+  const tierLabel = byId(vb)?.capabilities.fee_tiers.find((t) => t.id === (legB?.fee_tier ?? l.config.lt_tier))?.label ?? (legB?.fee_tier ?? l.config.lt_tier);
 
   const forget = async () => {
     const ok = await confirm({
@@ -36,7 +42,10 @@ export function LiveInfoCard({ bot, onChanged }: { bot: Bot; onChanged: () => Pr
       <dl className="kv bd-kv">
         <dt>实盘配置</dt>
         <dd className="mono-sm">
-          账户 #{l.config.hl_account_id}（HL）· #{l.config.lt_account_id}（Lighter · {TIER[l.config.lt_tier]}）· API key 开仓 #{l.config.key_open} / 守护 #{l.config.key_guard} · 杠杆 {l.config.leverage}×{l.config.set_leverage ? '（主 dex 启动时设置；HIP-3 全仓）' : '（主 dex 不改；HIP-3 启动时设置全仓）'}
+          账户 #{legA?.account_id ?? l.config.hl_account_id}（{venueShort(va)}）· #{legB?.account_id ?? l.config.lt_account_id}（{venueShort(vb)}
+          {tierLabel ? ` · ${tierLabel}` : ''}）
+          {l.config.key_open != null && l.config.key_guard != null && (byId(vb)?.account_schema.secrets.kind === 'indexed_keys' || !l.config.legs) ? ` · API key 开仓 #${l.config.key_open} / 守护 #${l.config.key_guard}` : ''}
+          {' '}· 杠杆 {l.config.leverage}×
         </dd>
         {l.open_lots > 0 && (
           <>
@@ -57,13 +66,18 @@ export function LiveInfoCard({ bot, onChanged }: { bot: Bot; onChanged: () => Pr
           <>
             <dt>私有流</dt>
             <dd>
-              <Badge tone={st.lighter_stream_up ? 'good' : 'bad'} dot>
-                Lighter 订单流 {st.lighter_stream_up ? '已连接' : '断开'}
-              </Badge>{' '}
-              <Badge tone="neutral" dot>
-                Hyperliquid 私有流 {st.hl_stream_up ? '已连接' : '未连接（E1 不依赖它）'}
-              </Badge>
-              {!st.lighter_stream_up && <div className="lc-note pe-err">Lighter 下单的结果只来自这条流：断开期间不能恢复交易，运行中的 Bot 会被自动暂停。</div>}
+              {streams.map((s) => (
+                <span key={s.venue} style={{ marginRight: 6 }}>
+                  <Badge tone={s.up ? 'good' : s.required ? 'bad' : 'neutral'} dot>
+                    {venueName(s.venue)} 私有流 {s.up ? '已连接' : s.required ? '断开' : '未连接（非必需）'}
+                  </Badge>
+                </span>
+              ))}
+              {brokenRequired.length > 0 && (
+                <div className="lc-note pe-err">
+                  {brokenRequired.map((s) => venueName(s.venue)).join(' / ')} 订单流断开期间不能恢复交易，运行中的 Bot 会被自动暂停。
+                </div>
+              )}
             </dd>
             {st.clamps.length > 0 && (
               <>

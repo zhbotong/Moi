@@ -1,16 +1,19 @@
 import { useEffect, useState } from 'react';
+import { VenueBadge } from '../../components/VenueBadge';
 import { api, errorMessage } from '../../lib/api';
 import { fmtBp, fmtPrice, fmtTime } from '../../lib/format';
+import { useVenues } from '../../lib/venues';
 import { Button } from '../../ui/Button';
 import { Field } from '../../ui/Field';
 import { Modal } from '../../ui/Modal';
 import { toast } from '../../ui/Toast';
 import { Input, Segmented } from '../../ui/controls';
 import { Badge } from '../../ui/misc';
-import { STATE_LABEL, marketStatus, type Pair, type PairState } from './types';
+import { STATE_LABEL, marketStatus, marketSubLabel, pairLegA, pairLegB, type Pair, type PairState } from './types';
 
 /** 编辑一个匹配对：品种名、状态（启用 / 暂缓 / 黑名单）、备注。两边的市场本身不能改——要换请解除后重新匹配。 */
 export function PairEditModal({ pair, onClose, onSaved }: { pair: Pair | null; onClose: () => void; onSaved: (p: Pair) => void }) {
+  const { byId } = useVenues();
   const [symbol, setSymbol] = useState('');
   const [state, setState] = useState<PairState>('active');
   const [note, setNote] = useState('');
@@ -26,7 +29,6 @@ export function PairEditModal({ pair, onClose, onSaved }: { pair: Pair | null; o
     setBusy(false);
   }, [pair]);
 
-  // 关闭动画期间 pair 已被置空：保留最后一个，避免内容闪没
   const [shown, setShown] = useState<Pair | null>(pair);
   useEffect(() => {
     if (pair) setShown(pair);
@@ -52,6 +54,9 @@ export function PairEditModal({ pair, onClose, onSaved }: { pair: Pair | null; o
     }
   };
 
+  const legA = p ? pairLegA(p) : null;
+  const legB = p ? pairLegB(p) : null;
+
   return (
     <Modal
       open={pair !== null}
@@ -70,16 +75,28 @@ export function PairEditModal({ pair, onClose, onSaved }: { pair: Pair | null; o
         </>
       }
     >
-      {p && (
+      {p && legA && legB && (
         <div className="form-stack">
           <dl className="kv">
-            <dt>Hyperliquid</dt>
+            <dt>
+              腿 A · <VenueBadge venue={legA.exchange} compact />
+            </dt>
             <dd>
-              <code>{p.hl.symbol}</code> {p.hl_asset_id != null && <span className="muted">#{p.hl_asset_id}</span>} · {p.hl.dex || '主 dex'} · {fmtPrice(p.hl.mark_px)} <Badge tone={marketStatus(p.hl).tone}>{marketStatus(p.hl).label}</Badge>
+              <code>{legA.symbol}</code>{' '}
+              {marketSubLabel(legA, byId(legA.exchange)?.source_schema.scope_placeholder ?? '主市场') && (
+                <span className="muted">{marketSubLabel(legA, byId(legA.exchange)?.source_schema.scope_placeholder ?? '主市场')} · </span>
+              )}
+              {fmtPrice(legA.mark_px)} <Badge tone={marketStatus(legA).tone}>{marketStatus(legA).label}</Badge>
             </dd>
-            <dt>Lighter</dt>
+            <dt>
+              腿 B · <VenueBadge venue={legB.exchange} compact />
+            </dt>
             <dd>
-              <code>{p.lt.symbol}</code> <span className="muted">#{p.lt.ext_id}</span> · {fmtPrice(p.lt.mark_px)} <Badge tone={marketStatus(p.lt).tone}>{marketStatus(p.lt).label}</Badge>
+              <code>{legB.symbol}</code>{' '}
+              {marketSubLabel(legB, byId(legB.exchange)?.source_schema.scope_placeholder ?? '主市场') && (
+                <span className="muted">{marketSubLabel(legB, byId(legB.exchange)?.source_schema.scope_placeholder ?? '主市场')} · </span>
+              )}
+              {fmtPrice(legB.mark_px)} <Badge tone={marketStatus(legB).tone}>{marketStatus(legB).label}</Badge>
             </dd>
             <dt>上次校验</dt>
             <dd className="muted">{p.dev_at ? `${fmtBp(p.dev_bp)}（${p.dev_basis === 'mid' ? '实时中间价' : '同步标记价'}）· ${fmtTime(p.dev_at)}${p.dev_confirmed ? ' · 价差超阈值，已二次确认' : ''}` : '没有校验记录'}</dd>

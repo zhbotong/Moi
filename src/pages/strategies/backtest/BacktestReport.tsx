@@ -4,6 +4,7 @@ import { StackBar } from '../../../charts/StackBar';
 import { api, errorMessage } from '../../../lib/api';
 import { fmt, fmtBp, fmtPnl, fmtTime, pnlClass } from '../../../lib/format';
 import { usePolling } from '../../../lib/usePolling';
+import { useVenues } from '../../../lib/venues';
 import { IconButton } from '../../../ui/Button';
 import { Drawer } from '../../../ui/Modal';
 import { Badge, Card, Empty, Skeleton, type BadgeTone } from '../../../ui/misc';
@@ -29,11 +30,28 @@ function Kpi({ label, children, sub }: { label: string; children: React.ReactNod
 const minutes = (m: number) => (m >= 120 ? `${(m / 60).toFixed(1)} 小时` : `${m.toFixed(1)} 分钟`);
 
 function Result({ r, job }: { r: Report; job: JobDetail }) {
+  const { venueShort } = useVenues();
   const [page, setPage] = useState(0);
   const times = useMemo(() => r.equity_curve.map((p) => p[0]), [r]);
   const reasons = Object.entries(r.by_reason).sort((a, b) => b[1] - a[1]);
   const pages = Math.max(1, Math.ceil(r.closed.length / PAGE));
   const rows = r.closed.slice(page * PAGE, page * PAGE + PAGE);
+  const va = job.config?.venue_a ?? 'hyperliquid';
+  const vb = job.config?.venue_b ?? 'lighter';
+  const shortA = venueShort(va);
+  const shortB = venueShort(vb);
+  const latencySummary = job.config
+    ? job.config.paper.latencies_ms
+      ? Object.entries(job.config.paper.latencies_ms)
+          .map(([v, ms]) => `${venueShort(v)} ${ms}ms`)
+          .join(' / ')
+      : `${shortA} ${job.config.paper.hl_latency_ms}ms / ${shortB} ${job.config.paper.lighter_latency_ms}ms`
+    : '';
+  const feedsSummary = job.config
+    ? job.config.feeds
+      ? Object.values(job.config.feeds).join(' + ')
+      : `${job.config.hl_feed} + ${job.config.lt_feed}`
+    : '—';
 
   return (
     <div className="bd-stack">
@@ -42,7 +60,7 @@ function Result({ r, job }: { r: Report; job: JobDetail }) {
       </div>
       {r.frames === 0 || r.trades === 0 ? (
         <div className="callout callout-warn">
-          这段行情里一笔都没有成交（共回放 {fmt(r.frames)} 帧）。可能是：预热还没完成（模板要先攒够样本才会出信号）、价差始终没有超过阈值，或者范围从 Lighter 连接中间开始、盘口不可用。
+          这段行情里一笔都没有成交（共回放 {fmt(r.frames)} 帧）。可能是：预热还没完成（模板要先攒够样本才会出信号）、价差始终没有超过阈值，或者范围从行情连接中间开始、增量盘口不可用。
         </div>
       ) : null}
       <Verdict r={r} job={job} />
@@ -161,7 +179,7 @@ function Result({ r, job }: { r: Report; job: JobDetail }) {
                 {rows.map((c, i) => (
                   <tr key={`${c.close_ts}-${i}`}>
                     <td>
-                      {c.pair} <span className="muted">{c.dir === '+' ? '卖 HL 买 Lighter' : '买 HL 卖 Lighter'}</span>
+                      {c.pair} <span className="muted">{c.dir === '+' ? `卖 ${shortA} 买 ${shortB}` : `买 ${shortA} 卖 ${shortB}`}</span>
                     </td>
                     <td className="muted">{fmtTime(c.open_ts)}</td>
                     <td className="muted">{fmtTime(c.close_ts)}</td>
@@ -195,10 +213,10 @@ function Result({ r, job }: { r: Report; job: JobDetail }) {
           <dd>E1 吃单</dd>
           <dt>纸面交易所</dt>
           <dd className="mono-sm">
-            {job.config ? `权益 $${fmt(job.config.paper.init_equity_usd)} · 延迟 HL ${job.config.paper.hl_latency_ms}ms / Lighter ${job.config.paper.lighter_latency_ms}ms · 抖动 ${job.config.paper.jitter_ms}ms · 吃单比例 ${job.config.paper.depth_haircut} · 种子 ${job.config.paper.seed}` : '—'}
+            {job.config ? `权益 $${fmt(job.config.paper.init_equity_usd)} · 延迟 ${latencySummary} · 抖动 ${job.config.paper.jitter_ms}ms · 吃单比例 ${job.config.paper.depth_haircut} · 种子 ${job.config.paper.seed}` : '—'}
           </dd>
           <dt>数据来源</dt>
-          <dd className="mono-sm">{job.config ? `${job.config.hl_feed} + ${job.config.lt_feed}` : '—'}</dd>
+          <dd className="mono-sm">{feedsSummary}</dd>
         </dl>
         <p className="muted bd-foot">同样的录制 + 同样的输入，重跑一次报告逐字节一致。</p>
       </Card>

@@ -133,3 +133,77 @@
   border-color: color-mix(in srgb, var(--bad) 42%, transparent);
   background: color-mix(in srgb, var(--bad) 9%, transparent);
 }
+
+/* ───────── 跨交易所配对标签 ───────── */
+.pair-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.pair-leg {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.pair-leg-venue {
+  display: inline-block;
+  padding: 0 4px;
+  border-radius: var(--r1);
+  background: var(--bg-3);
+  color: var(--fg-2);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.5;
+}
+
+.pair-leg-sep {
+  color: var(--fg-3);
+}
+
+/* ───────── 分交易所摘要条 / 熔断操作 ───────── */
+.venue-summary-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-2);
+}
+
+.venue-summary-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r2);
+  background: var(--bg-1);
+  color: var(--fg);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+}
+
+.venue-summary-item:hover {
+  border-color: var(--accent-line);
+}
+
+.ov-sys-feeds {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  justify-content: flex-end;
+}
+
+.rk-venue-kill {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.rk-vk-acts {
+  display: inline-flex;
+  gap: 6px;
+}

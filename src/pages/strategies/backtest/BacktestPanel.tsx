@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
+import { PairLabel, VenueBadge } from '../../../components/VenueBadge';
 import { api, errorMessage } from '../../../lib/api';
 import { fmtPnl, fmtTime, pnlClass } from '../../../lib/format';
 import { usePolling } from '../../../lib/usePolling';
+import { useVenues, type VenueId } from '../../../lib/venues';
 import { Button, IconButton } from '../../../ui/Button';
 import { DatePicker } from '../../../ui/DatePicker';
 import { Dropdown } from '../../../ui/Dropdown';
@@ -13,16 +15,20 @@ import { confirm } from '../../../ui/confirm';
 import { Checkbox, Segmented } from '../../../ui/controls';
 import { Badge, Card, Empty, Skeleton, type BadgeTone } from '../../../ui/misc';
 import { PaperFields, paperFromText, paperToText, type PaperText } from '../../bots/PaperFields';
-import { STATE_LABEL } from '../../markets/types';
+import { STATE_LABEL, marketScope, pairLegA, pairLegB } from '../../markets/types';
 import { SESSION_KIND_LABEL, type Pair, type SessionKind, type Strategy } from '../types';
 import { BacktestReport } from './BacktestReport';
 import { JOB_STATUS_LABEL, MAX_RANGE_HOURS, type Job, type JobStatus, type RecorderStatus, type Recording } from './types';
 
 const STATUS_TONE: Record<JobStatus, BadgeTone> = { queued: 'neutral', running: 'info', done: 'good', failed: 'bad', cancelled: 'neutral' };
 const HOUR = 3_600_000;
-const defaultKind = (p: Pair): SessionKind => (p.hl.dex === '' ? '24x7' : 'nyse');
+const defaultKind = (p: Pair): SessionKind => {
+  const legA = pairLegA(p);
+  const extraKind = legA.extra?.default_session_kind;
+  if (extraKind === 'nyse' || extraKind === '24x7') return extraKind;
+  return marketScope(legA) === '' ? '24x7' : 'nyse';
+};
 const fmtBytes = (n: number) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1e3))} KB`);
-const VENUE = { hyperliquid: 'Hyperliquid', lighter: 'Lighter' } as const;
 
 /** 本地时间的“日期 + 整点”→ 毫秒 */
 const at = (day: Date, hour: number) => new Date(day.getFullYear(), day.getMonth(), day.getDate(), hour).getTime();
@@ -32,6 +38,7 @@ const at = (day: Date, hour: number) => new Date(day.getFullYear(), day.getMonth
  * 回测是**样本内**的——它只回答“这套参数在那段行情上会怎样”，不能证明“以后也会这样”。
  */
 export function BacktestPanel({ strategy, pairs }: { strategy: Strategy; pairs: Pair[] }) {
+  const { venueName, capabilities } = useVenues();
   const [jobs, setJobs] = useState<Job[] | null>(null);
   const [recs, setRecs] = useState<Recording[]>([]);
   const [recorder, setRecorder] = useState<RecorderStatus | null>(null);
@@ -63,13 +70,34 @@ export function BacktestPanel({ strategy, pairs }: { strategy: Strategy; pairs: 
   const active = jobs?.some((j) => j.status === 'queued' || j.status === 'running') ?? false;
   usePolling(load, active ? 1000 : 5000);
 
-  /** 两边都录到的时间范围（回测需要两个交易所的数据） */
+  /** 当前所选匹配对涉及的所有交易所（去重）；未选时按全部已录制交易所估算 */
+  const activeVenues = useMemo<VenueId[]>(() => {
+    const pickedPairs = pairs.filter((p) => picked.has(p.id));
+    if (pickedPairs.length > 0) {
+      const s = new Set<VenueId>();
+      for (const p of pickedPairs) {
+        s.add(pairLegA(p).exchange);
+        s.add(pairLegB(p).exchange);
+      }
+      return [...s];
+    }
+    const recorded = [...new Set(recs.map((r) => r.venue))];
+    return recorded.length >= 2 ? recorded : ['hyperliquid', 'lighter'];
+  }, [pairs, picked, recs]);
+
+  /** 所选匹配对涉及的所有交易所都有录制数据的交集时间范围 */
   const span = useMemo(() => {
-    const hl = recs.filter((r) => r.venue === 'hyperliquid');
-    const lt = recs.filter((r) => r.venue === 'lighter');
-    if (!hl.length || !lt.length) return null;
-    return { from: Math.max(Math.min(...hl.map((r) => r.first_ms)), Math.min(...lt.map((r) => r.first_ms))), to: Math.min(Math.max(...hl.map((r) => r.last_ms)), Math.max(...lt.map((r) => r.last_ms))) };
-  }, [recs]);
+    if (activeVenues.length === 0) return null;
+    let from = -Infinity;
+    let to = Infinity;
+    for (const v of activeVenues) {
+      const list = recs.filter((r) => r.venue === v);
+      if (list.length === 0) return null;
+      from = Math.max(from, Math.min(...list.map((r) => r.first_ms)));
+      to = Math.min(to, Math.max(...list.map((r) => r.last_ms)));
+    }
+    return from <= to ? { from, to } : null;
+  }, [recs, activeVenues]);
 
   // 打开时按模板的观察对初始化勾选（只做一次；之后用户的勾选不能被轮询带来的新数组重置）
   const watchRef = useRef(strategy.watch);
@@ -112,7 +140,7 @@ export function BacktestPanel({ strategy, pairs }: { strategy: Strategy; pairs: 
         pairs: pairs.filter((p) => picked.has(p.id)).map((p) => ({ pair_id: p.id, session_kind: picked.get(p.id) })),
         from_ms: fromMs,
         to_ms: toMs,
-        paper: paperFromText(paper),
+        paper: paperFromText(paper, activeVenues, (v) => capabilities(v)?.default_latency_ms ?? 500),
       };
       const r = await api.post<{ job: Job }>('/api/backtests', body);
       toast.success(`已排队：回测 #${r.job.id}`);
@@ -168,7 +196,7 @@ export function BacktestPanel({ strategy, pairs }: { strategy: Strategy; pairs: 
         </>
       ),
     );
-  else if (!span) blockers.push('回测要两个交易所的录制都有：现在只录到了一边，等另一边录出来');
+  else if (!span) blockers.push(`回测需要所涉及交易所（${activeVenues.map(venueName).join('、')}）同时有重叠的录制数据`);
   if (picked.size === 0) blockers.push('先选至少一个匹配对');
   if (fromMs == null && span) blockers.push('选一个起点日期');
   const canRun = blockers.length === 0;
@@ -198,7 +226,7 @@ export function BacktestPanel({ strategy, pairs }: { strategy: Strategy; pairs: 
           <ul className="bt-recs">
             {recs.map((r) => (
               <li key={r.feed}>
-                <Badge tone="accent">{VENUE[r.venue]}</Badge>
+                <VenueBadge venue={r.venue} tone="accent" />
                 <span className="mono-sm">{r.feed.replace(/^[a-z]+_/, '')}</span>
                 <span className="muted">
                   {fmtTime(r.first_ms)} → {fmtTime(r.last_ms)}（{r.files} 个小时文件，{fmtBytes(r.bytes)}）
@@ -212,12 +240,14 @@ export function BacktestPanel({ strategy, pairs }: { strategy: Strategy; pairs: 
 
       <Card title="新建回测">
         <div className="bt-form">
-          <Field label="匹配对" hint="只能选市场目录里已确认的对；一次回测里的所有对必须来自同一个 Hyperliquid 数据源和同一个 Lighter 数据源。">
+          <Field label="匹配对" hint="只能选市场目录里已确认的对；一次回测里的所有对必须来自同一对交易所数据源。">
             {pairs.length === 0 ? (
               <p className="muted">还没有匹配对。</p>
             ) : (
               <ul className="wm bt-pairs">
                 {pairs.map((p) => {
+                  const legA = pairLegA(p);
+                  const legB = pairLegB(p);
                   const on = picked.has(p.id);
                   const kind = picked.get(p.id) ?? defaultKind(p);
                   return (
@@ -230,7 +260,7 @@ export function BacktestPanel({ strategy, pairs }: { strategy: Strategy; pairs: 
                             {p.state !== 'active' && <Badge tone="warn">{STATE_LABEL[p.state]}</Badge>}
                           </span>
                           <span className="mk-sub muted">
-                            {p.hl.symbol} ↔ {p.lt.symbol}
+                            <PairLabel legA={{ venue: legA.exchange, symbol: legA.symbol }} legB={{ venue: legB.exchange, symbol: legB.symbol }} compact />
                           </span>
                         </span>
                       </label>
@@ -271,9 +301,9 @@ export function BacktestPanel({ strategy, pairs }: { strategy: Strategy; pairs: 
               {outside && <b className="bt-warn">　范围完全在录制之外，会得到“没有录制数据”。</b>}
             </p>
           )}
-          <p className="muted bt-span">起点最好落在一次行情连接建立之后：Lighter 的盘口要靠连接建立时的快照起步，范围从连接中间开始时，前面一段盘口不可用。</p>
+          <p className="muted bt-span">起点最好落在一次行情连接建立之后：依赖增量盘口快照的交易所从连接中间开始时，前面一段盘口不可用。</p>
 
-          <PaperFields value={paper} onChange={setPaper} />
+          <PaperFields value={paper} onChange={setPaper} venues={activeVenues} />
 
           {formErr && (
             <p className="form-err" role="alert">

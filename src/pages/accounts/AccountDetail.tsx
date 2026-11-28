@@ -1,12 +1,14 @@
-import { useCallback, useEffect, useState } from 'react';
+import { Fragment, useCallback, useEffect, useState } from 'react';
+import { VenueBadge } from '../../components/VenueBadge';
 import { Icon, type IconName } from '../../icons';
 import { api, errorMessage } from '../../lib/api';
 import { cn } from '../../lib/cn';
 import { fmt, fmtSigned, fmtTime, fmtUsd, shortAddr } from '../../lib/format';
+import { useVenues } from '../../lib/venues';
 import { Button } from '../../ui/Button';
 import { Drawer } from '../../ui/Modal';
 import { Badge, Skeleton } from '../../ui/misc';
-import { EXCHANGE_NAME, slotLabel, type Account, type CheckStatus, type Overview } from './types';
+import { slotLabel, type Account, type CheckStatus, type Overview } from './types';
 
 const CHECK_ICON: Record<CheckStatus, IconName> = { ok: 'checkCircle', warn: 'alert', fail: 'xCircle', skip: 'info' };
 const CHECK_LABEL: Record<CheckStatus, string> = { ok: '通过', warn: '注意', fail: '失败', skip: '跳过' };
@@ -22,6 +24,7 @@ interface Props {
 }
 
 export function AccountDetail({ account, open, unlocked, verifying, onClose, onVerify, onEdit }: Props) {
+  const { byId } = useVenues();
   // 关闭动画期间 account 可能已经被置空：保留最后一个，避免内容闪没
   const [shown, setShown] = useState<Account | null>(account);
   useEffect(() => {
@@ -54,8 +57,15 @@ export function AccountDetail({ account, open, unlocked, verifying, onClose, onV
   }, [open, id, loadOverview]);
 
   if (!a) return null;
-  const p = a.params;
+  const p = a.params ?? {};
   const last = a.last_check;
+  const venue = byId(a.exchange);
+  const schema = venue?.account_schema;
+  const availLabel = venue?.capabilities.available_label ?? '可用余额';
+
+  // 详情底部的地址显示：从 schema 的 address 类型参数里取第一个非空值
+  const addrParam = schema?.params.find((f) => f.kind === 'address' && typeof p[f.key] === 'string' && p[f.key]);
+  const footerAddr = addrParam ? String(p[addrParam.key]) : null;
 
   return (
     <Drawer
@@ -65,7 +75,7 @@ export function AccountDetail({ account, open, unlocked, verifying, onClose, onV
       title={
         <span className="detail-title">
           {a.label}
-          <Badge tone="neutral">{EXCHANGE_NAME[a.exchange]}</Badge>
+          <VenueBadge venue={a.exchange} />
           {!a.enabled && <Badge tone="warn">已停用</Badge>}
         </span>
       }
@@ -90,36 +100,33 @@ export function AccountDetail({ account, open, unlocked, verifying, onClose, onV
           <dd>
             <code>{a.resolved_rest ?? '—'}</code>
           </dd>
-          {a.exchange === 'hyperliquid' ? (
+          {(schema?.params ?? []).map((f) => {
+            if (f.key === 'chain_id') return null; // 下面统一用 resolved_chain_id 显示
+            const raw = p[f.key];
+            const empty = raw == null || String(raw) === '';
+            if (empty && !f.required && f.kind !== 'scope') return null;
+            return (
+              <Fragment key={f.key}>
+                <dt>{f.label.replace(/（可选）$/, '')}</dt>
+                <dd>{empty ? <span className="muted">{f.kind === 'scope' ? '默认' : '未填写'}</span> : <code>{String(raw)}</code>}</dd>
+              </Fragment>
+            );
+          })}
+          {(schema?.readonly_params ?? []).map((f) => {
+            const raw = p[f.key];
+            const empty = raw == null || String(raw) === '';
+            return (
+              <Fragment key={f.key}>
+                <dt>{f.label}</dt>
+                <dd>{empty ? <span className="muted">未保存</span> : <code>{String(raw)}</code>}</dd>
+              </Fragment>
+            );
+          })}
+          {a.resolved_chain_id != null && (
             <>
-              <dt>账户地址</dt>
-              <dd>
-                <code>{p.address}</code>
-              </dd>
-              <dt>dex</dt>
-              <dd>{p.dex ? <code>{p.dex}</code> : <span className="muted">主 perp</span>}</dd>
-              {p.vault_address && (
-                <>
-                  <dt>子账户 / vault</dt>
-                  <dd>
-                    <code>{p.vault_address}</code>
-                  </dd>
-                </>
-              )}
-              <dt>agent 地址</dt>
-              <dd>{p.agent_address ? <code>{p.agent_address}</code> : <span className="muted">未保存 agent 私钥</span>}</dd>
-            </>
-          ) : (
-            <>
-              <dt>account_index</dt>
-              <dd>
-                <code>{p.account_index}</code>
-              </dd>
-              <dt>L1 地址</dt>
-              <dd>{p.l1_address ? <code>{p.l1_address}</code> : <span className="muted">未填写</span>}</dd>
               <dt>chain_id</dt>
               <dd>
-                <code>{a.resolved_chain_id ?? '—'}</code>
+                <code>{a.resolved_chain_id}</code>
               </dd>
             </>
           )}
@@ -198,7 +205,7 @@ export function AccountDetail({ account, open, unlocked, verifying, onClose, onV
                 <span className="mini-kpi-v">{fmtUsd(ov.margin_used_usd)}</span>
               </div>
               <div className="mini-kpi">
-                <span className="mini-kpi-l">{ov.exchange === 'hyperliquid' ? '可提余额' : '可用余额'}</span>
+                <span className="mini-kpi-l">{availLabel}</span>
                 <span className="mini-kpi-v">{fmtUsd(ov.available_usd)}</span>
               </div>
               {ov.rate_limit && (
@@ -247,7 +254,10 @@ export function AccountDetail({ account, open, unlocked, verifying, onClose, onV
             ) : (
               !ov.errors.length && <p className="muted dsec-empty">当前没有持仓。</p>
             )}
-            <p className="muted ov-time">更新于 {fmtTime(ov.fetched_at)} · 地址 {shortAddr(a.exchange === 'hyperliquid' ? p.address : p.l1_address)}</p>
+            <p className="muted ov-time">
+              更新于 {fmtTime(ov.fetched_at)}
+              {footerAddr ? ` · 地址 ${shortAddr(footerAddr)}` : ''}
+            </p>
           </>
         )}
       </section>

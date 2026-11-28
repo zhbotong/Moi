@@ -3,12 +3,32 @@ import { api, BackendDownError, errorMessage } from '../../lib/api';
 import { useFreshness } from '../../lib/useFreshness';
 import type { Pair, RuntimeStatus, SchemaField } from '../strategies/types';
 
+export interface VenueExposureRow {
+  venue: string;
+  live_notional_usd: number;
+  paper_notional_usd: number;
+  bots: number;
+}
+
+export interface AccountExposureRow {
+  account_id: number;
+  label: string;
+  venue: string;
+  notional_usd: number;
+  equity_usd?: number | null;
+}
+
 /** 与 `GET /api/risk` 一一对应 */
 export interface RiskData {
   limits: Record<string, unknown>;
   version: number;
-  /** 0 = 没有 kill；1–4 = kill 等级 */
+  /** 0 = 没有 kill；1–4 = 全局 kill 等级 */
   kill_level: number;
+  /** 可选：分范围 kill 状态（含单交易所熔断） */
+  kills?: {
+    global: number;
+    by_venue?: Record<string, number>;
+  };
   fields: SchemaField[];
   exposure: {
     bots: { id: number; name: string; live: boolean; state: string; notional_usd: number; paused: boolean; kill: string }[];
@@ -18,6 +38,8 @@ export interface RiskData {
     max_total_notional_usd: number;
     /** 实盘的上限：风控里设的总名义额，再被配置文件的 live_max_total_notional_usd 压低 */
     max_live_total_notional_usd: number;
+    by_venue?: VenueExposureRow[];
+    by_account?: AccountExposureRow[];
   };
   disabled_pairs: { market_pair_id: number; symbol: string | null; reason: string; updated_at: number }[];
 }

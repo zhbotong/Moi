@@ -107,13 +107,41 @@ pub(crate) async fn require_live_confirm(st: &ApiState, strategy_id: Option<i64>
 // ---------------------------------------------------------------- 配置
 
 #[derive(Deserialize)]
+pub struct LiveLegReq {
+    account_id: i64,
+    #[serde(default)]
+    #[allow(dead_code)]
+    venue: Option<String>,
+    #[serde(default)]
+    fee_tier: Option<String>,
+    #[serde(default)]
+    key_open: Option<i64>,
+    #[serde(default)]
+    key_guard: Option<i64>,
+    #[serde(default)]
+    set_leverage: Option<bool>,
+}
+
+#[derive(Deserialize)]
+pub struct LiveLegsReq {
+    leg_a: LiveLegReq,
+    leg_b: LiveLegReq,
+}
+
+#[derive(Deserialize)]
 pub struct LiveConfigReq {
-    hl_account_id: i64,
-    lt_account_id: i64,
+    #[serde(default)]
+    legs: Option<LiveLegsReq>,
+    #[serde(default)]
+    hl_account_id: Option<i64>,
+    #[serde(default)]
+    lt_account_id: Option<i64>,
     #[serde(default = "default_tier")]
     lt_tier: String,
-    key_open: i64,
-    key_guard: i64,
+    #[serde(default)]
+    key_open: Option<i64>,
+    #[serde(default)]
+    key_guard: Option<i64>,
     #[serde(default = "default_leverage")]
     leverage: i64,
     #[serde(default)]
@@ -143,10 +171,26 @@ pub async fn put_config(State(st): State<ApiState>, ConnectInfo(remote): Remote,
     if rt.bot_running(id) {
         return Err(ApiError::conflict("bot_running", "Bot 正在运行，先停止再改实盘配置"));
     }
-    if parse_tier(&req.lt_tier).is_none() {
+    let hl_id = req
+        .legs
+        .as_ref()
+        .map(|l| l.leg_a.account_id)
+        .or(req.hl_account_id)
+        .ok_or_else(|| ApiError::unprocessable("unknown_account", "缺少 Leg A（Hyperliquid）账户"))?;
+    let lt_id = req
+        .legs
+        .as_ref()
+        .map(|l| l.leg_b.account_id)
+        .or(req.lt_account_id)
+        .ok_or_else(|| ApiError::unprocessable("unknown_account", "缺少 Leg B（Lighter）账户"))?;
+    let lt_tier = req.legs.as_ref().and_then(|l| l.leg_b.fee_tier.clone()).unwrap_or(req.lt_tier);
+    let key_open = req.legs.as_ref().and_then(|l| l.leg_b.key_open).or(req.key_open).unwrap_or(0);
+    let key_guard = req.legs.as_ref().and_then(|l| l.leg_b.key_guard).or(req.key_guard).unwrap_or(0);
+    let set_leverage = req.legs.as_ref().and_then(|l| l.leg_a.set_leverage).unwrap_or(req.set_leverage);
+    if parse_tier(&lt_tier).is_none() {
         return Err(ApiError::unprocessable("invalid_tier", "Lighter 费率档只能是 standard / plus / premium"));
     }
-    for (name, k) in [("开仓", req.key_open), ("守护", req.key_guard)] {
+    for (name, k) in [("开仓", key_open), ("守护", key_guard)] {
         if !(0..=254).contains(&k) {
             return Err(ApiError::unprocessable("invalid_key_index", format!("{name} key 的编号要在 0–254 之间")));
         }
@@ -154,7 +198,6 @@ pub async fn put_config(State(st): State<ApiState>, ConnectInfo(remote): Remote,
     if !(1..=20).contains(&req.leverage) {
         return Err(ApiError::unprocessable("invalid_leverage", "杠杆要在 1–20 之间"));
     }
-    let (hl_id, lt_id) = (req.hl_account_id, req.lt_account_id);
     let (hl, lt) = db(&st, move |s| Ok((s.get_account(hl_id)?, s.get_account(lt_id)?))).await?;
     let hl = hl.ok_or_else(|| ApiError::unprocessable("unknown_account", "Hyperliquid 账户不存在"))?;
     let lt = lt.ok_or_else(|| ApiError::unprocessable("unknown_account", "Lighter 账户不存在"))?;
@@ -162,7 +205,7 @@ pub async fn put_config(State(st): State<ApiState>, ConnectInfo(remote): Remote,
         return Err(ApiError::unprocessable("wrong_exchange", "第一个账户必须是 Hyperliquid，第二个必须是 Lighter"));
     }
     let sizing = serde_json::from_str::<moi_trader::BotSizing>(&bot.sizing_json).ok();
-    let input = BotLiveInput { hl_account_id: hl_id, lt_account_id: lt_id, lt_tier: req.lt_tier, key_open: req.key_open, key_guard: req.key_guard, leverage: sizing.as_ref().map_or(req.leverage, |s| s.leverage as i64), set_leverage: sizing.is_some() || req.set_leverage };
+    let input = BotLiveInput { hl_account_id: hl_id, lt_account_id: lt_id, lt_tier, key_open, key_guard, leverage: sizing.as_ref().map_or(req.leverage, |s| s.leverage as i64), set_leverage: sizing.is_some() || set_leverage };
     let row = db(&st, move |s| s.put_bot_live(id, &input, now())).await?;
     audit(&st, remote, "bot.live.config", &bot.name, &format!("HL「{}」· Lighter「{}」· key {}/{} · 杠杆 {}{}", hl.label, lt.label, row.key_open, row.key_guard, row.leverage, if row.set_leverage { "（启动时设置）" } else { "" })).await;
     Ok(Json(row))

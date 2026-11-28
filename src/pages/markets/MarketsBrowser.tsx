@@ -1,19 +1,22 @@
 import { useEffect, useMemo, useState } from 'react';
+import { VenueBadge } from '../../components/VenueBadge';
 import { api, errorMessage } from '../../lib/api';
 import { cn } from '../../lib/cn';
 import { fmt, fmtBp, fmtCompact, fmtPrice } from '../../lib/format';
+import { useVenues } from '../../lib/venues';
 import { Button } from '../../ui/Button';
 import { Select } from '../../ui/Select';
 import { Input, Segmented } from '../../ui/controls';
 import { Badge, Card, Empty, Skeleton } from '../../ui/misc';
-import { EXCHANGE_NAME, marketStatus, type ExchangeId, type Market, type Source } from './types';
+import { marketScope, marketStatus, sourceScope, type Market, type Source } from './types';
 
 const PAGE = 25;
 type StatusFilter = 'all' | 'tradable' | 'inactive';
 
-/** 浏览某个交易所的市场目录（来自最近一次同步的快照）：数据源过滤、搜索、状态过滤、分页 */
-export function MarketsBrowser({ exchange, sources, version, onOpenSources }: { exchange: ExchangeId; sources: Source[]; version: number; /** 没有数据源时的出路：切到页面的「数据源」标签 */ onOpenSources?: () => void }) {
-  const mine = useMemo(() => sources.filter((s) => s.exchange === exchange), [sources, exchange]);
+/** 跨交易所市场浏览与对比：按交易所、数据源、关键词与状态筛选，支持跨所横向对比同一标的。 */
+export function MarketsBrowser({ sources, version, onOpenSources }: { sources: Source[]; version: number; onOpenSources?: () => void }) {
+  const { venues, byId, venueName } = useVenues();
+  const [venue, setVenue] = useState<string>('all');
   const [source, setSource] = useState<string>('all');
   const [q, setQ] = useState('');
   const [dq, setDq] = useState('');
@@ -23,20 +26,31 @@ export function MarketsBrowser({ exchange, sources, version, onOpenSources }: { 
   const [total, setTotal] = useState(0);
   const [err, setErr] = useState<string | null>(null);
 
-  // 搜索框防抖
+  const venueOptions = useMemo(() => {
+    const known = new Map(venues.map((v) => [v.id, v.name]));
+    for (const s of sources) {
+      if (!known.has(s.exchange)) known.set(s.exchange, venueName(s.exchange));
+    }
+    return [{ value: 'all', label: '全部交易所' }, ...Array.from(known.entries()).map(([value, label]) => ({ value, label }))];
+  }, [venues, sources, venueName]);
+
+  const mine = useMemo(() => (venue === 'all' ? sources : sources.filter((s) => s.exchange === venue)), [sources, venue]);
+  const selectedVenueMeta = venue === 'all' ? undefined : byId(venue);
+  const showScopeCol = venue !== 'all' && Boolean(selectedVenueMeta?.source_schema.has_scope);
+
   useEffect(() => {
     const h = window.setTimeout(() => setDq(q), 300);
     return () => window.clearTimeout(h);
   }, [q]);
-  useEffect(() => setPage(0), [source, dq, status, exchange]);
-  // 数据源被删除后，选中的下拉项失效 → 回到「全部」
+  useEffect(() => setPage(0), [venue, source, dq, status]);
   useEffect(() => {
     if (source !== 'all' && !mine.some((s) => String(s.id) === source)) setSource('all');
   }, [mine, source]);
 
   useEffect(() => {
     let live = true;
-    const params = new URLSearchParams({ exchange, status, limit: String(PAGE), offset: String(page * PAGE) });
+    const params = new URLSearchParams({ status, limit: String(PAGE), offset: String(page * PAGE) });
+    if (venue !== 'all') params.set('exchange', venue);
     if (source !== 'all') params.set('source_ids', source);
     if (dq.trim()) params.set('q', dq.trim());
     api
@@ -51,25 +65,30 @@ export function MarketsBrowser({ exchange, sources, version, onOpenSources }: { 
     return () => {
       live = false;
     };
-  }, [exchange, source, dq, status, page, version]);
+  }, [venue, source, dq, status, page, version]);
 
   const pages = Math.max(1, Math.ceil(total / PAGE));
-  const isHl = exchange === 'hyperliquid';
+  const title = venue === 'all' ? `全部市场 · ${total}` : `${venueName(venue)} 市场 · ${total}`;
 
   return (
     <Card
-      title={`${EXCHANGE_NAME[exchange]} 市场 · ${total}`}
+      title={title}
       flush
       extra={
         <>
-          <Input icon="search" size="sm" clearable value={q} onChange={setQ} placeholder="搜索市场" aria-label="搜索市场" className="rank-search" />
+          <Input icon="search" size="sm" clearable value={q} onChange={setQ} placeholder="搜索市场（跨所对比）" aria-label="搜索市场" className="rank-search" />
+          {venueOptions.length > 4 ? (
+            <Select<string> size="sm" prefix="交易所" aria-label="按交易所筛选" value={venue} onChange={setVenue} options={venueOptions} />
+          ) : (
+            <Segmented<string> size="sm" aria-label="按交易所筛选" value={venue} onChange={setVenue} options={venueOptions} />
+          )}
           <Select<string>
             size="sm"
             prefix="数据源"
             aria-label="按数据源筛选"
             value={source}
             onChange={setSource}
-            options={[{ value: 'all', label: '全部' }, ...mine.map((s) => ({ value: String(s.id), label: s.dex ? s.dex : s.label }))]}
+            options={[{ value: 'all', label: '全部' }, ...mine.map((s) => ({ value: String(s.id), label: sourceScope(s) || s.label }))]}
           />
           <Segmented<StatusFilter>
             size="sm"
@@ -98,8 +117,8 @@ export function MarketsBrowser({ exchange, sources, version, onOpenSources }: { 
       ) : mine.length === 0 ? (
         <Empty
           icon="layers"
-          title={`还没有 ${EXCHANGE_NAME[exchange]} 数据源`}
-          description="到「数据源」标签追加一个，或在账户管理里添加这个交易所的账户（会自动派生数据源）。"
+          title={venue === 'all' ? '还没有数据源' : `还没有 ${venueName(venue)} 数据源`}
+          description="到「数据源」标签追加一个，或在账户管理里添加对应交易所的账户（会自动派生数据源）。"
           actions={
             onOpenSources && (
               <Button variant="primary" icon="plug" onClick={onOpenSources}>
@@ -117,7 +136,8 @@ export function MarketsBrowser({ exchange, sources, version, onOpenSources }: { 
               <thead>
                 <tr>
                   <th>市场</th>
-                  {isHl && <th>dex</th>}
+                  {venue === 'all' && <th>交易所</th>}
+                  {showScopeCol && <th>{selectedVenueMeta?.source_schema.scope_label ?? '作用域'}</th>}
                   <th className="num">标记价</th>
                   <th className="num">24h 成交额</th>
                   <th className="num">未平仓量</th>
@@ -131,13 +151,21 @@ export function MarketsBrowser({ exchange, sources, version, onOpenSources }: { 
               <tbody>
                 {rows.map((m) => {
                   const st = marketStatus(m);
+                  const sc = marketScope(m);
+                  const scopeDefault = byId(m.exchange)?.source_schema.scope_placeholder ?? '主市场';
+                  const subId = m.extra?.asset_id != null ? `#${String(m.extra.asset_id)}` : m.ext_id !== m.symbol ? `#${m.ext_id}` : '';
                   return (
                     <tr key={m.id} className={cn(!m.tradable && 'is-off')}>
                       <td>
                         <div className="mk-name">{m.symbol}</div>
-                        <div className="mk-sub muted">{isHl ? (m.extra?.asset_id != null ? `#${String(m.extra.asset_id)}` : '') : `#${m.ext_id}`}</div>
+                        {subId && <div className="mk-sub muted">{subId}</div>}
                       </td>
-                      {isHl && <td className="muted">{m.dex || '主 dex'}</td>}
+                      {venue === 'all' && (
+                        <td>
+                          <VenueBadge venue={m.exchange} sub={sc || undefined} />
+                        </td>
+                      )}
+                      {showScopeCol && <td className="muted">{sc || scopeDefault}</td>}
                       <td className="num">{fmtPrice(m.mark_px)}</td>
                       <td className="num">${fmtCompact(m.day_ntl_vlm)}</td>
                       <td className="num">${fmtCompact(m.open_interest_usd)}</td>
@@ -163,7 +191,7 @@ export function MarketsBrowser({ exchange, sources, version, onOpenSources }: { 
           </div>
           <div className="tbl-foot">
             <span className="muted">
-              第 {page * PAGE + 1}–{Math.min(total, page * PAGE + rows.length)} 条，共 {total} 条 · 数量精度{isHl ? '' : ' / 价格精度'}取自交易所
+              第 {page * PAGE + 1}–{Math.min(total, page * PAGE + rows.length)} 条，共 {total} 条 · 数量精度 / 价格精度取自交易所
             </span>
             <span className="tbl-pager">
               <Button size="sm" variant="ghost" disabled={page === 0} onClick={() => setPage((p) => p - 1)}>

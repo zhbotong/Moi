@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { VenueBadge } from '../../components/VenueBadge';
 import { api, errorMessage } from '../../lib/api';
 import { fmtTime } from '../../lib/format';
 import { toast } from '../../ui/Toast';
@@ -7,7 +8,6 @@ import { Switch } from '../../ui/controls';
 import { Badge, Card } from '../../ui/misc';
 import type { RuntimeStatus } from '../strategies/types';
 
-const VENUE: Record<string, string> = { hyperliquid: 'Hyperliquid', lighter: 'Lighter' };
 const fmtBytes = (n: number) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB` : `${Math.max(0, Math.round(n / 1e3))} KB`);
 
 /** 运行时：行情连接状态 + 行情录制开关。录制默认关；开关会让正在跑的行情连接重建一次。 */
@@ -48,9 +48,7 @@ export function RuntimeCard({ runtime, onChanged }: { runtime: RuntimeStatus; on
             <ul className="rk-feeds">
               {runtime.feeds.map((f) => (
                 <li key={`${f.venue}${f.rest_url}`}>
-                  <Badge tone={f.connected ? 'good' : 'warn'} dot>
-                    {VENUE[f.venue] ?? f.venue}
-                  </Badge>
+                  <VenueBadge venue={f.venue} tone={f.connected ? 'good' : 'warn'} dot />
                   <span className="mono-sm">{f.rest_url.replace(/^https?:\/\//, '')}</span>
                   <span className="muted">
                     {f.markets} 个市场 · {f.subscribers} 个订阅{f.connected ? '' : ' · 连接中断，在重连'}

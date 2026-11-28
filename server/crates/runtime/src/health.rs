@@ -31,9 +31,9 @@ pub struct BotHealth {
 fn data_label(code: &str) -> &'static str {
     match code {
         "LINK" => "行情连接断开",
-        "FRESH_A" => "Hyperliquid 行情过期",
-        "DEPTH_A_FRESH" => "Hyperliquid 整本盘口过期",
-        "FRESH_B" => "Lighter 行情过期",
+        "FRESH_A" => "Leg A 行情过期",
+        "DEPTH_A_FRESH" => "Leg A 整本盘口过期",
+        "FRESH_B" => "Leg B 行情过期",
         "BOOK" => "盘口档数不足或还没同步",
         "ORACLE" => "缺预言机价或指数价",
         _ => "匹配映射有问题",

@@ -20,6 +20,8 @@ libloading.workspace = true
 thiserror.workspace = true
 hex.workspace = true
 moi-accounts.workspace = true
+parking_lot.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true }

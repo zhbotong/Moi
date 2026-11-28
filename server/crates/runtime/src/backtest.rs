@@ -93,7 +93,7 @@ impl JobCtl {
 
 fn parse_first_leg(a: &str) -> FirstLeg {
     match a {
-        "lighter" => FirstLeg::Lighter,
+        "lighter" | "leg_b" => FirstLeg::Lighter,
         "auto" => FirstLeg::Auto,
         _ => FirstLeg::Hyperliquid,
     }

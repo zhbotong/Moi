@@ -45,8 +45,8 @@ export const MENU: MenuGroup[] = [
     key: 'setup',
     title: '配置（按搭建顺序）',
     items: [
-      { key: 'accounts', label: '账户管理', icon: 'wallet', path: '/accounts', keywords: 'account accounts 账户 钱包 资金 api key 交易所 hyperliquid lighter 密钥 私钥 数据源 配置 第一步' },
-      { key: 'markets', label: '市场目录', icon: 'bookOpen', path: '/markets', keywords: 'market markets catalog 市场 交易对 合约 symbol 匹配 配对 映射 hyperliquid lighter 数据源 套利 配置 第二步' },
+      { key: 'accounts', label: '账户管理', icon: 'wallet', path: '/accounts', keywords: 'account accounts 账户 钱包 资金 api key 交易所 venue exchange 密钥 私钥 数据源 配置 第一步' },
+      { key: 'markets', label: '市场目录', icon: 'bookOpen', path: '/markets', keywords: 'market markets catalog 市场 交易对 合约 symbol 匹配 配对 映射 交易所 venue exchange 数据源 套利 配置 第二步' },
       { key: 'strategies', label: '策略管理', icon: 'workflow', path: '/strategies', keywords: 'strategy strategies 策略 模板 参数 信号 价差 套利 阈值 回测 spread 配置 第三步' },
     ],
   },

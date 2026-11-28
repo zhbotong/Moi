@@ -1,9 +1,13 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { VenueBadge } from '../components/VenueBadge';
 import { fmtTime } from '../lib/format';
+import { useVenues } from '../lib/venues';
 import { alertBody, alertLevel, alertLink } from '../pages/bots/alerts';
+import { botVenues } from '../pages/bots/types';
 import { Button, IconButton } from '../ui/Button';
 import { Floating } from '../ui/Floating';
+import { Select } from '../ui/Select';
 import { toast } from '../ui/Toast';
 import { Segmented } from '../ui/controls';
 import { Term } from '../ui/Term';
@@ -23,10 +27,12 @@ const LIVE_TOAST_MS = 30_000;
  */
 export function Notifications() {
   const { data, staleSince } = useGlobalStatus();
+  const { venues } = useVenues();
   const list = data?.alerts ?? [];
   const seen = useAlertsSeen();
   const [open, setOpen] = useState(false);
   const [onlyLive, setOnlyLive] = useState(false);
+  const [venueFilter, setVenueFilter] = useState<string>('all');
   /** 上一次看到的最大事件 id；null = 还没成功拉过（第一次拿到的都是旧的，不弹）。按 id 不按时间：id 严格递增 */
   const newest = useRef<number | null>(null);
   const ref = useRef<HTMLSpanElement>(null);
@@ -55,12 +61,26 @@ export function Notifications() {
     if (open) panel.current?.focus({ preventScroll: true });
   }, [open]);
 
+  const botVenueMap = useMemo(() => {
+    const m = new Map<number, [string, string]>();
+    for (const b of data?.bots ?? []) m.set(b.id, botVenues(b));
+    return m;
+  }, [data?.bots]);
+
   const unreadLive = list.filter((a) => a.live && a.ts > seen).length;
   const unreadPaper = list.filter((a) => !a.live && a.ts > seen).length;
   const stale = staleSince != null;
   const dot = unreadLive > 0 ? 'bad' : stale ? 'warn' : unreadPaper > 0 ? 'muted' : false;
   const label = [unreadLive ? `${unreadLive} 条实盘告警未读` : '', unreadPaper ? `${unreadPaper} 条纸面告警未读` : '', stale ? '数据没有刷新' : ''].filter(Boolean).join('，');
-  const shown = onlyLive ? list.filter((a) => a.live) : list;
+  const shown = list.filter((a) => {
+    if (onlyLive && !a.live) return false;
+    if (venueFilter !== 'all') {
+      const vs = botVenueMap.get(a.bot_id);
+      if (!vs || !vs.includes(venueFilter)) return false;
+    }
+    return true;
+  });
+  const venueOptions = [{ value: 'all', label: '全部交易所' }, ...venues.map((v) => ({ value: v.id, label: v.short_name }))];
 
   return (
     <>
@@ -83,6 +103,7 @@ export function Notifications() {
           <div className="notif-hd">
             <strong>告警</strong>
             <Segmented<'all' | 'live'> size="sm" aria-label="告警范围" value={onlyLive ? 'live' : 'all'} onChange={(v) => setOnlyLive(v === 'live')} options={[{ value: 'all', label: '全部' }, { value: 'live', label: '只看实盘' }]} />
+            {venues.length > 1 && <Select<string> size="sm" aria-label="按交易所筛选告警" value={venueFilter} onChange={setVenueFilter} options={venueOptions} />}
             <Button size="sm" variant="ghost" disabled={unreadLive + unreadPaper === 0} onClick={() => markAlertsSeen(Math.max(0, ...list.map((a) => a.ts)))}>
               全部已读
             </Button>
@@ -108,6 +129,9 @@ export function Notifications() {
                       <span className="notif-text">
                         <span className="notif-title">
                           {a.bot_name} <Badge tone={a.live ? 'bad' : 'neutral'}>{a.live ? '实盘' : '纸面'}</Badge>
+                          {botVenueMap.get(a.bot_id)?.map((v) => (
+                            <VenueBadge key={v} venue={v} compact />
+                          ))}
                           {lv && <Badge tone={lv === 'P0' ? 'bad' : lv === 'P1' ? 'warn' : 'neutral'}>{lv === 'P0' ? <Term k="p0">P0</Term> : lv === 'P1' ? <Term k="p1">P1</Term> : lv}</Badge>}
                         </span>
                         <span className="notif-body">{alertBody(a)}</span>

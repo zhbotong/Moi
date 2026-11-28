@@ -6,6 +6,7 @@ import { useGlobalStatus } from '../layout/globalStatus';
 import { useLayout } from '../layout/layoutStore';
 import { api } from '../lib/api';
 import { hotkey } from '../lib/platform';
+import { useVenues } from '../lib/venues';
 import { botHealth } from '../pages/bots/status';
 import { pauseAllBots } from '../pages/risk/killActions';
 import { Modal } from '../ui/Modal';
@@ -26,8 +27,23 @@ interface Cmd {
 /** 实体（Bot / 匹配对 / 账户 / 模板）只在输入了关键词之后才出现，不然一打开面板就是一长串 */
 const ENTITY_GROUPS: Cmd['group'][] = ['Bot', '匹配对', '账户', '策略模板'];
 
+interface PairLegBrief {
+  symbol: string;
+  exchange?: string;
+  venue?: string;
+}
+
+interface PairBrief {
+  id: number;
+  symbol: string;
+  leg_a?: PairLegBrief;
+  leg_b?: PairLegBrief;
+  hl?: PairLegBrief;
+  lt?: PairLegBrief;
+}
+
 interface Entities {
-  pairs: { id: number; symbol: string; hl: { symbol: string }; lt: { symbol: string } }[];
+  pairs: PairBrief[];
   accounts: { id: number; label: string; exchange: string }[];
   strategies: { id: number; name: string; version: number }[];
 }
@@ -49,6 +65,7 @@ export function CommandPalette() {
   const { paletteOpen, setPaletteOpen, prefs, collapsed, setPref, toggleCollapsed, setSettingsOpen } = useLayout();
   const navigate = useNavigate();
   const { data: global } = useGlobalStatus();
+  const { venueName, venueShort } = useVenues();
   const [ents, setEnts] = useState<Entities>({ pairs: [], accounts: [], strategies: [] });
   const [q, setQ] = useState('');
   const [active, setActive] = useState(0);
@@ -98,11 +115,25 @@ export function CommandPalette() {
       },
       { id: 'kill', group: '操作', label: '去全局风控（Kill L1–L4）', hint: '顶栏的「紧急」按钮在任何页面都能用', icon: 'siren', keywords: 'kill 紧急 熔断 平仓 停机 风控', run: () => navigate('/risk') },
       ...(global?.bots ?? []).map<Cmd>((b) => ({ id: `bot:${b.id}`, group: 'Bot', label: b.name, hint: `${b.mode === 'live' ? '实盘' : '纸面'} · ${botHealth(b).text}`, icon: 'bot', keywords: `${b.strategy_name} ${b.pairs.map((p) => p.symbol).join(' ')}`, run: () => navigate(`/bots?bot=${b.id}`) })),
-      ...ents.pairs.map<Cmd>((p) => ({ id: `pair:${p.id}`, group: '匹配对', label: p.symbol, hint: `${p.hl.symbol} ↔ ${p.lt.symbol}`, icon: 'link', run: () => navigate('/markets') })),
-      ...ents.accounts.map<Cmd>((a) => ({ id: `acct:${a.id}`, group: '账户', label: a.label, hint: a.exchange, icon: 'wallet', run: () => navigate('/accounts') })),
+      ...ents.pairs.map<Cmd>((p) => {
+        const a = p.leg_a ?? p.hl;
+        const b = p.leg_b ?? p.lt;
+        const va = a?.venue ?? a?.exchange ?? 'hyperliquid';
+        const vb = b?.venue ?? b?.exchange ?? 'lighter';
+        return {
+          id: `pair:${p.id}`,
+          group: '匹配对',
+          label: p.symbol,
+          hint: `${venueShort(va)} ${a?.symbol ?? '—'} ↔ ${venueShort(vb)} ${b?.symbol ?? '—'}`,
+          keywords: `${venueName(va)} ${venueName(vb)} ${a?.symbol ?? ''} ${b?.symbol ?? ''}`,
+          icon: 'link',
+          run: () => navigate('/markets'),
+        };
+      }),
+      ...ents.accounts.map<Cmd>((a) => ({ id: `acct:${a.id}`, group: '账户', label: a.label, hint: venueName(a.exchange), keywords: a.exchange, icon: 'wallet', run: () => navigate('/accounts') })),
       ...ents.strategies.map<Cmd>((st) => ({ id: `strat:${st.id}`, group: '策略模板', label: st.name, hint: `v${st.version}`, icon: 'workflow', run: () => navigate('/strategies') })),
     ],
-    [navigate, collapsed, prefs.showTabs, prefs.boxed, prefs.compact, setPref, toggleCollapsed, setSettingsOpen, global?.bots, ents],
+    [navigate, collapsed, prefs.showTabs, prefs.boxed, prefs.compact, setPref, toggleCollapsed, setSettingsOpen, global?.bots, ents, venueName, venueShort],
   );
 
   const results = useMemo(() => {

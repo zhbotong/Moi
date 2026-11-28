@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import { Outlet, useLocation } from 'react-router-dom';
 import { CommandPalette } from '../components/CommandPalette';
 import { findByPath } from '../config/menu';
+import { VenueProvider } from '../lib/venues';
 import { ErrorBoundary } from '../ui/ErrorBoundary';
 import { ToastHost } from '../ui/Toast';
 import { ConfirmHost } from '../ui/confirm';
@@ -20,9 +21,11 @@ export default function AdminLayout() {
   return (
     <LayoutProvider>
       <TabsProvider>
-        <GlobalStatusProvider>
-          <Shell />
-        </GlobalStatusProvider>
+        <VenueProvider>
+          <GlobalStatusProvider>
+            <Shell />
+          </GlobalStatusProvider>
+        </VenueProvider>
       </TabsProvider>
     </LayoutProvider>
   );

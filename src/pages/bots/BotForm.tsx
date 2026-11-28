@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { PairLabel } from '../../components/VenueBadge';
 import { api, errorMessage } from '../../lib/api';
+import { useVenues, type VenueId } from '../../lib/venues';
 import { Button } from '../../ui/Button';
 import { Field } from '../../ui/Field';
 import { Drawer } from '../../ui/Modal';
@@ -8,30 +10,57 @@ import { Select } from '../../ui/Select';
 import { toast } from '../../ui/Toast';
 import { Checkbox, Input, Segmented, Switch } from '../../ui/controls';
 import { Badge } from '../../ui/misc';
-import { STATE_LABEL } from '../markets/types';
+import { STATE_LABEL, marketScope, pairLegA, pairLegB } from '../markets/types';
 import { SESSION_KIND_LABEL, type Pair, type RuntimeStatus, type SessionKind, type Strategy } from '../strategies/types';
 import { LiveConfigForm, liveBody, liveToText, liveValid, type LiveText } from './LiveConfig';
 import type { BotPreset } from './preset';
 import { PaperFields, paperFromText, paperToText, type PaperText } from './PaperFields';
 import { SizingFields, sizingFromText, sizingProblem, sizingToText } from './SizingFields';
-import { FIRST_LEG_LABEL, type Bot, type BotFirstLeg } from './types';
+import { botVenues, type Bot, type BotFirstLeg } from './types';
 
-const defaultKind = (p: Pair): SessionKind => (p.hl.dex === '' ? '24x7' : 'nyse');
-/** 一个 Bot 的所有匹配对必须来自同一个 HL 数据源和同一个 Lighter 数据源 */
-const sourceKey = (p: Pair) => `${p.hl.source_id}-${p.lt.source_id}`;
+function defaultKind(p: Pair): SessionKind {
+  const legA = pairLegA(p);
+  const extraKind = legA.extra?.default_session_kind;
+  if (extraKind === 'nyse' || extraKind === '24x7') return extraKind;
+  return marketScope(legA) === '' ? '24x7' : 'nyse';
+}
+
+/** 一个 Bot 的所有匹配对必须来自同一对交易所数据源 */
+const sourceKey = (p: Pair) => `${pairLegA(p).source_id}-${pairLegB(p).source_id}`;
 
 interface Picked {
   kind: SessionKind;
   enabled: boolean;
 }
 
-
-/** 新建 / 编辑 Bot（编辑只在 Bot 停止时可用）。默认纸面：吃真实行情、模拟交易所撮合、不下真单；实盘要配置文件里打开总闸。 */
-export function BotForm({ open, bot, preset = null, bots, strategies, pairs, runtime, onClose, onSaved }: { open: boolean; bot: Bot | null; /** 新建时的初始值（例如从回测报告带过来） */ preset?: BotPreset | null; bots: Bot[]; strategies: Strategy[]; pairs: Pair[]; runtime: RuntimeStatus | null; onClose: () => void; onSaved: (id: number) => Promise<void> | void }) {
+/** 新建 / 编辑 Bot（编辑只在 Bot 停止时可用）。级联流程：选策略与模式 → 选匹配对（锁定交易所组合）→ 选先打腿与账户。 */
+export function BotForm({
+  open,
+  bot,
+  preset = null,
+  bots,
+  strategies,
+  pairs,
+  runtime,
+  onClose,
+  onSaved,
+}: {
+  open: boolean;
+  bot: Bot | null;
+  preset?: BotPreset | null;
+  bots: Bot[];
+  strategies: Strategy[];
+  pairs: Pair[];
+  runtime: RuntimeStatus | null;
+  onClose: () => void;
+  onSaved: (id: number) => Promise<void> | void;
+}) {
+  const { byId, venueName, venueShort, capabilities } = useVenues();
   const [name, setName] = useState('');
   const [note, setNote] = useState('');
   const [strategyId, setStrategyId] = useState('');
   const [firstLeg, setFirstLeg] = useState<BotFirstLeg>('hyperliquid');
+  const [venuePairFilter, setVenuePairFilter] = useState<string>('all');
   const [picked, setPicked] = useState<Map<number, Picked>>(new Map());
   const [paper, setPaper] = useState<PaperText>(paperToText());
   const [mode, setMode] = useState<'paper' | 'live'>('paper');
@@ -40,7 +69,6 @@ export function BotForm({ open, bot, preset = null, bots, strategies, pairs, run
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
-  // 页面每几秒刷新一次 Bot 列表（新对象）：表单只能在“打开 / 换了目标”时初始化，不能被刷新重置
   const latest = useRef({ bot, strategies, preset });
   latest.current = { bot, strategies, preset };
   const botId = bot?.id ?? null;
@@ -48,12 +76,12 @@ export function BotForm({ open, bot, preset = null, bots, strategies, pairs, run
     if (!open) return;
     const { bot: b, strategies: ss, preset: pr } = latest.current;
     setErr(null);
+    setVenuePairFilter('all');
     if (!b && pr) {
-      // 从回测带过来：模板、匹配对和纸面交易所参数照回测的来；一律纸面
       setName(pr.name);
       setNote(pr.note);
       setStrategyId(String(pr.strategy_id));
-      setFirstLeg('hyperliquid');
+      setFirstLeg('auto');
       setPicked(new Map(pr.pairs.map((p) => [p.pair_id, { kind: p.kind, enabled: true }])));
       setPaper(paperToText(pr.paper));
       setMode('paper');
@@ -65,7 +93,7 @@ export function BotForm({ open, bot, preset = null, bots, strategies, pairs, run
     setNote(b?.note ?? '');
     const initial = ss.find((s) => s.id === b?.strategy_id) ?? ss.find((s) => !s.archived);
     setStrategyId(String(initial?.id ?? ''));
-    setFirstLeg(b?.first_leg ?? 'hyperliquid');
+    setFirstLeg(b?.first_leg ?? 'auto');
     setPicked(new Map((b?.pairs ?? []).map((p) => [p.market_pair_id, { kind: p.session_kind, enabled: p.enabled }])));
     setPaper(paperToText(b?.paper));
     setMode(b?.mode ?? 'paper');
@@ -83,6 +111,29 @@ export function BotForm({ open, bot, preset = null, bots, strategies, pairs, run
   const firstPicked = pairs.find((p) => picked.has(p.id));
   const lockKey = firstPicked ? sourceKey(firstPicked) : null;
 
+  const [venueA, venueB] = useMemo<[VenueId, VenueId]>(() => {
+    if (firstPicked) return [pairLegA(firstPicked).exchange, pairLegB(firstPicked).exchange];
+    if (bot) return botVenues(bot);
+    if (pairs[0]) return [pairLegA(pairs[0]).exchange, pairLegB(pairs[0]).exchange];
+    return ['hyperliquid', 'lighter'];
+  }, [firstPicked, bot, pairs]);
+
+  const venuePairOptions = useMemo(() => {
+    const seen = new Map<string, string>();
+    for (const p of pairs) {
+      const a = pairLegA(p);
+      const b = pairLegB(p);
+      const key = `${a.exchange}::${b.exchange}`;
+      if (!seen.has(key)) seen.set(key, `${venueShort(a.exchange)} ↔ ${venueShort(b.exchange)}`);
+    }
+    return [{ value: 'all', label: '全部' }, ...Array.from(seen.entries()).map(([value, label]) => ({ value, label }))];
+  }, [pairs, venueShort]);
+
+  const visiblePairs = useMemo(
+    () => (venuePairFilter === 'all' ? pairs : pairs.filter((p) => `${pairLegA(p).exchange}::${pairLegB(p).exchange}` === venuePairFilter)),
+    [pairs, venuePairFilter],
+  );
+
   const toggle = (p: Pair, on: boolean) =>
     setPicked((m) => {
       const n = new Map(m);
@@ -92,12 +143,29 @@ export function BotForm({ open, bot, preset = null, bots, strategies, pairs, run
     });
   const patchPick = (id: number, patch: Partial<Picked>) => setPicked((m) => (m.has(id) ? new Map(m).set(id, { ...m.get(id)!, ...patch }) : m));
 
+  // 当是 legacy (hyperliquid, lighter) 时保持旧的 first_leg 枚举值以兼容旧后端
+  const isLegacyPair = venueA === 'hyperliquid' && venueB === 'lighter';
+  const valLegA: BotFirstLeg = isLegacyPair ? 'hyperliquid' : 'leg_a';
+  const valLegB: BotFirstLeg = isLegacyPair ? 'lighter' : 'leg_b';
+  const normalizedFirstLeg: BotFirstLeg =
+    firstLeg === 'auto'
+      ? 'auto'
+      : firstLeg === 'leg_a' || firstLeg === 'hyperliquid'
+        ? valLegA
+        : valLegB;
+
+  const firstLegOptions: { value: BotFirstLeg; label: string }[] = [
+    { value: valLegA, label: `${venueName(venueA)} 先` },
+    { value: valLegB, label: `${venueName(venueB)} 先` },
+    { value: 'auto', label: '自动（动态选薄腿/慢腿）' },
+  ];
+
   const strategyOptions = strategies
     .filter((s) => !s.archived || String(s.id) === strategyId)
     .map((s) => ({ value: String(s.id), label: `${s.name}（v${s.version}）` }));
   const sizingError = sizingProblem(sizing);
   const liveAllowed = runtime?.live?.allow === true;
-  const liveOk = mode === 'paper' || (liveAllowed && liveValid(live));
+  const liveOk = mode === 'paper' || (liveAllowed && liveValid(live, byId(venueA), byId(venueB)));
   const canSave = name.trim() !== '' && strategyId !== '' && strategies.some((s) => String(s.id) === strategyId) && picked.size > 0 && liveOk && sizingError == null;
 
   const submit = async () => {
@@ -108,18 +176,17 @@ export function BotForm({ open, bot, preset = null, bots, strategies, pairs, run
         name,
         note,
         strategy_id: Number(strategyId),
-        first_leg: firstLeg,
+        first_leg: normalizedFirstLeg,
         mode,
         pairs: pairs.filter((p) => picked.has(p.id)).map((p) => ({ pair_id: p.id, session_kind: picked.get(p.id)!.kind, enabled: picked.get(p.id)!.enabled })),
-        paper: paperFromText(paper),
+        paper: paperFromText(paper, [venueA, venueB], (v) => capabilities(v)?.default_latency_ms ?? 500),
         sizing: sizingFromText(sizing),
       };
       const saved = bot ? await api.patch<Bot>(`/api/bots/${bot.id}`, body) : await api.post<Bot>('/api/bots', body);
       if (mode === 'live') {
         try {
-          await api.put(`/api/bots/${saved.id}/live`, liveBody({ ...live, leverage: sizing.leverage, setLeverage: true }));
+          await api.put(`/api/bots/${saved.id}/live`, liveBody(live, venueA, venueB, { leverage: sizing.leverage, setLeverage: true }));
         } catch (e) {
-          // Bot 已经存下来了，只是实盘配置没存上：不要让用户再点一次“创建”（会重名），关掉表单、提示去详情里重试
           toast.error({ title: `「${saved.name}」已保存，但实盘配置没存上`, description: errorMessage(e) });
           await onSaved(saved.id);
           onClose();
@@ -176,19 +243,11 @@ export function BotForm({ open, bot, preset = null, bots, strategies, pairs, run
                 还没有可用的策略模板。<Link to="/strategies">去策略管理新建一个</Link>
               </div>
             ) : (
-              <Select<string>
-                aria-label="策略模板"
-                value={strategyId}
-                onChange={setStrategyId}
-                options={strategyOptions}
-              />
+              <Select<string> aria-label="策略模板" value={strategyId} onChange={setStrategyId} options={strategyOptions} />
             )}
           </Field>
         </div>
-        <Field
-          label="运行方式"
-          hint={mode === 'live' ? '实盘会用保险库里的私钥向两个交易所下真单。实盘路径从未在真实交易所上跑过。' : '纸面：不读任何密钥、不下任何真单'}
-        >
+        <Field label="运行方式" hint={mode === 'live' ? '实盘会用保险库里的私钥向两个交易所下真单。实盘路径请先小额验证。' : '纸面：不读任何密钥、不下任何真单'}>
           <Segmented<'paper' | 'live'>
             aria-label="运行方式"
             value={mode}
@@ -206,7 +265,7 @@ export function BotForm({ open, bot, preset = null, bots, strategies, pairs, run
         )}
         <div className="bf-grid">
           <Field label="先打哪一腿" hint="自动模式会按当前方向的两所盘口深度、往返延迟与点差动态优先打更薄或更慢的一侧">
-            <Segmented<BotFirstLeg> aria-label="先打哪一腿" value={firstLeg} onChange={setFirstLeg} options={(Object.keys(FIRST_LEG_LABEL) as BotFirstLeg[]).map((a) => ({ value: a, label: FIRST_LEG_LABEL[a] }))} />
+            <Segmented<BotFirstLeg> aria-label="先打哪一腿" value={normalizedFirstLeg} onChange={setFirstLeg} options={firstLegOptions} />
           </Field>
         </div>
         <SizingFields value={sizing} onChange={setSizing} />
@@ -218,15 +277,20 @@ export function BotForm({ open, bot, preset = null, bots, strategies, pairs, run
         <div className="bf-sec">
           <div className="bf-sec-hd">
             <b>匹配对</b>
-            <span className="muted">已选 {picked.size} 个。同一个匹配对同一时间只能属于一个运行中的 Bot；一个 Bot 的匹配对必须来自同一个 Hyperliquid 数据源和同一个 Lighter 数据源。</span>
+            <span className="muted">已选 {picked.size} 个。同一个匹配对同一时间只能属于一个运行中的 Bot；一个 Bot 的匹配对必须来自同一对交易所数据源（当前锁定：{venueShort(venueA)} ↔ {venueShort(venueB)}）。</span>
           </div>
+          {venuePairOptions.length > 2 && (
+            <Segmented<string> size="sm" aria-label="按交易所组合筛选" value={venuePairFilter} onChange={setVenuePairFilter} options={venuePairOptions} />
+          )}
           {pairs.length === 0 ? (
             <div className="callout callout-warn">
               还没有匹配对。<Link to="/markets">先去市场目录确认匹配</Link>——这里不会按名字去猜。
             </div>
           ) : (
             <ul className="wm bf-pairs">
-              {pairs.map((p) => {
+              {visiblePairs.map((p) => {
+                const legA = pairLegA(p);
+                const legB = pairLegB(p);
                 const on = picked.has(p.id);
                 const owner = claimed.get(p.id);
                 const otherSource = lockKey != null && !on && sourceKey(p) !== lockKey;
@@ -243,7 +307,7 @@ export function BotForm({ open, bot, preset = null, bots, strategies, pairs, run
                           {reason && <Badge tone="neutral">{reason}</Badge>}
                         </span>
                         <span className="mk-sub muted">
-                          {p.hl.symbol} ↔ {p.lt.symbol}
+                          <PairLabel legA={{ venue: legA.exchange, symbol: legA.symbol }} legB={{ venue: legB.exchange, symbol: legB.symbol }} compact />
                         </span>
                       </span>
                     </label>
@@ -263,7 +327,11 @@ export function BotForm({ open, bot, preset = null, bots, strategies, pairs, run
           )}
         </div>
 
-        {mode === 'live' ? <LiveConfigForm value={live} onChange={setLive} sizingManaged /> : <PaperFields value={paper} onChange={setPaper} />}
+        {mode === 'live' ? (
+          <LiveConfigForm value={live} onChange={setLive} venueA={venueA} venueB={venueB} sizingManaged />
+        ) : (
+          <PaperFields value={paper} onChange={setPaper} venues={[venueA, venueB]} />
+        )}
         {err && (
           <p className="form-err" role="alert">
             {err}

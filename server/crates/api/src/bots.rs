@@ -69,6 +69,10 @@ pub struct BotPairOut {
     enabled: bool,
     position: i64,
     symbol: String,
+    leg_a_venue: String,
+    leg_b_venue: String,
+    leg_a_symbol: String,
+    leg_b_symbol: String,
     hl_symbol: String,
     lt_symbol: String,
     hl_dex: String,
@@ -113,8 +117,36 @@ pub struct BotOut {
 }
 
 #[derive(Serialize)]
+pub struct LiveLegOut {
+    account_id: i64,
+    venue: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fee_tier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_open: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_guard: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    set_leverage: Option<bool>,
+}
+
+#[derive(Serialize)]
+pub struct LiveLegsOut {
+    leg_a: LiveLegOut,
+    leg_b: LiveLegOut,
+}
+
+#[derive(Serialize)]
+pub struct LiveConfigOut {
+    #[serde(flatten)]
+    row: moi_store::BotLiveRow,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    legs: Option<LiveLegsOut>,
+}
+
+#[derive(Serialize)]
 pub struct LiveInfo {
-    config: moi_store::BotLiveRow,
+    config: LiveConfigOut,
     /// 运行中的实盘状态（流是否连着、启动对账结果、做过的钳制）
     status: Option<moi_runtime::LiveStatus>,
     /// 库里保存的未平 lot 个数（> 0 = 交易所上有对应的真实持仓，这时不能改匹配对、不能删、不能切回纸面）
@@ -145,11 +177,35 @@ struct Loaded {
     pairs: Vec<PairView>,
     strategies: Vec<moi_store::StrategyRow>,
     lives: Vec<moi_store::BotLiveRow>,
+    live_legs: Vec<moi_store::BotLiveLegRow>,
     lot_counts: Vec<(i64, usize)>,
 }
 
 async fn load_all(st: &ApiState) -> ApiResult<Loaded> {
-    db(st, |s| Ok(Loaded { bots: s.list_bots()?, bot_pairs: s.all_bot_pairs()?, pairs: s.list_pairs()?, strategies: s.list_strategies(true)?, lives: s.list_bot_lives()?, lot_counts: s.bot_lot_counts()? })).await
+    db(st, |s| {
+        Ok(Loaded {
+            bots: s.list_bots()?,
+            bot_pairs: s.all_bot_pairs()?,
+            pairs: s.list_pairs()?,
+            strategies: s.list_strategies(true)?,
+            lives: s.list_bot_lives()?,
+            live_legs: s.list_bot_live_legs()?,
+            lot_counts: s.bot_lot_counts()?,
+        })
+    })
+    .await
+}
+
+fn leg_out(r: &moi_store::BotLiveLegRow) -> LiveLegOut {
+    let opts: Value = serde_json::from_str(&r.options_json).unwrap_or(Value::Null);
+    LiveLegOut {
+        account_id: r.account_id,
+        venue: r.venue_id.clone(),
+        fee_tier: (!r.tier.is_empty()).then(|| r.tier.clone()),
+        key_open: opts.get("key_open").and_then(|v| v.as_i64()),
+        key_guard: opts.get("key_guard").and_then(|v| v.as_i64()),
+        set_leverage: opts.get("set_leverage").and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n != 0))),
+    }
 }
 
 fn bot_out(st: &ApiState, l: &Loaded, row: BotRow) -> BotOut {
@@ -165,6 +221,10 @@ fn bot_out(st: &ApiState, l: &Loaded, row: BotRow) -> BotOut {
                 enabled: bp.enabled,
                 position: bp.position,
                 symbol: p.pair.symbol.clone(),
+                leg_a_venue: p.hl.exchange.clone(),
+                leg_b_venue: p.lt.exchange.clone(),
+                leg_a_symbol: p.hl.symbol.clone(),
+                leg_b_symbol: p.lt.symbol.clone(),
                 hl_symbol: p.hl.symbol.clone(),
                 lt_symbol: p.lt.symbol.clone(),
                 hl_dex: p.hl.dex.clone(),
@@ -188,10 +248,15 @@ fn bot_out(st: &ApiState, l: &Loaded, row: BotRow) -> BotOut {
         state,
         stopping: st.runtime.as_ref().is_some_and(|rt| rt.bot_stopping(row.id)),
         summary: snap.as_deref().filter(|s| s.state != "stopped").map(summary_of),
-        live: l.lives.iter().find(|x| x.bot_id == row.id).map(|cfg| LiveInfo {
-            config: cfg.clone(),
-            status: snap.as_deref().and_then(|s| s.live.clone()),
-            open_lots: l.lot_counts.iter().find(|(b, _)| *b == row.id).map_or(0, |(_, n)| *n),
+        live: l.lives.iter().find(|x| x.bot_id == row.id).map(|cfg| {
+            let la = l.live_legs.iter().find(|x| x.bot_id == row.id && x.leg == "leg_a");
+            let lb = l.live_legs.iter().find(|x| x.bot_id == row.id && x.leg == "leg_b");
+            let legs = la.zip(lb).map(|(a, b)| LiveLegsOut { leg_a: leg_out(a), leg_b: leg_out(b) });
+            LiveInfo {
+                config: LiveConfigOut { row: cfg.clone(), legs },
+                status: snap.as_deref().and_then(|s| s.live.clone()),
+                open_lots: l.lot_counts.iter().find(|(b, _)| *b == row.id).map_or(0, |(_, n)| *n),
+            }
         }),
         row,
     }
@@ -263,10 +328,10 @@ fn check_algo(a: &str) -> ApiResult<()> {
     }
 }
 fn check_first_leg(a: &str) -> ApiResult<()> {
-    if matches!(a, "hyperliquid" | "lighter" | "auto") {
+    if matches!(a, "leg_a" | "leg_b" | "auto" | "hyperliquid" | "lighter") {
         Ok(())
     } else {
-        Err(ApiError::bad_request("invalid_first_leg", "第一腿只能是 hyperliquid / lighter / auto"))
+        Err(ApiError::bad_request("invalid_first_leg", "第一腿只能是 leg_a / leg_b / auto（兼容 hyperliquid / lighter）"))
     }
 }
 
@@ -660,13 +725,58 @@ fn risk_params(limits: &moi_risk::RiskLimits) -> ParamSet {
 async fn risk_json(st: &ApiState) -> ApiResult<Value> {
     let rt = risk_rt(st).await?;
     let rs = rt.risk_state();
-    let (bots, states, pairs) = db(st, |s| Ok((s.list_bots()?, s.list_pair_states()?, s.list_pairs()?))).await?;
+    let (bots, bot_pairs, states, pairs, lives, accounts) = db(st, |s| {
+        Ok((s.list_bots()?, s.all_bot_pairs()?, s.list_pair_states()?, s.list_pairs()?, s.list_bot_lives()?, s.list_accounts()?))
+    })
+    .await?;
     let mut exposure = Vec::new();
+    let mut venue_map: std::collections::BTreeMap<String, (f64, f64, usize)> = std::collections::BTreeMap::new();
+    let mut acct_map: std::collections::BTreeMap<i64, (String, String, f64)> = std::collections::BTreeMap::new();
     for b in bots {
         if let Some(snap) = rt.bot_snapshot(b.id).filter(|s| s.state != "stopped") {
-            exposure.push(RiskBot { id: b.id, name: b.name, live: b.mode == "live", state: snap.state, notional_usd: snap.notional_usd, paused: snap.paused, kill: snap.kill.clone() });
+            let is_live = b.mode == "live";
+            let mut bot_venues: Vec<String> = Vec::new();
+            for bp in bot_pairs.iter().filter(|x| x.bot_id == b.id) {
+                if let Some(p) = pairs.iter().find(|p| p.pair.id == bp.market_pair_id) {
+                    for ex in [&p.hl.exchange, &p.lt.exchange] {
+                        if !bot_venues.contains(ex) {
+                            bot_venues.push(ex.clone());
+                        }
+                    }
+                }
+            }
+            for v in bot_venues {
+                let e = venue_map.entry(v).or_insert((0.0, 0.0, 0));
+                if is_live {
+                    e.0 += snap.notional_usd;
+                } else {
+                    e.1 += snap.notional_usd;
+                }
+                e.2 += 1;
+            }
+            if is_live {
+                if let Some(l) = lives.iter().find(|x| x.bot_id == b.id) {
+                    for acc_id in [l.hl_account_id, l.lt_account_id] {
+                        if let Some(a) = accounts.iter().find(|x| x.id == acc_id) {
+                            let e = acct_map.entry(acc_id).or_insert_with(|| (a.label.clone(), a.exchange.clone(), 0.0));
+                            e.2 += snap.notional_usd;
+                        }
+                    }
+                }
+            }
+            exposure.push(RiskBot { id: b.id, name: b.name, live: is_live, state: snap.state, notional_usd: snap.notional_usd, paused: snap.paused, kill: snap.kill.clone() });
         }
     }
+    let by_venue: Vec<Value> = venue_map
+        .into_iter()
+        .map(|(venue, (live_notional_usd, paper_notional_usd, bots))| {
+            json!({ "venue": venue, "live_notional_usd": live_notional_usd + 0.0, "paper_notional_usd": paper_notional_usd + 0.0, "bots": bots })
+        })
+        .collect();
+    let by_account: Vec<Value> = acct_map
+        .into_iter()
+        .map(|(account_id, (label, venue, notional_usd))| json!({ "account_id": account_id, "label": label, "venue": venue, "notional_usd": notional_usd + 0.0, "equity_usd": Value::Null }))
+        .collect();
     // `+ 0.0`：空集合的 f64 求和在 Rust 里是 -0.0，序列化出去界面会显示成“$-0”
     let total: f64 = exposure.iter().map(|b| b.notional_usd).sum::<f64>() + 0.0;
     let (live_total, paper_total): (f64, f64) = (exposure.iter().filter(|b| b.live).map(|b| b.notional_usd).sum::<f64>() + 0.0, exposure.iter().filter(|b| !b.live).map(|b| b.notional_usd).sum::<f64>() + 0.0);
@@ -687,8 +797,18 @@ async fn risk_json(st: &ApiState) -> ApiResult<Value> {
         "limits": serde_json::to_value(&rs.limits).unwrap_or(Value::Null),
         "version": rs.version,
         "kill_level": rs.kill_level,
+        "kills": { "global": rs.kill_level, "by_venue": rs.venue_kills },
         "fields": fields,
-        "exposure": { "bots": exposure, "total_notional_usd": total, "live_notional_usd": live_total, "paper_notional_usd": paper_total, "max_total_notional_usd": rs.limits.max_total_notional_usd, "max_live_total_notional_usd": live_cap },
+        "exposure": {
+            "bots": exposure,
+            "total_notional_usd": total,
+            "live_notional_usd": live_total,
+            "paper_notional_usd": paper_total,
+            "max_total_notional_usd": rs.limits.max_total_notional_usd,
+            "max_live_total_notional_usd": live_cap,
+            "by_venue": by_venue,
+            "by_account": by_account,
+        },
         "disabled_pairs": disabled,
     }))
 }
@@ -791,21 +911,64 @@ pub async fn risk_history(State(st): State<ApiState>) -> ApiResult<Json<Vec<Risk
 pub struct KillReq {
     /// 1 = 禁止开新仓；2 = 只减仓；3 = 平掉全部 lot；4 = 全撤并停机
     level: u8,
+    /// 可选：`"global"`（默认）| `"venue"` | `"account"`
+    #[serde(default)]
+    scope: Option<String>,
+    /// `scope` 为 `"venue"` 或 `"account"` 时的目标 id
+    #[serde(default)]
+    target_id: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
-/// kill：**没有确认步骤**，随时一键生效（落库、重启后保持、扇出到所有运行中的 Bot）
+/// kill：**没有确认步骤**，随时一键生效（落库、重启后保持、扇出到受影响的运行中 Bot）
 pub async fn kill(State(st): State<ApiState>, ConnectInfo(remote): Remote, ApiJson(req): ApiJson<KillReq>) -> ApiResult<Json<Value>> {
     if !(1..=4).contains(&req.level) {
         return Err(ApiError::bad_request("invalid_level", "kill 等级是 1–4"));
     }
-    risk_rt(&st).await?.set_kill(req.level).await.map_err(ApiError::internal)?;
-    audit(&st, remote, "risk.kill", "全局风控", &format!("L{}", req.level)).await;
+    let scope = req.scope.as_deref().unwrap_or("global");
+    match scope {
+        "global" => {
+            risk_rt(&st).await?.set_kill(req.level).await.map_err(ApiError::internal)?;
+            audit(&st, remote, "risk.kill", "全局风控", &format!("L{}", req.level)).await;
+        }
+        "venue" | "account" => {
+            let tid = req.target_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| ApiError::bad_request("missing_target", "按作用域 kill 必须提供 target_id"))?;
+            let reason = req.reason.as_deref().unwrap_or("");
+            risk_rt(&st).await?.set_kill_scope(scope, tid, req.level, reason).await.map_err(ApiError::internal)?;
+            audit(&st, remote, "risk.kill", &format!("{scope}:{tid}"), &format!("L{}", req.level)).await;
+        }
+        _ => return Err(ApiError::bad_request("invalid_scope", "scope 只能是 global / venue / account")),
+    }
     Ok(Json(risk_json(&st).await?))
 }
 
-pub async fn clear_kill(State(st): State<ApiState>, ConnectInfo(remote): Remote) -> ApiResult<Json<Value>> {
-    risk_rt(&st).await?.clear_kill().await.map_err(ApiError::internal)?;
-    audit(&st, remote, "risk.clear_kill", "全局风控", "").await;
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct ClearKillReq {
+    scope: Option<String>,
+    target_id: Option<String>,
+}
+
+pub async fn clear_kill(State(st): State<ApiState>, ConnectInfo(remote): Remote, body: String) -> ApiResult<Json<Value>> {
+    let req: ClearKillReq = if body.trim().is_empty() {
+        ClearKillReq::default()
+    } else {
+        serde_json::from_str(&body).map_err(|_| ApiError::bad_request("invalid_json", "请求体不是合法的 JSON"))?
+    };
+    let scope = req.scope.as_deref().unwrap_or("global");
+    match scope {
+        "global" => {
+            risk_rt(&st).await?.clear_kill().await.map_err(ApiError::internal)?;
+            audit(&st, remote, "risk.clear_kill", "全局风控", "").await;
+        }
+        "venue" | "account" => {
+            let tid = req.target_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| ApiError::bad_request("missing_target", "按作用域解除 kill 必须提供 target_id"))?;
+            risk_rt(&st).await?.clear_kill_scope(scope, tid).await.map_err(ApiError::internal)?;
+            audit(&st, remote, "risk.clear_kill", &format!("{scope}:{tid}"), "").await;
+        }
+        _ => return Err(ApiError::bad_request("invalid_scope", "scope 只能是 global / venue / account")),
+    }
     Ok(Json(risk_json(&st).await?))
 }
 

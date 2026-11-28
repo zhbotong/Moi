@@ -113,6 +113,14 @@ pub fn clamp_risk(r: &mut RiskLimits, l: &LiveLimits) -> Option<String> {
     None
 }
 
+/// 单交易所私有流健康状态
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StreamHealth {
+    pub venue: String,
+    pub required: bool,
+    pub up: bool,
+}
+
 /// 实盘状态（放进 Bot 快照里给界面看）
 #[derive(Clone, Debug, Serialize)]
 pub struct LiveStatus {
@@ -122,6 +130,8 @@ pub struct LiveStatus {
     pub lighter_stream_up: bool,
     /// Hyperliquid 私有流是否连着
     pub hl_stream_up: bool,
+    /// 通用多交易所私有流列表
+    pub streams: Vec<StreamHealth>,
     /// 启动对账发现的问题（非空 = 相关 lane 已冻结）
     pub startup_issues: Vec<String>,
     /// 系统自己暂停开仓的原因（私有流断开、持仓轮询连续失败、连续拒单……）。人工恢复交易后清掉；None = 没有被系统暂停过（或已恢复）

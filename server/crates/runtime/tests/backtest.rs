@@ -63,7 +63,7 @@ async fn recording_feeds_a_deterministic_backtest_that_trades_the_recorded_sprea
 
     // 录到了：两个 feed 各一个目录
     let rec = rt.recordings().await;
-    assert_eq!(rec.iter().map(|r| r.venue).collect::<Vec<_>>(), vec!["hyperliquid", "lighter"], "{rec:?}");
+    assert_eq!(rec.iter().map(|r| r.venue.as_str()).collect::<Vec<_>>(), vec!["hyperliquid", "lighter"], "{rec:?}");
     assert!(rec.iter().all(|r| r.files >= 1 && r.bytes > 0));
 
     // 回测：用同一份录制回放，开出并平掉一个 lot，赚到价差

@@ -1,27 +1,20 @@
 /** 与后端 `moi-api` 的 JSON 一一对应（snake_case 原样保留） */
 
-export type ExchangeId = 'hyperliquid' | 'lighter';
+import type { AccountSchema, VaultSignerRow, VenueId } from '../../lib/venues';
 
-export interface NetworkPreset {
-  id: string;
-  label: string;
-  rest: string | null;
-  chain_id: number | null;
-}
-export interface ExchangePreset {
-  id: ExchangeId;
-  name: string;
-  networks: NetworkPreset[];
-}
+export type ExchangeId = VenueId;
 
 export interface VaultStatus {
   initialized: boolean;
   unlocked: boolean;
-  lighter_signer: { state: 'not_configured' | 'loaded' | 'missing'; detail: string | null };
+  /** 新接口：按交易所列出需要外部签名库的条目 */
+  signers?: VaultSignerRow[];
+  /** 兼容旧后端 */
+  lighter_signer?: { state: 'not_configured' | 'loaded' | 'missing'; detail: string | null };
 }
 
 export interface KeyMeta {
-  /** `agent`（Hyperliquid）或 `api:<下标>`（Lighter） */
+  /** 密钥槽位名，例如 `agent`、`api:<下标>`、`api_key` */
   slot: string;
   /** 密钥指纹（keccak 前 4 字节），只用来分辨是不是同一把，不能还原密钥 */
   hint: string;
@@ -40,18 +33,6 @@ export interface LastCheck {
   checks: Check[];
 }
 
-export interface HlParams {
-  address: string;
-  dex: string | null;
-  vault_address: string | null;
-  agent_address: string | null;
-}
-export interface LtParams {
-  account_index: number;
-  l1_address: string | null;
-  chain_id: number | null;
-}
-
 export interface Account {
   id: number;
   exchange: ExchangeId;
@@ -62,7 +43,7 @@ export interface Account {
   resolved_chain_id: number | null;
   enabled: boolean;
   notes: string;
-  params: Partial<HlParams & LtParams>;
+  params: Record<string, unknown>;
   keys: KeyMeta[];
   last_check: LastCheck | null;
   created_at: number;
@@ -81,7 +62,7 @@ export interface PositionRow {
 export interface Overview {
   exchange: ExchangeId;
   fetched_at: number;
-  /** Hyperliquid 账户模式（标准账户 / 统一账户…）；Lighter 为 null */
+  /** 账户模式（如标准账户 / 统一账户…）；无此概念的交易所为 null */
   account_mode: string | null;
   equity_usd: number | null;
   margin_used_usd: number | null;
@@ -101,14 +82,36 @@ export interface AuditRow {
   remote_addr: string;
 }
 
-export const EXCHANGE_NAME: Record<ExchangeId, string> = { hyperliquid: 'Hyperliquid', lighter: 'Lighter' };
-
-/** 账户的"账户标识"：HL 是地址，Lighter 是 account_index */
-export function accountRef(a: Account): string {
-  return a.exchange === 'hyperliquid' ? (a.params.address ?? '') : `#${a.params.account_index ?? '?'}`;
+/** 账户的主标识文本：按 schema 的首个必填参数取值（兼容无 schema 时兜底） */
+export function accountRef(a: Account, schema?: AccountSchema): string {
+  const p = a.params ?? {};
+  const primary = schema?.params.find((f) => f.required) ?? schema?.params[0];
+  if (primary) {
+    const val = p[primary.key];
+    if (val != null && String(val) !== '') {
+      return primary.kind === 'integer' ? `#${String(val)}` : String(val);
+    }
+  }
+  if (typeof p.address === 'string' && p.address) return p.address;
+  if (p.account_index != null) return `#${String(p.account_index)}`;
+  const first = Object.values(p).find((v) => v != null && String(v) !== '');
+  return first != null ? String(first) : '—';
 }
 
-export const slotLabel = (slot: string) => (slot === 'agent' ? 'agent' : slot.replace('api:', 'API #'));
+export function accountScope(a: Account, schema?: AccountSchema): string | null {
+  const p = a.params ?? {};
+  const scopeField = schema?.params.find((f) => f.kind === 'scope');
+  const val = scopeField ? p[scopeField.key] : p.dex;
+  return typeof val === 'string' && val.trim() !== '' ? val : null;
+}
+
+export function slotLabel(slot: string): string {
+  if (slot.startsWith('api:')) return slot.replace('api:', 'API #');
+  if (slot === 'api_key') return 'API Key';
+  if (slot === 'api_secret') return 'API Secret';
+  if (slot === 'passphrase') return 'Passphrase';
+  return slot;
+}
 
 export const AUDIT_LABEL: Record<string, string> = {
   'vault.init': '初始化密钥库',

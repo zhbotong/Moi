@@ -2,6 +2,12 @@ import { api, errorMessage } from '../../lib/api';
 import { toast } from '../../ui/Toast';
 import { confirm } from '../../ui/confirm';
 
+export interface KillTarget {
+  scope: 'global' | 'venue';
+  target_id?: string;
+  label?: string;
+}
+
 /** Kill 的四个等级。L3 / L4 不可逆（市价平真仓 / 撤单停机），界面上用「按住」触发，避免误触；L1 / L2 仍然一击 */
 export const KILLS = [
   { level: 1, label: 'L1 禁止开仓', hint: '不再开新仓；已有的仓位照常管理和平仓', hold: false },
@@ -15,11 +21,18 @@ export const KILL_HOLD_MS = 600;
 
 export const killText = (l: number) => KILLS.find((k) => k.level === l)?.hint ?? '';
 
-/** 发出 Kill。成功返回 true；失败的 toast 停留更久（半夜出错要来得及看到） */
-export async function sendKill(level: number): Promise<boolean> {
+/** 发出 Kill（支持全局或单交易所范围）。成功返回 true；失败的 toast 停留更久 */
+export async function sendKill(level: number, target?: KillTarget): Promise<boolean> {
+  const isVenue = target?.scope === 'venue' && Boolean(target.target_id);
+  const body = isVenue ? { level, scope: 'venue', target_id: target!.target_id } : { level };
+  const scopeText = isVenue ? `（${target!.label ?? target!.target_id}）` : '（全局）';
   try {
-    await api.post('/api/risk/kill', { level });
-    toast.warning({ title: `已发出 Kill L${level}`, description: `${killText(level)}。已对所有运行中的 Bot 生效，重启后保持，解除前不能恢复交易。`, duration: 8000 });
+    await api.post('/api/risk/kill', body);
+    toast.warning({
+      title: `已发出 Kill L${level}${scopeText}`,
+      description: `${killText(level)}。已立刻生效，重启后保持，解除前不能恢复交易。`,
+      duration: 8000,
+    });
     return true;
   } catch (e) {
     toast.error({ title: 'Kill 失败', description: errorMessage(e), duration: 15000 });
@@ -27,13 +40,20 @@ export async function sendKill(level: number): Promise<boolean> {
   }
 }
 
-/** 解除 Kill（要确认：解除后 Bot 仍是暂停状态，要逐个手动恢复） */
-export async function clearKill(): Promise<boolean> {
-  const ok = await confirm({ title: '解除 Kill？', description: '解除后 Bot 仍然是暂停状态，需要你逐个手动恢复交易。', confirmText: '解除 Kill' });
+/** 解除 Kill（全局或单交易所范围） */
+export async function clearKill(target?: KillTarget): Promise<boolean> {
+  const isVenue = target?.scope === 'venue' && Boolean(target.target_id);
+  const scopeText = isVenue ? `（${target!.label ?? target!.target_id}）` : '';
+  const ok = await confirm({
+    title: `解除 Kill${scopeText}？`,
+    description: '解除后受影响的 Bot 仍然是暂停状态，需要你逐个手动恢复交易。',
+    confirmText: '解除 Kill',
+  });
   if (!ok) return false;
   try {
-    await api.post('/api/risk/clear-kill');
-    toast.success('已解除 Kill');
+    const body = isVenue ? { scope: 'venue', target_id: target!.target_id } : undefined;
+    await api.post('/api/risk/clear-kill', body);
+    toast.success(`已解除 Kill${scopeText}`);
     return true;
   } catch (e) {
     toast.error({ title: '解除失败', description: errorMessage(e) });

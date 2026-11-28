@@ -60,6 +60,8 @@ pub struct SimConfig {
     pub seed: u64,
     pub hl_latency_ms: i64,
     pub lighter_latency_ms: i64,
+    /// 按交易所 id 指定的模拟延迟（毫秒）；未指定时回退 `hl_latency_ms`/`lighter_latency_ms`
+    pub latencies_ms: BTreeMap<String, i64>,
     pub jitter_ms: i64,
     /// 撮合后回报送达的延迟
     pub report_delay_ms: i64,
@@ -96,7 +98,7 @@ pub struct MarginModel {
 }
 impl Default for SimConfig {
     fn default() -> Self {
-        Self { seed: 42, hl_latency_ms: 900, lighter_latency_ms: 400, jitter_ms: 150, report_delay_ms: 40, pos_delay_ms: 300, depth_haircut: 0.5, init_equity_usd: 5_000.0, leverage: 3.0, margin_period_ms: 1000, maker_latency_ms: 400, cancel_latency_ms: 400, resting_fill_gap_ms: 1000, margin: None }
+        Self { seed: 42, hl_latency_ms: 900, lighter_latency_ms: 400, latencies_ms: BTreeMap::new(), jitter_ms: 150, report_delay_ms: 40, pos_delay_ms: 300, depth_haircut: 0.5, init_equity_usd: 5_000.0, leverage: 3.0, margin_period_ms: 1000, maker_latency_ms: 400, cancel_latency_ms: 400, resting_fill_gap_ms: 1000, margin: None }
     }
 }
 

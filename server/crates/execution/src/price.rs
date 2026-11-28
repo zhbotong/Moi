@@ -9,6 +9,8 @@ pub enum PriceRule {
     Hl { sz_decimals: u32 },
     /// Lighter：价格是整数 `price × 10^price_decimals`
     Lt { price_decimals: u32 },
+    /// 通用固定步长（例如 tick_size = 0.05 → Px(5_000_000)）
+    TickSize(Px),
 }
 
 impl PriceRule {
@@ -23,11 +25,36 @@ impl PriceRule {
                 let sig_dec = 5 - 1 - mag;
                 sig_dec.clamp(0, max_dec) as u32
             }
+            PriceRule::TickSize(tick) => {
+                let mut t = tick.0.unsigned_abs();
+                if t == 0 {
+                    return 8;
+                }
+                let mut dec = 8u32;
+                while dec > 0 && t % 10 == 0 {
+                    t /= 10;
+                    dec -= 1;
+                }
+                dec
+            }
         }
     }
 
     /// 取整到合法价格；买价向下取整、卖价向上取整
     pub fn round(&self, px: f64, side: Side) -> Px {
+        if let PriceRule::TickSize(tick) = *self {
+            if tick.0 <= 0 {
+                return Px((px * SCALE as f64).round() as i64);
+            }
+            let t = tick.0 as f64 / SCALE as f64;
+            let eps = 1e-9;
+            let steps = px / t;
+            let n = match side {
+                Side::Buy => (steps + eps).floor(),
+                Side::Sell => (steps - eps).ceil(),
+            };
+            return Px((n * tick.0 as f64).round() as i64);
+        }
         let d = self.decimals(px);
         let scale = 10f64.powi(d as i32);
         let eps = 1e-9;

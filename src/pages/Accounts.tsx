@@ -21,7 +21,7 @@ interface VerifyResp {
 
 /** 账户管理：交易所 API 凭证的增删改查、连接校验与实时概览。密钥由后端加密保存，页面永远拿不到明文。 */
 export default function Accounts() {
-  const { phase, error, vault, setVault, accounts, presets, reload, replaceAccount } = useAccountsData();
+  const { phase, error, vault, setVault, accounts, reload, replaceAccount } = useAccountsData();
   const [vaultMode, setVaultMode] = useState<VaultMode | null>(null);
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<Account | null>(null);
@@ -174,7 +174,6 @@ export default function Accounts() {
       <AccountForm
         open={formOpen}
         account={editing}
-        presets={presets}
         vault={vault}
         onClose={() => setFormOpen(false)}
         onNeedUnlock={askUnlock}

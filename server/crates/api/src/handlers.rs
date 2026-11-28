@@ -1,7 +1,6 @@
 //! 路由处理函数。所有写操作都记审计；审计与日志里**不出现任何机密或请求体**。
 
 use crate::error::{ApiError, ApiJson, ApiResult};
-use crate::exchanges::{self, Exchange};
 use crate::model::*;
 use crate::signers::SignerStatus;
 use crate::verify;
@@ -12,13 +11,12 @@ use axum::Json;
 use moi_accounts::vault::{MasterKey, VaultError, VaultHeader};
 use moi_runtime::BotError;
 use moi_store::{AccountPatch, AccountRow, NewAccount, SecretInput, Store, StoreError};
-use moi_venue_hl::exchange::{AccountMode, HlInfo};
-use moi_venue_lighter::trade::LighterRest;
+use moi_venue_api::{AccountContext, AccountOverview, CheckStatus, ValidationError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub(crate) type Remote = ConnectInfo<SocketAddr>;
 
@@ -70,8 +68,18 @@ pub async fn health() -> Json<Value> {
     Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }))
 }
 
-pub async fn exchanges_list() -> Json<Value> {
-    Json(exchanges::presets_json())
+pub async fn venues_list(State(st): State<ApiState>) -> Json<Value> {
+    Json(serde_json::to_value(st.registry.descriptors()).unwrap_or_else(|_| json!([])))
+}
+
+pub async fn exchanges_list(State(st): State<ApiState>) -> Json<Value> {
+    let list: Vec<Value> = st
+        .registry
+        .descriptors()
+        .into_iter()
+        .map(|d| json!({ "id": d.id, "name": d.name, "networks": d.networks }))
+        .collect();
+    Json(Value::Array(list))
 }
 
 // ---------------------------------------------------------------- 保险库
@@ -83,10 +91,26 @@ async fn vault_json(st: &ApiState) -> ApiResult<Json<Value>> {
         SignerStatus::Loaded => ("loaded", None),
         SignerStatus::Missing(e) => ("missing", Some(e)),
     };
+    let signers: Vec<Value> = st
+        .registry
+        .descriptors()
+        .into_iter()
+        .filter(|d| d.signer.required)
+        .map(|d| {
+            json!({
+                "venue": d.id,
+                "name": d.name,
+                "required": d.signer.required,
+                "state": d.signer.state,
+                "detail": d.signer.detail,
+            })
+        })
+        .collect();
     Ok(Json(json!({
         "initialized": initialized,
         "unlocked": current_key(st).is_some(),
         "lighter_signer": { "state": state, "detail": detail },
+        "signers": signers,
     })))
 }
 
@@ -188,70 +212,76 @@ pub async fn vault_lock(State(st): State<ApiState>, ConnectInfo(remote): Remote,
 
 pub async fn accounts_list(State(st): State<ApiState>) -> ApiResult<Json<Value>> {
     let rows = db(&st, |s| s.list_accounts()).await?;
-    Ok(Json(json!({ "accounts": rows.iter().map(view).collect::<Vec<_>>() })))
+    Ok(Json(json!({ "accounts": rows.iter().map(|r| view_with(&st.registry, r)).collect::<Vec<_>>() })))
 }
 
 pub async fn accounts_get(State(st): State<ApiState>, Path(id): Path<i64>) -> ApiResult<Json<AccountView>> {
-    Ok(Json(view(&load_row(&st, id).await?)))
+    Ok(Json(view_with(&st.registry, &load_row(&st, id).await?)))
 }
 
 fn opt_trim(s: Option<String>) -> Option<String> {
     s.map(|x| x.trim().to_string()).filter(|x| !x.is_empty())
 }
 
-fn must_have_chain_id(network: &str, p: &LtParams) -> ApiResult<()> {
-    exchanges::resolve_chain_id(network, p.chain_id).map(|_| ()).map_err(|m| ApiError::bad_request("invalid_params", m))
+fn map_val_err(e: ValidationError) -> ApiError {
+    if e.code == "corrupt_params" {
+        ApiError::internal(e.message)
+    } else {
+        ApiError::bad_request(e.code, e.message)
+    }
+}
+
+fn check_venue_network(st: &ApiState, exchange: &str, network: &str, rest_url: Option<&str>) -> ApiResult<String> {
+    let plugin = st.registry.get(exchange).ok_or_else(|| ApiError::bad_request("invalid_exchange", format!("不支持的交易所「{exchange}」")))?;
+    let desc = plugin.descriptor();
+    if !desc.networks.iter().any(|n| n.id == network) {
+        return Err(ApiError::bad_request("invalid_network", "未知网络"));
+    }
+    moi_venue_api::resolve_network_rest(&desc.networks, network, rest_url).map_err(|m| ApiError::bad_request("invalid_rest_url", m))
 }
 
 pub async fn accounts_create(State(st): State<ApiState>, ConnectInfo(remote): Remote, ApiJson(req): ApiJson<CreateReq>) -> ApiResult<(StatusCode, Json<AccountView>)> {
-    let ex = parse_exchange(&req.exchange)?;
+    let plugin = st
+        .registry
+        .get(&req.exchange)
+        .ok_or_else(|| ApiError::bad_request("invalid_exchange", format!("不支持的交易所「{}」", req.exchange)))?
+        .clone();
+    let ex_id = plugin.id().0;
     let label = check_label(&req.label)?;
     let notes = check_notes(&req.notes)?;
     let rest_url = opt_trim(req.rest_url.clone());
-    check_network(ex, &req.network, rest_url.as_deref())?;
+    check_venue_network(&st, &ex_id, &req.network, rest_url.as_deref())?;
 
-    let (params_json, secrets) = match ex {
-        Exchange::Hyperliquid => {
-            if !req.secrets.api_keys.is_empty() {
-                return Err(ApiError::bad_request("invalid_secrets", "Hyperliquid 只接受 agent_key"));
-            }
-            let mut p = parse_hl_params(&req.params)?;
-            let mut secrets = Vec::new();
-            if let Some(k) = &req.secrets.agent_key {
-                let (sec, agent) = hl_agent_secret(k, &p.address)?;
-                p.agent_address = Some(agent);
-                secrets.push(sec);
-            }
-            (serde_json::to_string(&p).unwrap(), secrets)
-        }
-        Exchange::Lighter => {
-            if req.secrets.agent_key.is_some() {
-                return Err(ApiError::bad_request("invalid_secrets", "Lighter 只接受 api_keys"));
-            }
-            let p = parse_lt_params(&req.params)?;
-            must_have_chain_id(&req.network, &p)?;
-            (serde_json::to_string(&p).unwrap(), lt_secrets(&req.secrets.api_keys)?)
-        }
-    };
+    let mut slot_map = req.secrets.to_slot_map();
+    let validated = plugin.validate_create(&req.network, &req.params, &slot_map).map_err(map_val_err);
+    for v in slot_map.values_mut() {
+        v.zeroize();
+    }
+    let validated = validated?;
+    let (params_json, secrets) = (validated.params_json, validated.secrets);
     // 只有要写入机密时才需要解锁（可以先建一个只读的"观察"账户）
     let key = if secrets.is_empty() { None } else { Some(require_key(&st)?) };
 
-    let new = NewAccount { exchange: ex.as_str().into(), label: label.clone(), network: req.network.clone(), rest_url, enabled: req.enabled, notes, params_json };
+    let new = NewAccount { exchange: ex_id.clone(), label: label.clone(), network: req.network.clone(), rest_url, enabled: req.enabled, notes, params_json };
     let n_keys = secrets.len();
     let id = db(&st, move |s| {
         let inputs: Vec<SecretInput<'_>> = secrets.iter().map(|x| SecretInput { slot: &x.slot, hint: &x.hint, plaintext: &x.plaintext }).collect();
         s.create_account(key.as_deref(), &new, &inputs, now())
     })
     .await?;
-    audit(&st, remote, "account.create", &label, &format!("{} · {} 把密钥", ex.as_str(), n_keys)).await;
+    audit(&st, remote, "account.create", &label, &format!("{ex_id} · {n_keys} 把密钥")).await;
     let row = load_row(&st, id).await?;
     crate::catalog::ensure_account_source(&st, remote, &row).await;
-    Ok((StatusCode::CREATED, Json(view(&row))))
+    Ok((StatusCode::CREATED, Json(view_with(&st.registry, &row))))
 }
 
 pub async fn accounts_patch(State(st): State<ApiState>, ConnectInfo(remote): Remote, Path(id): Path<i64>, ApiJson(req): ApiJson<PatchReq>) -> ApiResult<Json<AccountView>> {
     let existing = load_row(&st, id).await?;
-    let ex = parse_exchange(&existing.exchange)?;
+    let plugin = st
+        .registry
+        .get(&existing.exchange)
+        .ok_or_else(|| ApiError::bad_request("invalid_exchange", format!("不支持的交易所「{}」", existing.exchange)))?
+        .clone();
     let mut changed: Vec<&str> = Vec::new();
 
     let label = req.label.as_deref().map(check_label).transpose()?;
@@ -261,59 +291,21 @@ pub async fn accounts_patch(State(st): State<ApiState>, ConnectInfo(remote): Rem
         Some(v) => opt_trim(v.clone()),
         None => existing.rest_url.clone(),
     };
-    check_network(ex, &network, rest_url.as_deref())?;
+    check_venue_network(&st, &existing.exchange, &network, rest_url.as_deref())?;
 
     for s in &req.remove_keys {
-        let ok = valid_slot(s) && ((ex == Exchange::Hyperliquid) == (s == "agent"));
-        if !ok {
+        if !plugin.valid_secret_slot(s) {
             return Err(ApiError::bad_request("invalid_slot", "要删除的密钥槽位不属于这个交易所"));
         }
     }
 
-    let mut secrets: Vec<OwnedSecret> = Vec::new();
-    let params_json = match ex {
-        Exchange::Hyperliquid => {
-            if !req.secrets.api_keys.is_empty() {
-                return Err(ApiError::bad_request("invalid_secrets", "Hyperliquid 只接受 agent_key"));
-            }
-            let old: HlParams = serde_json::from_str(&existing.params_json).map_err(|_| ApiError::internal("账户参数已损坏"))?;
-            let mut p = match &req.params {
-                Some(v) => HlParams { agent_address: old.agent_address.clone(), ..parse_hl_params(v)? },
-                None => old.clone(),
-            };
-            if let Some(k) = &req.secrets.agent_key {
-                let (sec, agent) = hl_agent_secret(k, &p.address)?;
-                p.agent_address = Some(agent);
-                secrets.push(sec);
-            } else if p.agent_address.as_deref() == Some(p.address.as_str()) {
-                // 只改了地址，新地址恰好等于已保存 agent 的地址
-                return Err(ApiError::bad_request("main_wallet_key", "新的账户地址与已保存的 agent 地址相同。请同时更换 agent 私钥"));
-            }
-            if req.remove_keys.iter().any(|s| s == "agent") {
-                if !secrets.is_empty() {
-                    return Err(ApiError::bad_request("invalid_slot", "不能同时替换和删除同一把密钥"));
-                }
-                p.agent_address = None;
-            }
-            (p != old).then(|| serde_json::to_string(&p).unwrap())
-        }
-        Exchange::Lighter => {
-            if req.secrets.agent_key.is_some() {
-                return Err(ApiError::bad_request("invalid_secrets", "Lighter 只接受 api_keys"));
-            }
-            let old: LtParams = serde_json::from_str(&existing.params_json).map_err(|_| ApiError::internal("账户参数已损坏"))?;
-            let p = match &req.params {
-                Some(v) => parse_lt_params(v)?,
-                None => old.clone(),
-            };
-            must_have_chain_id(&network, &p)?;
-            secrets = lt_secrets(&req.secrets.api_keys)?;
-            if secrets.iter().any(|s| req.remove_keys.contains(&s.slot)) {
-                return Err(ApiError::bad_request("invalid_slot", "不能同时替换和删除同一把密钥"));
-            }
-            (p != old).then(|| serde_json::to_string(&p).unwrap())
-        }
-    };
+    let mut slot_map = req.secrets.to_slot_map();
+    let validated = plugin.validate_patch(&network, &existing.params_json, req.params.as_ref(), &slot_map, &req.remove_keys).map_err(map_val_err);
+    for v in slot_map.values_mut() {
+        v.zeroize();
+    }
+    let validated = validated?;
+    let (params_json, secrets) = (validated.params_json, validated.secrets);
     let key = if secrets.is_empty() { None } else { Some(require_key(&st)?) };
 
     if label.is_some() {
@@ -358,7 +350,7 @@ pub async fn accounts_patch(State(st): State<ApiState>, ConnectInfo(remote): Rem
     audit(&st, remote, "account.update", label.as_deref().unwrap_or(&existing.label), &changed.join(",")).await;
     let row = load_row(&st, id).await?;
     crate::catalog::ensure_account_source(&st, remote, &row).await;
-    Ok(Json(view(&row)))
+    Ok(Json(view_with(&st.registry, &row)))
 }
 
 pub async fn accounts_delete(State(st): State<ApiState>, ConnectInfo(remote): Remote, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
@@ -381,102 +373,50 @@ pub async fn accounts_verify(State(st): State<ApiState>, ConnectInfo(remote): Re
     let key = require_key(&st)?;
     let row = load_row(&st, id).await?;
     let secrets = db(&st, move |s| s.load_secrets(&key, id)).await?;
-    let ctx = verify::Ctx { http: &st.http, signers: &*st.signers };
-    let checks = verify::run(&ctx, &row, &secrets).await;
+    let checks: Vec<verify::Check> = match st.registry.get(&row.exchange) {
+        Some(plugin) => match st.registry.resolve_rest(&row.exchange, &row.network, row.rest_url.as_deref()) {
+            Ok(rest_url) => {
+                let ctx = AccountContext { exchange: row.exchange.clone(), network: row.network.clone(), rest_url, params_json: row.params_json.clone() };
+                plugin
+                    .verify_account(&st.http, &ctx, &secrets)
+                    .await
+                    .into_iter()
+                    .map(|c| verify::Check {
+                        name: c.name,
+                        status: match c.status {
+                            CheckStatus::Ok => verify::Status::Ok,
+                            CheckStatus::Warn => verify::Status::Warn,
+                            CheckStatus::Fail => verify::Status::Fail,
+                            CheckStatus::Skip => verify::Status::Skip,
+                        },
+                        detail: c.detail,
+                    })
+                    .collect()
+            }
+            Err(m) => vec![verify::Check { name: "REST 地址".into(), status: verify::Status::Fail, detail: m }],
+        },
+        None => vec![verify::Check { name: "交易所".into(), status: verify::Status::Fail, detail: "不支持的交易所".into() }],
+    };
     drop(secrets); // 明文密钥在这里清零
     let ok = verify::passed(&checks);
     let json = serde_json::to_string(&checks).unwrap_or_else(|_| "[]".into());
     db(&st, move |s| s.set_last_check(id, now(), ok, &json)).await?;
     audit(&st, remote, "account.verify", &row.label, if ok { "通过" } else { "未通过" }).await;
-    Ok(Json(VerifyResp { ok, checks, account: view(&load_row(&st, id).await?) }))
+    Ok(Json(VerifyResp { ok, checks, account: view_with(&st.registry, &load_row(&st, id).await?) }))
 }
 
 // ---------------------------------------------------------------- 实时概览（只读，不需要解锁）
 
-#[derive(Serialize)]
-struct PositionView {
-    symbol: String,
-    size: f64,
-    entry_px: Option<f64>,
-    liq_px: Option<f64>,
-    position_value: Option<f64>,
-    unrealized_pnl: Option<f64>,
-    leverage: Option<f64>,
-}
-
-#[derive(Serialize)]
-pub struct Overview {
-    exchange: String,
-    fetched_at: i64,
-    /// Hyperliquid 的账户模式（标准账户 / 统一账户…）。统一账户的余额取自现货 USDC，页面据此提示；Lighter 为 None
-    account_mode: Option<String>,
-    equity_usd: Option<f64>,
-    margin_used_usd: Option<f64>,
-    /// Hyperliquid：可提余额；Lighter：可用余额
-    available_usd: Option<f64>,
-    positions: Vec<PositionView>,
-    rate_limit: Option<Value>,
-    /// 哪些部分没取到。取不到不让整个请求失败
-    errors: Vec<String>,
-}
-
-pub async fn accounts_overview(State(st): State<ApiState>, Path(id): Path<i64>) -> ApiResult<Json<Overview>> {
+pub async fn accounts_overview(State(st): State<ApiState>, Path(id): Path<i64>) -> ApiResult<Json<AccountOverview>> {
     let row = load_row(&st, id).await?;
-    let ex = parse_exchange(&row.exchange)?;
-    let rest = exchanges::resolve_rest(ex, &row.network, row.rest_url.as_deref()).map_err(|m| ApiError::bad_request("invalid_rest_url", m))?;
-    let mut o = Overview { exchange: row.exchange.clone(), fetched_at: now(), account_mode: None, equity_usd: None, margin_used_usd: None, available_usd: None, positions: vec![], rate_limit: None, errors: vec![] };
-    match ex {
-        Exchange::Hyperliquid => {
-            let p: HlParams = serde_json::from_str(&row.params_json).map_err(|_| ApiError::internal("账户参数已损坏"))?;
-            let info = HlInfo::new(st.http.clone(), &rest, &p.address);
-            match verify::step(info.account(p.dex.as_deref().unwrap_or(""))).await {
-                Ok(s) => {
-                    o.account_mode = Some(s.mode.label());
-                    if let AccountMode::Other(_) = &s.mode {
-                        o.errors.push(format!("账户是{}，Moi 还没有适配，下面的权益可能偏低甚至为 0", s.mode.label()));
-                    }
-                    o.equity_usd = Some(s.equity_usd);
-                    o.margin_used_usd = Some(s.margin_used_usd);
-                    o.available_usd = s.withdrawable_usd;
-                    o.positions = s
-                        .positions
-                        .into_iter()
-                        .map(|x| PositionView { symbol: x.coin, size: x.size.to_f64(), entry_px: x.entry_px, liq_px: x.liq_px, position_value: x.position_value, unrealized_pnl: x.unrealized_pnl, leverage: x.leverage })
-                        .collect();
-                }
-                Err(e) => o.errors.push(format!("账户状态：{e}")),
-            }
-            match verify::step(info.rate_limit()).await {
-                Ok((used, cap)) => o.rate_limit = Some(json!({ "used": used, "cap": cap })),
-                Err(e) => o.errors.push(format!("请求额度：{e}")),
-            }
-        }
-        Exchange::Lighter => {
-            let p: LtParams = serde_json::from_str(&row.params_json).map_err(|_| ApiError::internal("账户参数已损坏"))?;
-            match verify::step(LighterRest::new(st.http.clone(), &rest).account(p.account_index)).await {
-                Ok(s) => {
-                    o.equity_usd = Some(s.margin.equity_usd);
-                    o.margin_used_usd = Some(s.margin.margin_used_usd);
-                    o.available_usd = Some(s.margin.available_usd);
-                    o.positions = s
-                        .positions
-                        .into_iter()
-                        .map(|x| PositionView {
-                            symbol: x.symbol.unwrap_or_else(|| format!("market #{}", x.market_id)),
-                            size: x.size.to_f64(),
-                            entry_px: x.entry_px,
-                            liq_px: x.liq_px,
-                            position_value: x.position_value,
-                            unrealized_pnl: x.unrealized_pnl,
-                            leverage: None,
-                        })
-                        .collect();
-                }
-                Err(e) => o.errors.push(format!("账户状态：{e}")),
-            }
-        }
-    }
-    Ok(Json(o))
+    let plugin = st
+        .registry
+        .get(&row.exchange)
+        .ok_or_else(|| ApiError::bad_request("invalid_exchange", format!("不支持的交易所「{}」", row.exchange)))?
+        .clone();
+    let rest_url = st.registry.resolve_rest(&row.exchange, &row.network, row.rest_url.as_deref()).map_err(|m| ApiError::bad_request("invalid_rest_url", m))?;
+    let ctx = AccountContext { exchange: row.exchange.clone(), network: row.network.clone(), rest_url, params_json: row.params_json.clone() };
+    Ok(Json(plugin.fetch_overview(&st.http, &ctx).await))
 }
 
 // ---------------------------------------------------------------- 审计

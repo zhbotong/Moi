@@ -533,3 +533,62 @@ async fn lighter_account_lifecycle_and_verify() {
 
     assert!(!transcript.contains(LT_KEY_4) && !transcript.contains(LT_KEY_5) && !transcript.contains(&"cc33".repeat(20)), "响应里出现了 API 私钥");
 }
+
+#[tokio::test]
+async fn venues_endpoint_vault_signers_and_generic_secret_slots_work() {
+    let e = env(true).await;
+    e.unlock().await;
+
+    // 1. GET /api/venues returns descriptors with schemas and capabilities
+    let (s, v, _) = e.get("/api/venues").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let venues = v.as_array().unwrap();
+    assert_eq!(venues.len(), 2);
+    assert_eq!(venues[0]["id"], "hyperliquid");
+    assert_eq!(venues[0]["account_schema"]["secrets"]["kind"], "single");
+    assert_eq!(venues[0]["source_schema"]["has_scope"], true);
+    assert_eq!(venues[1]["id"], "lighter");
+    assert_eq!(venues[1]["account_schema"]["secrets"]["kind"], "indexed_keys");
+    assert_eq!(venues[1]["signer"]["required"], true);
+    assert_eq!(venues[1]["signer"]["state"], "loaded");
+
+    // 2. GET /api/vault includes both legacy lighter_signer and generic signers[]
+    let (s, v, _) = e.get("/api/vault").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["lighter_signer"]["state"], "loaded");
+    assert_eq!(v["signers"][0]["venue"], "lighter");
+    assert_eq!(v["signers"][0]["state"], "loaded");
+
+    // 3. Generic secrets.slots works for both HL ("agent") and Lighter ("api:4")
+    let (s, v, _) = e
+        .post(
+            "/api/accounts",
+            json!({
+                "exchange": "hyperliquid",
+                "label": "hl-slots",
+                "network": "custom",
+                "rest_url": e.mock_url,
+                "params": { "address": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "dex": "io" },
+                "secrets": { "slots": { "agent": AGENT_KEY } }
+            }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(v["keys"][0]["slot"], "agent");
+
+    let (s, v, _) = e
+        .post(
+            "/api/accounts",
+            json!({
+                "exchange": "lighter",
+                "label": "lt-slots",
+                "network": "custom",
+                "rest_url": e.mock_url,
+                "params": { "account_index": 77, "chain_id": 466324 },
+                "secrets": { "slots": { "api:4": LT_KEY_4 } }
+            }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(v["keys"][0]["slot"], "api:4");
+}
