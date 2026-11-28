@@ -486,7 +486,8 @@ fn auto_first_leg_picks_thinner_book_or_slower_venue() {
         first_leg: FirstLeg::Auto, enabled: true, hl_account: "a".into(), hl_signer: "s".into(),
         lighter_l1: "l".into(), lighter_account_index: 1, bucket_hl: 0, bucket_lighter: 1,
     };
-    let p = TradeParams::default(); // latency_hl=900 > latency_lighter=400
+    // 延迟接近（ratio < 3）时：深度明显更薄的一侧优先，深度相当时打延迟更高的一侧
+    let p = TradeParams { latency_hl_ms: 900, latency_lighter_ms: 400, ..TradeParams::default() };
     // 两边深度相等（各 100）：优先打延迟更高的 HL
     assert_eq!(decide::pick_first(&lane, &e, 0, Dir::Plus, false, &p), Venue::Hyperliquid);
     // Lighter 卖盘深度很薄（10 vs HL 买盘 100）：Plus 开仓卖 HL 买 Lighter → 优先先打薄腿 Lighter
@@ -861,5 +862,418 @@ fn anti_lock_blocks_opposite_open_and_cross_pair_ranks_by_excess_margin() {
     let pairs2: Vec<u16> = out2.iter().filter_map(|c| if let Command::Place(r) = c { Some(r.pair) } else { None }).collect();
     assert_eq!(pairs2, vec![1], "持有 Minus 仓位的品种 0 不得再开 Plus 对锁仓");
 }
+
+#[test]
+fn decide_closes_does_not_spam_close_budget_blocked_in_reserve_dead_zone() {
+    let (mut t, e) = setup();
+    // ~3.7bp 表观净利（12.94bp 毛利 - 9bp 吃单费 - 0.23bp 点差 ≈ 3.7bp）：
+    // 大于 p_floor_bp (2.5bp)，但小于 p_floor_bp + tp_hedge_reserve_bp (4.5bp)，
+    // decide_closes 应静默等待，不反复刷出 close_budget_blocked
+    t.port.open_lot(OpenFill {
+        lane: LaneId(0), pair: 0, dir: Dir::Minus, layer: 0,
+        qty: Qty::from_f64(1.0), px_a: 849.45, px_b: 850.55, fees_usd: 0.0,
+        ts: T - 3_600_000, expected_margin_bp: 13.0, mu_bp: 0.0,
+    });
+    positions(&mut t, 1.0, -1.0, T);
+    let mut out = vec![];
+    t.decide_closes(T, &e, &mut out);
+    assert!(out.is_empty(), "未覆盖执行预留时不应发单");
+    let blocked = t.drain_events().into_iter().filter(|ev| matches!(ev, TradeEvent::Execution(v) if v["stage"] == "close_budget_blocked")).count();
+    assert_eq!(blocked, 0, "表观 pnl 处于 [p_floor, p_floor+reserve) 区间时不应刷屏 close_budget_blocked");
+}
+
+#[test]
+fn resting_maker_tp_is_canceled_when_lighter_moves_adversely_below_net_floor() {
+    let (mut t, mut e) = setup();
+    t.p.exec.maker_tp_ms = 5_000;
+    t.exec.params.maker_tp_ms = 5_000;
+    // 开仓 Minus（多 HL 849.30 / 空 Lighter 850.70）：在 HL 挂卖一 850.01，Lighter 买一 850.01 时满足 Maker 止盈预算
+    t.port.open_lot(OpenFill {
+        lane: LaneId(0), pair: 0, dir: Dir::Minus, layer: 0,
+        qty: Qty::from_f64(1.0), px_a: 849.30, px_b: 850.70, fees_usd: 0.0,
+        ts: T - 3_600_000, expected_margin_bp: 16.0, mu_bp: 0.0,
+    });
+    positions(&mut t, 1.0, -1.0, T);
+    let mut out = vec![];
+    t.decide_closes(T, &e, &mut out);
+    let req = out.iter().find_map(|c| if let Command::Place(r) = c { Some(r.clone()) } else { None }).expect("应挂出 HL Maker 止盈单");
+    assert_eq!(req.tif, moi_core::trade::Tif::Alo);
+    // 交易所确认挂单进入 Open
+    t.on_order_event(&OrderEvent { ts_ms: T + 100, cid: req.cid, kind: OrderEventKind::Acked }, T + 100, &e, &mut vec![]);
+
+    // Lighter 卖盘大幅上移（对 Minus 平仓买入 Lighter 不利），但 HL 盘口不动 → 原固定挂单价已跌破净利底线
+    e.on_event(&Event {
+        ts_mono_ns: 0, ts_wall_ms: T + 300, ts_exch_ms: Some(T + 300), venue: Venue::Lighter, pair: 0,
+        payload: Payload::BookSnapshot {
+            bids: vec![Level { px: Px::from_f64(851.40), qty: Qty::from_f64(100.0) }],
+            asks: vec![Level { px: Px::from_f64(851.50), qty: Qty::from_f64(100.0) }],
+            nonce: Some(2),
+        },
+    }, &mut vec![]);
+    let mut out2 = vec![];
+    t.decide_closes(T + 300, &e, &mut out2);
+    assert!(out2.iter().any(|c| matches!(c, Command::Cancel { cid } if *cid == req.cid)), "Lighter 朝不利方向移动后必须立刻撤掉陈旧 Maker 止盈单，防止逆向选择亏损平仓");
+}
+
+#[test]
+fn latency_dominant_pick_first_always_chooses_slower_venue_despite_thinner_fast_book() {
+    use moi_strategy::SessionKind;
+    let cfg = PairCfg { symbol: "NVDA".into(), hl_coin: "io:NVDA".into(), lighter_market_id: 1, enabled: true, qty_step: "0.01".into() };
+    let meta = PairMeta { hl_growth: true, qty_step: 0.01, lighter_min_base: 0.01, mapping_ok: true, session_kind: SessionKind::Continuous, ..Default::default() };
+    let mut e = Engine::new(vec![(cfg, meta)], Params::default(), Calendar::nyse_default());
+    e.on_event(&Event { ts_wall_ms: T, ts_mono_ns: 0, ts_exch_ms: None, venue: Venue::Hyperliquid, pair: 0, payload: Payload::Link(LinkState::Up) }, &mut vec![]);
+    e.on_event(&Event { ts_wall_ms: T, ts_mono_ns: 0, ts_exch_ms: None, venue: Venue::Lighter, pair: 0, payload: Payload::Link(LinkState::Up) }, &mut vec![]);
+    // HL 深度很大（1000），Lighter 深度极薄（10，远小于 HL 的 50%）
+    e.on_event(&Event {
+        ts_wall_ms: T, ts_mono_ns: 0, ts_exch_ms: Some(T), venue: Venue::Hyperliquid, pair: 0,
+        payload: Payload::BookSnapshot {
+            bids: vec![Level { px: Px::from_f64(100.0), qty: Qty::from_f64(1000.0) }],
+            asks: vec![Level { px: Px::from_f64(100.01), qty: Qty::from_f64(1000.0) }],
+            nonce: None,
+        },
+    }, &mut vec![]);
+    e.on_event(&Event {
+        ts_wall_ms: T, ts_mono_ns: 0, ts_exch_ms: Some(T), venue: Venue::Lighter, pair: 0,
+        payload: Payload::BookSnapshot {
+            bids: vec![Level { px: Px::from_f64(100.0), qty: Qty::from_f64(10.0) }],
+            asks: vec![Level { px: Px::from_f64(100.01), qty: Qty::from_f64(10.0) }],
+            nonce: Some(1),
+        },
+    }, &mut vec![]);
+
+    let lane = LaneCfg {
+        id: LaneId(0), name: "auto".into(), group: 0, tier: LighterTier::Standard, algo: Algo::E1, first_leg: FirstLeg::Auto, enabled: true,
+        hl_account: "0xA".into(), hl_signer: "0xB".into(), lighter_l1: "0xC".into(), lighter_account_index: 1, bucket_hl: 0, bucket_lighter: 1,
+    };
+    // 默认延迟 HL 850ms vs Lighter 50ms（17x 且差 800ms）：即使 Lighter 深度 < 50% HL，仍必须先打 HL
+    let tp_dom = TradeParams::default();
+    assert_eq!(decide::pick_first(&lane, &e, 0, Dir::Plus, false, &tp_dom), Venue::Hyperliquid);
+    assert_eq!(decide::pick_first(&lane, &e, 0, Dir::Minus, true, &tp_dom), Venue::Hyperliquid);
+
+    // 延迟接近时（100ms vs 50ms），仍按深度比先打更薄的 Lighter
+    let mut tp_close = TradeParams::default();
+    tp_close.latency_hl_ms = 100;
+    tp_close.latency_lighter_ms = 50;
+    assert_eq!(decide::pick_first(&lane, &e, 0, Dir::Plus, false, &tp_close), Venue::Lighter);
+}
+
+#[test]
+fn max_neg_entry_edge_blocks_deeply_negative_opens_while_allowing_normal_opens() {
+    use moi_core::CtxUpdate;
+    use moi_strategy::SessionKind;
+    let mut sp = Params::default();
+    sp.warmup_samples = 1;
+    sp.warmup_rth_secs = 0.0;
+    sp.u_usd = 500.0;
+    sp.m_min = 2.0;
+    sp.max_neg_entry_edge_bp = 3.0;
+    let cfg = PairCfg { symbol: "SNDK".into(), hl_coin: "io:SNDK".into(), lighter_market_id: 2, enabled: true, qty_step: "0.01".into() };
+    let meta = PairMeta { hl_growth: true, qty_step: 0.01, lighter_min_base: 0.01, mapping_ok: true, session_kind: SessionKind::Continuous, ..Default::default() };
+    let mut e = Engine::new(vec![(cfg, meta)], sp, Calendar::nyse_default());
+    e.on_event(&Event { ts_wall_ms: T - 5000, ts_mono_ns: 0, ts_exch_ms: None, venue: Venue::Hyperliquid, pair: 0, payload: Payload::Link(LinkState::Up) }, &mut vec![]);
+    e.on_event(&Event { ts_wall_ms: T - 5000, ts_mono_ns: 0, ts_exch_ms: None, venue: Venue::Lighter, pair: 0, payload: Payload::Link(LinkState::Up) }, &mut vec![]);
+    // 先把 μ 预热在 -25bp（HL 99.75 vs Lighter 100.00），模拟历史预言机滞后
+    e.on_event(&Event {
+        ts_wall_ms: T - 2000, ts_mono_ns: 0, ts_exch_ms: Some(T - 2000), venue: Venue::Hyperliquid, pair: 0,
+        payload: Payload::BookSnapshot {
+            bids: vec![Level { px: Px::from_f64(99.75), qty: Qty::from_f64(1000.0) }],
+            asks: vec![Level { px: Px::from_f64(99.76), qty: Qty::from_f64(1000.0) }],
+            nonce: None,
+        },
+    }, &mut vec![]);
+    e.on_event(&Event {
+        ts_wall_ms: T - 2000, ts_mono_ns: 0, ts_exch_ms: Some(T - 2000), venue: Venue::Lighter, pair: 0,
+        payload: Payload::BookSnapshot {
+            bids: vec![Level { px: Px::from_f64(100.00), qty: Qty::from_f64(1000.0) }],
+            asks: vec![Level { px: Px::from_f64(100.01), qty: Qty::from_f64(1000.0) }],
+            nonce: Some(1),
+        },
+    }, &mut vec![]);
+    e.on_event(&Event {
+        ts_wall_ms: T - 2000, ts_mono_ns: 0, ts_exch_ms: None, venue: Venue::Hyperliquid, pair: 0,
+        payload: Payload::Ctx(CtxUpdate { oracle: Some(99.75), index: Some(99.75), mark: Some(99.75), ..Default::default() }),
+    }, &mut vec![]);
+    e.on_event(&Event {
+        ts_wall_ms: T - 2000, ts_mono_ns: 0, ts_exch_ms: None, venue: Venue::Lighter, pair: 0,
+        payload: Payload::Ctx(CtxUpdate { oracle: Some(100.00), index: Some(100.00), mark: Some(100.00), ..Default::default() }),
+    }, &mut vec![]);
+    e.on_tick(T - 1000, &mut vec![]);
+
+    // 当前 HL bid=99.94 vs Lighter ask=100.00 → Plus 原始毛价差 e+ ≈ -6.0bp（远差于 -3.0bp），
+    // 虽然相对滞后的 μ(-25bp) 边际 M+ ≈ +19bp 远高于阈值，但必须被 max_neg_entry_edge_bp 拦下
+    e.on_event(&Event {
+        ts_wall_ms: T, ts_mono_ns: 0, ts_exch_ms: Some(T), venue: Venue::Hyperliquid, pair: 0,
+        payload: Payload::BookSnapshot {
+            bids: vec![Level { px: Px::from_f64(99.94), qty: Qty::from_f64(1000.0) }],
+            asks: vec![Level { px: Px::from_f64(99.95), qty: Qty::from_f64(1000.0) }],
+            nonce: None,
+        },
+    }, &mut vec![]);
+    let tp = TradeParams::default();
+    let ev_bad = e.eval_dir(0, Dir::Plus, Qty::from_f64(5.0), T).unwrap();
+    assert!(ev_bad.e_bp < -3.0 && ev_bad.margin_bp > 15.0);
+    assert!(!ev_bad.entry_edge_ok && ev_bad.layers_open == 0, "深负原始毛价差应被拦截");
+    assert!(decide::best_open(&tp, &e, 0, Dir::Plus, 0, 1.0, 1.0, T, |_| Ok(())).is_none(), "best_open 不应放行深负毛价差开仓");
+
+    // 原始毛价差回到 -1.0bp（在 -3.0bp 容忍内）时正常放行
+    e.on_event(&Event {
+        ts_wall_ms: T + 100, ts_mono_ns: 0, ts_exch_ms: Some(T + 100), venue: Venue::Hyperliquid, pair: 0,
+        payload: Payload::BookSnapshot {
+            bids: vec![Level { px: Px::from_f64(99.99), qty: Qty::from_f64(1000.0) }],
+            asks: vec![Level { px: Px::from_f64(100.00), qty: Qty::from_f64(1000.0) }],
+            nonce: None,
+        },
+    }, &mut vec![]);
+    let ev_ok = e.eval_dir(0, Dir::Plus, Qty::from_f64(5.0), T + 100).unwrap();
+    assert!(ev_ok.entry_edge_ok && ev_ok.layers_open > 0);
+    assert!(decide::best_open(&tp, &e, 0, Dir::Plus, 0, 1.0, 1.0, T + 100, |_| Ok(())).is_some(), "正常毛价差应允许开仓");
+}
+
+#[test]
+fn carry_aware_entry_penalizes_adverse_funding_and_shows_in_edge_diagnostics() {
+    use moi_core::CtxUpdate;
+    use moi_strategy::SessionKind;
+    let mut sp = Params::default();
+    sp.warmup_samples = 1;
+    sp.warmup_rth_secs = 0.0;
+    sp.u_usd = 500.0;
+    let cfg = PairCfg { symbol: "NVDA".into(), hl_coin: "io:NVDA".into(), lighter_market_id: 1, enabled: true, qty_step: "0.01".into() };
+    let meta = PairMeta { hl_growth: true, qty_step: 0.01, lighter_min_base: 0.01, mapping_ok: true, session_kind: SessionKind::Continuous, ..Default::default() };
+    let mut e = Engine::new(vec![(cfg, meta)], sp, Calendar::nyse_default());
+    e.on_event(&Event { ts_wall_ms: T - 2000, ts_mono_ns: 0, ts_exch_ms: None, venue: Venue::Hyperliquid, pair: 0, payload: Payload::Link(LinkState::Up) }, &mut vec![]);
+    e.on_event(&Event { ts_wall_ms: T - 2000, ts_mono_ns: 0, ts_exch_ms: None, venue: Venue::Lighter, pair: 0, payload: Payload::Link(LinkState::Up) }, &mut vec![]);
+    e.on_event(&Event {
+        ts_wall_ms: T - 1000, ts_mono_ns: 0, ts_exch_ms: Some(T - 1000), venue: Venue::Hyperliquid, pair: 0,
+        payload: Payload::BookSnapshot {
+            bids: vec![Level { px: Px::from_f64(100.10), qty: Qty::from_f64(1000.0) }],
+            asks: vec![Level { px: Px::from_f64(100.11), qty: Qty::from_f64(1000.0) }],
+            nonce: None,
+        },
+    }, &mut vec![]);
+    e.on_event(&Event {
+        ts_wall_ms: T - 1000, ts_mono_ns: 0, ts_exch_ms: Some(T - 1000), venue: Venue::Lighter, pair: 0,
+        payload: Payload::BookSnapshot {
+            bids: vec![Level { px: Px::from_f64(99.99), qty: Qty::from_f64(1000.0) }],
+            asks: vec![Level { px: Px::from_f64(100.00), qty: Qty::from_f64(1000.0) }],
+            nonce: Some(1),
+        },
+    }, &mut vec![]);
+    // 不利资金费：Plus = 空 HL / 多 Lighter，HL 负费率 -2.0bp/h 且 Lighter 正费率 +2.0bp/h → 净 carry_rate = -4.0bp/h
+    e.on_event(&Event {
+        ts_wall_ms: T, ts_mono_ns: 0, ts_exch_ms: None, venue: Venue::Hyperliquid, pair: 0,
+        payload: Payload::Ctx(CtxUpdate { oracle: Some(100.0), funding_bp_h: Some(-2.0), ..Default::default() }),
+    }, &mut vec![]);
+    e.on_event(&Event {
+        ts_wall_ms: T, ts_mono_ns: 0, ts_exch_ms: None, venue: Venue::Lighter, pair: 0,
+        payload: Payload::Ctx(CtxUpdate { index: Some(100.0), funding_bp_h: Some(2.0), ..Default::default() }),
+    }, &mut vec![]);
+
+    let ev_plus = e.eval_dir(0, Dir::Plus, Qty::from_f64(5.0), T).unwrap();
+    let ev_minus = e.eval_dir(0, Dir::Minus, Qty::from_f64(5.0), T).unwrap();
+    // eta_neg(1.25) * h_hold(2.0) * (-4.0) = -10.0bp → 提高 Plus 成本 10bp
+    assert!((ev_plus.cost.carry - (-10.0)).abs() < 1e-6, "carry={}", ev_plus.cost.carry);
+    // eta_pos(0.5) * h_hold(2.0) * (+4.0) = +4.0bp → 保守折减 Minus 成本 4bp
+    assert!((ev_minus.cost.carry - 4.0).abs() < 1e-6, "carry={}", ev_minus.cost.carry);
+    assert!(ev_plus.cost.total > ev_minus.cost.total + 10.0);
+    // EDGE+ 诊断中应明确展示资金费 carry
+    let view = &e.views(T)[0];
+    let edge_plus = view.checks.iter().find(|c| c.code == "EDGE+").unwrap();
+    assert!(edge_plus.detail.contains("carry="), "detail={}", edge_plus.detail);
+}
+
+#[test]
+fn min_margin_cost_ratio_filters_low_snr_entries_and_zero_disables() {
+    use moi_strategy::SessionKind;
+    let mut sp = Params::default();
+    sp.warmup_samples = 1;
+    sp.warmup_rth_secs = 0.0;
+    sp.u_usd = 500.0;
+    sp.m_min = 5.0;
+    sp.min_margin_cost_ratio = 1.5;
+    // 非 growth HIP-3 市场：往返手续费 18.0bp，E0 ≈ 18.0 + 0.2 + 0.15 + 5.0 ≈ 23.35bp；
+    // 但 1.5 × (fee + s_exit) ≈ 27.3bp；当边际为 25bp 时，高于 E0 但不满足信噪比 1.5×
+    let cfg = PairCfg { symbol: "HIGHFEE".into(), hl_coin: "io:HF".into(), lighter_market_id: 3, enabled: true, qty_step: "0.01".into() };
+    let meta = PairMeta { hl_growth: false, qty_step: 0.01, lighter_min_base: 0.01, mapping_ok: true, session_kind: SessionKind::Continuous, ..Default::default() };
+    let mut e = Engine::new(vec![(cfg, meta)], sp.clone(), Calendar::nyse_default());
+    e.on_event(&Event { ts_wall_ms: T, ts_mono_ns: 0, ts_exch_ms: None, venue: Venue::Hyperliquid, pair: 0, payload: Payload::Link(LinkState::Up) }, &mut vec![]);
+    e.on_event(&Event { ts_wall_ms: T, ts_mono_ns: 0, ts_exch_ms: None, venue: Venue::Lighter, pair: 0, payload: Payload::Link(LinkState::Up) }, &mut vec![]);
+    e.on_event(&Event {
+        ts_wall_ms: T, ts_mono_ns: 0, ts_exch_ms: Some(T), venue: Venue::Hyperliquid, pair: 0,
+        payload: Payload::BookSnapshot {
+            bids: vec![Level { px: Px::from_f64(100.25), qty: Qty::from_f64(1000.0) }],
+            asks: vec![Level { px: Px::from_f64(100.26), qty: Qty::from_f64(1000.0) }],
+            nonce: None,
+        },
+    }, &mut vec![]);
+    e.on_event(&Event {
+        ts_wall_ms: T, ts_mono_ns: 0, ts_exch_ms: Some(T), venue: Venue::Lighter, pair: 0,
+        payload: Payload::BookSnapshot {
+            bids: vec![Level { px: Px::from_f64(99.99), qty: Qty::from_f64(1000.0) }],
+            asks: vec![Level { px: Px::from_f64(100.00), qty: Qty::from_f64(1000.0) }],
+            nonce: Some(1),
+        },
+    }, &mut vec![]);
+
+    let tp = TradeParams::default();
+    let ev = e.eval_dir(0, Dir::Plus, Qty::from_f64(5.0), T).unwrap();
+    assert!(ev.margin_bp >= ev.thresholds_bp[0], "margin={} thr={}", ev.margin_bp, ev.thresholds_bp[0]);
+    assert!(!ev.cost_ratio_ok && ev.layers_open == 0, "信噪比不足 1.5x 时应拦截开仓");
+    assert!(decide::best_open(&tp, &e, 0, Dir::Plus, 0, 1.0, 1.0, T, |_| Ok(())).is_none());
+
+    // 设为 0.0 关闭过滤后应放行
+    sp.min_margin_cost_ratio = 0.0;
+    e.set_params(sp);
+    let ev_off = e.eval_dir(0, Dir::Plus, Qty::from_f64(5.0), T).unwrap();
+    assert!(ev_off.cost_ratio_ok && ev_off.layers_open > 0);
+    assert!(decide::best_open(&tp, &e, 0, Dir::Plus, 0, 1.0, 1.0, T, |_| Ok(())).is_some());
+}
+
+#[test]
+fn inventory_skew_lowers_decayed_tp_target_without_breaching_floor() {
+    let (_t, mut e) = setup();
+    // 让当前价差尚未回归到 μ(0)：HL 849.80 < Lighter 850.00（x ≈ -2.35bp，Minus 方向 rem_dev > 0，走 decayed_target）
+    e.on_event(&Event {
+        ts_mono_ns: 0, ts_wall_ms: T, ts_exch_ms: Some(T), venue: Venue::Hyperliquid, pair: 0,
+        payload: Payload::BookSnapshot {
+            bids: vec![Level { px: Px::from_f64(849.79), qty: Qty::from_f64(100.0) }],
+            asks: vec![Level { px: Px::from_f64(849.81), qty: Qty::from_f64(100.0) }],
+            nonce: None,
+        },
+    }, &mut vec![]);
+    let info = e.session_info_of(0, T);
+    let tp = TradeParams::default(); // p0=8.0, tau=120m, p_floor=2.5, inventory_skew_bp=1.0
+    let limits = moi_risk::RiskLimits::default();
+    // 刚开 1 分钟的 Minus lot：当前平仓净利约 5.8bp（高于偏斜后的 ~4.93bp，低于未偏斜的 ~7.93bp）
+    // close_cost_bp ≈ bp_ln(850.01, 849.79) ≈ +2.59bp；开仓 entry_edge = bp_ln(850.74, 849.26) ≈ +17.41bp
+    // 净利 ≈ 17.41 - 2.59 - 9.0 ≈ 5.82bp
+    let mut port = moi_portfolio::Portfolio::new();
+    let id = port.open_lot(OpenFill {
+        lane: LaneId(0), pair: 0, dir: Dir::Minus, layer: 0,
+        qty: Qty::from_f64(1.0), px_a: 849.26, px_b: 850.74, fees_usd: 0.0,
+        ts: T - 60_000, expected_margin_bp: 17.4, mu_bp: 0.0,
+    });
+    let lot = port.lot(id).unwrap();
+    // 只有 1 笔同向仓位：目标 ~7.93bp > 5.82bp → 不止盈
+    assert_eq!(decide::decide_close_with_inventory(&tp, &limits, lot, &e, T, info, 1), None);
+    // 持有 4 笔同向仓位：偏斜 (4-1)*1.0 = 3.0bp → 目标降至 ~4.93bp <= 5.82bp → 加速止盈
+    assert_eq!(decide::decide_close_with_inventory(&tp, &limits, lot, &e, T, info, 4), Some("take-profit"));
+
+    // 即使持有 20 笔同向仓位，若净利低于 p_floor_bp (2.5bp) 也绝不能跌破底线止盈
+    let id_low = port.open_lot(OpenFill {
+        lane: LaneId(0), pair: 0, dir: Dir::Minus, layer: 0,
+        qty: Qty::from_f64(1.0), px_a: 849.45, px_b: 850.55, fees_usd: 0.0,
+        ts: T - 60_000, expected_margin_bp: 13.0, mu_bp: 0.0,
+    });
+    let low_lot = port.lot(id_low).unwrap();
+    assert_eq!(decide::decide_close_with_inventory(&tp, &limits, low_lot, &e, T, info, 20), None);
+}
+
+#[test]
+fn pair_overrides_isolate_sndk_from_nvda_for_m_min_p_floor_and_max_position() {
+    use moi_core::CtxUpdate;
+    use moi_strategy::{PairOverrides, SessionKind};
+    let mut sp = Params::default();
+    sp.warmup_samples = 1;
+    sp.warmup_rth_secs = 0.0;
+    sp.u_usd = 500.0;
+    sp.m_min = 5.0;
+    let nvda_cfg = PairCfg { symbol: "NVDA".into(), hl_coin: "io:NVDA".into(), lighter_market_id: 1, enabled: true, qty_step: "0.01".into() };
+    let nvda_meta = PairMeta { hl_growth: true, qty_step: 0.01, lighter_min_base: 0.01, mapping_ok: true, session_kind: SessionKind::Continuous, ..Default::default() };
+    let sndk_cfg = PairCfg { symbol: "SNDK".into(), hl_coin: "io:SNDK".into(), lighter_market_id: 2, enabled: true, qty_step: "0.01".into() };
+    let sndk_meta = PairMeta {
+        hl_growth: true, qty_step: 0.01, lighter_min_base: 0.01, mapping_ok: true, session_kind: SessionKind::Continuous,
+        overrides: PairOverrides {
+            m_min: Some(12.0),
+            p_floor_bp: Some(5.0),
+            max_order_usd: Some(300.0),
+            max_position_usd: Some(400.0),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut e = Engine::new(vec![(nvda_cfg, nvda_meta), (sndk_cfg, sndk_meta)], sp, Calendar::nyse_default());
+    e.on_event(&Event { ts_wall_ms: T - 5000, ts_mono_ns: 0, ts_exch_ms: None, venue: Venue::Hyperliquid, pair: 0, payload: Payload::Link(LinkState::Up) }, &mut vec![]);
+    e.on_event(&Event { ts_wall_ms: T - 5000, ts_mono_ns: 0, ts_exch_ms: None, venue: Venue::Lighter, pair: 0, payload: Payload::Link(LinkState::Up) }, &mut vec![]);
+    // 预热两个品种在 μ ≈ 0
+    for pair in [0u16, 1u16] {
+        for venue in [Venue::Hyperliquid, Venue::Lighter] {
+            e.on_event(&Event {
+                ts_wall_ms: T - 2000, ts_mono_ns: 0, ts_exch_ms: Some(T - 2000), venue, pair,
+                payload: Payload::BookSnapshot {
+                    bids: vec![Level { px: Px::from_f64(100.00), qty: Qty::from_f64(1000.0) }],
+                    asks: vec![Level { px: Px::from_f64(100.01), qty: Qty::from_f64(1000.0) }],
+                    nonce: Some(1),
+                },
+            }, &mut vec![]);
+            e.on_event(&Event {
+                ts_wall_ms: T - 2000, ts_mono_ns: 0, ts_exch_ms: None, venue, pair,
+                payload: Payload::Ctx(CtxUpdate { oracle: Some(100.0), index: Some(100.0), mark: Some(100.0), ..Default::default() }),
+            }, &mut vec![]);
+        }
+    }
+    e.on_tick(T - 1000, &mut vec![]);
+
+    // 1) m_min 覆写：两品种同样给 +10bp 毛价差 → NVDA (m_min=5) 通过，SNDK (m_min=12) 拦截
+    for pair in [0u16, 1u16] {
+        e.on_event(&Event {
+            ts_wall_ms: T, ts_mono_ns: 0, ts_exch_ms: Some(T), venue: Venue::Hyperliquid, pair,
+            payload: Payload::BookSnapshot {
+                bids: vec![Level { px: Px::from_f64(100.10), qty: Qty::from_f64(1000.0) }],
+                asks: vec![Level { px: Px::from_f64(100.11), qty: Qty::from_f64(1000.0) }],
+                nonce: None,
+            },
+        }, &mut vec![]);
+    }
+    let ev0 = e.eval_dir(0, Dir::Plus, Qty::from_f64(5.0), T).unwrap();
+    let ev1 = e.eval_dir(1, Dir::Plus, Qty::from_f64(5.0), T).unwrap();
+    assert_eq!(ev0.cost.m_min, 5.0);
+    assert_eq!(ev1.cost.m_min, 12.0);
+    assert!(ev0.layers_open > 0 && ev1.layers_open == 0, "SNDK 的 m_min=12 应拦截 +10bp 信号，NVDA 不受影响");
+
+    // 2) p_floor_bp 覆写：已回归 μ 后，+3.5bp 净利在 NVDA (p_floor=2.5) 止盈，在 SNDK (p_floor=5.0) 不止盈
+    for pair in [0u16, 1u16] {
+        e.on_event(&Event {
+            ts_wall_ms: T + 100, ts_mono_ns: 0, ts_exch_ms: Some(T + 100), venue: Venue::Hyperliquid, pair,
+            payload: Payload::BookSnapshot {
+                bids: vec![Level { px: Px::from_f64(100.00), qty: Qty::from_f64(1000.0) }],
+                asks: vec![Level { px: Px::from_f64(100.01), qty: Qty::from_f64(1000.0) }],
+                nonce: None,
+            },
+        }, &mut vec![]);
+    }
+    let tp = TradeParams::default();
+    let limits = moi_risk::RiskLimits::default();
+    let mut port = moi_portfolio::Portfolio::new();
+    let l0 = port.open_lot(OpenFill { lane: LaneId(0), pair: 0, dir: Dir::Minus, layer: 0, qty: Qty::from_f64(1.0), px_a: 99.97, px_b: 100.03, fees_usd: 0.0, ts: T - 3_600_000, expected_margin_bp: 6.0, mu_bp: 0.0 });
+    let l1 = port.open_lot(OpenFill { lane: LaneId(0), pair: 1, dir: Dir::Minus, layer: 0, qty: Qty::from_f64(1.0), px_a: 99.97, px_b: 100.03, fees_usd: 0.0, ts: T - 3_600_000, expected_margin_bp: 6.0, mu_bp: 0.0 });
+    assert_eq!(decide::decide_close(&tp, &limits, port.lot(l0).unwrap(), &e, T + 100, e.session_info_of(0, T + 100)), Some("take-profit"));
+    assert_eq!(decide::decide_close(&tp, &limits, port.lot(l1).unwrap(), &e, T + 100, e.session_info_of(1, T + 100)), None);
+
+    // 3) max_position_usd 覆写：SNDK 给 +25bp 强信号但已持仓 $390（上限 $400），在 Trader::decide_opens 中不得再开满额仓
+    e.on_event(&Event {
+        ts_wall_ms: T + 200, ts_mono_ns: 0, ts_exch_ms: Some(T + 200), venue: Venue::Hyperliquid, pair: 1,
+        payload: Payload::BookSnapshot {
+            bids: vec![Level { px: Px::from_f64(100.25), qty: Qty::from_f64(1000.0) }],
+            asks: vec![Level { px: Px::from_f64(100.26), qty: Qty::from_f64(1000.0) }],
+            nonce: None,
+        },
+    }, &mut vec![]);
+    let lane = LaneCfg {
+        id: LaneId(0), name: "l".into(), group: 0, tier: LighterTier::Standard, algo: Algo::E1, first_leg: FirstLeg::Hyperliquid, enabled: true,
+        hl_account: "0xA".into(), hl_signer: "0xB".into(), lighter_l1: "0xC".into(), lighter_account_index: 1, bucket_hl: 0, bucket_lighter: 1,
+    };
+    let mut t = Trader::new(TradeParams { size_grid_max: 1, ..TradeParams::default() }, vec![lane]);
+    t.control(Control::Resume, T + 200, &mut vec![]);
+    t.port.open_lot(OpenFill { lane: LaneId(0), pair: 1, dir: Dir::Plus, layer: 0, qty: Qty::from_f64(3.95), px_a: 100.25, px_b: 100.0, fees_usd: 0.0, ts: T, expected_margin_bp: 20.0, mu_bp: 0.0 });
+    for v in [Venue::Hyperliquid, Venue::Lighter] {
+        t.on_position(&PositionUpdate { ts_ms: T + 200, lane: LaneId(0), venue: v, pair: 0, size: Qty::ZERO });
+        t.on_position(&PositionUpdate { ts_ms: T + 200, lane: LaneId(0), venue: v, pair: 1, size: Qty::ZERO });
+        t.on_margin(LaneId(0), v, MarginView { equity_usd: 10_000.0, margin_used_usd: 0.0, available_usd: 10_000.0 });
+    }
+    let mut out = vec![];
+    t.decide_opens(T + 200, &e, &mut out);
+    assert!(out.is_empty(), "SNDK 已占 $395（覆写上限 $400，剩余 $5 < min_notional $10），不得继续开仓");
+}
+
 
 

@@ -15,19 +15,13 @@ import { confirm } from '../../../ui/confirm';
 import { Checkbox, Segmented } from '../../../ui/controls';
 import { Badge, Card, Empty, Skeleton, type BadgeTone } from '../../../ui/misc';
 import { PaperFields, paperFromText, paperToText, type PaperText } from '../../bots/PaperFields';
-import { STATE_LABEL, marketScope, pairLegA, pairLegB } from '../../markets/types';
-import { SESSION_KIND_LABEL, type Pair, type SessionKind, type Strategy } from '../types';
+import { STATE_LABEL, pairLegA, pairLegB } from '../../markets/types';
+import { SESSION_KIND_LABEL, defaultSessionKind, type Pair, type SessionKind, type Strategy } from '../types';
 import { BacktestReport } from './BacktestReport';
 import { JOB_STATUS_LABEL, MAX_RANGE_HOURS, type Job, type JobStatus, type RecorderStatus, type Recording } from './types';
 
 const STATUS_TONE: Record<JobStatus, BadgeTone> = { queued: 'neutral', running: 'info', done: 'good', failed: 'bad', cancelled: 'neutral' };
 const HOUR = 3_600_000;
-const defaultKind = (p: Pair): SessionKind => {
-  const legA = pairLegA(p);
-  const extraKind = legA.extra?.default_session_kind;
-  if (extraKind === 'nyse' || extraKind === '24x7') return extraKind;
-  return marketScope(legA) === '' ? '24x7' : 'nyse';
-};
 const fmtBytes = (n: number) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1e3))} KB`);
 
 /** 本地时间的“日期 + 整点”→ 毫秒 */
@@ -177,7 +171,7 @@ export function BacktestPanel({ strategy, pairs }: { strategy: Strategy; pairs: 
   const toggleKind = (p: Pair, on: boolean) =>
     setPicked((m) => {
       const n = new Map(m);
-      if (on) n.set(p.id, defaultKind(p));
+      if (on) n.set(p.id, defaultSessionKind(p));
       else n.delete(p.id);
       return n;
     });
@@ -249,7 +243,7 @@ export function BacktestPanel({ strategy, pairs }: { strategy: Strategy; pairs: 
                   const legA = pairLegA(p);
                   const legB = pairLegB(p);
                   const on = picked.has(p.id);
-                  const kind = picked.get(p.id) ?? defaultKind(p);
+                  const kind = picked.get(p.id) ?? defaultSessionKind(p);
                   return (
                     <li key={p.id} className={on ? 'is-on' : undefined}>
                       <label className="wm-pick">

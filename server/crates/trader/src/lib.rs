@@ -832,13 +832,18 @@ impl Trader {
     // ---------------------------------------------------------------- 平仓
 
     fn decide_closes(&mut self, now_ms: i64, eng: &Engine, out: &mut Vec<Command>) {
-        // 监控仍在挂单中的 Maker 止盈：一旦进入强平、触及止损/时间止损或不再满足止盈条件，立刻撤单
+        // 监控仍在挂单中的 Maker 止盈：一旦进入强平、触及止损/时间止损、不再满足止盈条件，
+        // 或 Lighter 盘口移动导致该固定挂单价已不满足净利底线（防逆向选择亏损平仓），立刻撤单
         for (intent_id, lot_id) in self.exec.resting_maker_closes() {
             let should_cancel = if self.flatten_now() || self.risk.must_flatten() {
                 true
             } else if let Some(l) = self.port.lot(lot_id) {
-                let r = decide::decide_close(&self.p, &self.risk.limits, l, eng, now_ms, eng.session_info_of(l.pair as usize, now_ms));
-                !matches!(r, Some("take-profit"))
+                let same_dir = self.port.lots().filter(|x| x.lane == l.lane && x.pair == l.pair && x.dir == l.dir).count();
+                let r = decide::decide_close_with_inventory(&self.p, &self.risk.limits, l, eng, now_ms, eng.session_info_of(l.pair as usize, now_ms), same_dir);
+                let resting_ok = self.exec.intent(intent_id).is_some_and(|it| {
+                    execution_policy::maker_resting_net_ok(&self.p, l, eng, it.spec.first_limit, it.spec.qty)
+                });
+                !matches!(r, Some("take-profit")) || !resting_ok
             } else {
                 true
             };
@@ -860,9 +865,30 @@ impl Trader {
             let reason = if self.flatten_now() || self.risk.must_flatten() {
                 Some("kill-flatten")
             } else {
-                decide::decide_close(&self.p, &self.risk.limits, &l, eng, now_ms, eng.session_info_of(l.pair as usize, now_ms))
+                let same_dir = self.port.lots().filter(|x| x.lane == l.lane && x.pair == l.pair && x.dir == l.dir).count();
+                decide::decide_close_with_inventory(&self.p, &self.risk.limits, &l, eng, now_ms, eng.session_info_of(l.pair as usize, now_ms), same_dir)
             };
             let confirmed = match reason {
+                Some("take-profit") => {
+                    // 避免在“表观 pnl >= p_floor_bp 但尚未覆盖 tp_hedge_reserve_bp + 延迟波动缓冲”的区间里
+                    // 每个 tick 反复触发 take-profit 并刷出大量 close_budget_blocked：
+                    // 仅当 Maker 被动挂单满足预算，或 Taker 表观 pnl 已足以覆盖底线 + 执行预留时才进入平仓执行。
+                    let maker_ready = self.p.exec.maker_tp_ms > 0
+                        && self.maker_fallback_until.get(&id).is_none_or(|&until| now_ms >= until)
+                        && execution_policy::profit_limit_maker(&self.p, &l, eng, l.qty, now_ms).is_some();
+                    if maker_ready {
+                        Some("take-profit")
+                    } else if let Some(lane) = self.lane(l.lane) {
+                        let first = decide::pick_first(lane, eng, l.pair, l.dir, true, &self.p);
+                        let reserve = execution_policy::taker_close_reserve_bp(&self.p, eng, l.pair, other(first));
+                        let p_floor = eng.pair_meta(l.pair as usize).overrides.p_floor_bp.unwrap_or(self.p.p_floor_bp);
+                        let pnl_ok = decide::lot_pnl_and_stop(&l, eng, &self.risk.limits)
+                            .is_some_and(|(pnl, _)| pnl + 1e-6 >= p_floor + reserve);
+                        if pnl_ok { Some("take-profit") } else { None }
+                    } else {
+                        Some("take-profit")
+                    }
+                }
                 Some("stop") if self.risk.limits.stop_confirm_ms > 0 => {
                     let severe = decide::lot_pnl_and_stop(&l, eng, &self.risk.limits)
                         .is_some_and(|(pnl, stop)| pnl <= -2.0 * stop);
@@ -935,10 +961,16 @@ impl Trader {
             .filter_map(|v| eng.best_bid_ask(l.pair as usize, v).map(|(_, ask)| ask))
             .fold(0.0, f64::max)
             .max(mid_ref);
-        let qty = if let Some(s) = &self.p.sizing {
+        let pair_max_order = eng.pair_meta(l.pair as usize).overrides.max_order_usd;
+        let eff_max_order = match (self.p.sizing.as_ref().map(|s| s.max_order_usd), pair_max_order) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        let qty = if let Some(max_order_usd) = eff_max_order {
             let mut p = self.p.clone();
             p.first_leg_tol_bp = p.first_leg_tol_bp.max(tol_bp);
-            let capped = decide::capped_qty(&p, eng, l.pair, full_qty, s.max_order_usd);
+            let capped = decide::capped_qty(&p, eng, l.pair, full_qty, max_order_usd);
             // 防止平仓被 max_order_usd 的滑点余量切出不可平的碎渣尾仓（< $10 或 < lighter_min_base）：
             // 1) 若按实时盘口卖一全平本身不超过 max_order_usd（例：3.409×145.84=$497.17 ≤ $500），直接全平，不切碎渣；
             // 2) 若全平确实超过 max_order_usd（如人为下调了单笔上限），则把本片略微缩减，保证两片都 ≥ $12 且都不超上限。
@@ -947,7 +979,7 @@ impl Trader {
                 let rem_usd = rem.to_f64() * mid_ref;
                 let rem_too_small = rem_usd < min_tail_usd || rem.to_f64() < min_lt_base;
                 if rem_too_small {
-                    if qty.is_none() && full_qty.to_f64() * max_ask <= s.max_order_usd {
+                    if qty.is_none() && full_qty.to_f64() * max_ask <= max_order_usd {
                         full_qty
                     } else {
                         let min_tail_q = ((Qty::from_f64((min_tail_usd / mid_ref).max(min_lt_base)).0 + step_raw - 1) / step_raw) * step_raw;
@@ -1004,9 +1036,13 @@ impl Trader {
                     let key = (l.lane, l.pair);
                     if self.close_budget_notice.get(&key).map_or(true, |last| now_ms - last >= 30_000) {
                         self.close_budget_notice.insert(key, now_ms);
+                        let reserve_bp = execution_policy::taker_close_reserve_bp(&self.p, eng, l.pair, second);
+                        let raw_pnl_bp = decide::lot_pnl_and_stop(&l, eng, &self.risk.limits).map(|(p, _)| p);
+                        let p_floor = eng.pair_meta(l.pair as usize).overrides.p_floor_bp.unwrap_or(self.p.p_floor_bp);
                         self.events.push(TradeEvent::Execution(serde_json::json!({"stage":"close_budget_blocked", "stage_ms":now_ms,
                             "lane":l.lane.0, "pair":l.pair, "lot":lot_id, "qty":qty.to_f64(),
-                            "reason":"cannot_validate_executable_net_floor", "target_bp":self.p.p_floor_bp})));
+                            "reason":"cannot_validate_executable_net_floor", "target_bp":p_floor,
+                            "reserve_bp":reserve_bp, "raw_pnl_bp":raw_pnl_bp})));
                     }
                     return false;
                 };
@@ -1122,8 +1158,11 @@ impl Trader {
                 continue;
             }
             let stats = self.lane_stats(now_ms, pair);
+            let pair_ov = eng.pair_meta(pair as usize).overrides.clone();
+            let pair_pos_used = self.port.notional_usd(None, Some(pair)) + self.inflight_open_notional_usd(eng, None, Some(pair));
+            let pair_pos_room = pair_ov.max_position_usd.map_or(f64::INFINITY, |cap| (cap - pair_pos_used).max(0.0));
             let mut sizing_params = self.p.clone();
-            let room = self.bot_order_room(eng);
+            let room = self.bot_order_room(eng).min(pair_pos_room);
             if let Some(s) = &mut sizing_params.sizing { s.max_order_usd = room; }
             let ranked = rank_lanes(&self.lanes, &stats, Algo::E1);
             let mut cand: Vec<(Dir, decide::OpenChoice)> = Vec::new();
@@ -1163,7 +1202,14 @@ impl Trader {
                     };
                     let risk = &self.risk;
                     let edge_mult = risk.threshold_mult(pair);
-                    let found = decide::best_open(&sizing_params, eng, pair, dir, layer, size_mult, edge_mult, now_ms, |add| risk.can_open(&ctx_base(add)));
+                    let found = decide::best_open(&sizing_params, eng, pair, dir, layer, size_mult, edge_mult, now_ms, |add| {
+                        if let Some(cap) = pair_ov.max_position_usd {
+                            if pair_pos_used + add > cap + 1e-6 {
+                                return Err(moi_risk::Reject::PairNotional { now: pair_pos_used, add, limit: cap });
+                            }
+                        }
+                        risk.can_open(&ctx_base(add))
+                    });
                     if let Some(choice) = found {
                         cand.push((dir, choice.with_lane(lane.id)));
                         break; // 该方向已选出最高分 lane
@@ -1189,7 +1235,10 @@ impl Trader {
             if multi && idx > 0 {
                 // 前面高边际品种可能已经占用了全局名义额/保证金/单边总仓位：按最新剩余空间复检（允许自动缩量）
                 let lane_id = ch.lane.unwrap();
-                let room = self.bot_order_room(eng);
+                let pair_ov = eng.pair_meta(pair as usize).overrides.clone();
+                let pair_pos_used = self.port.notional_usd(None, Some(pair)) + self.inflight_open_notional_usd(eng, None, Some(pair));
+                let pair_pos_room = pair_ov.max_position_usd.map_or(f64::INFINITY, |cap| (cap - pair_pos_used).max(0.0));
+                let room = self.bot_order_room(eng).min(pair_pos_room);
                 let mut sizing_params = self.p.clone();
                 if let Some(s) = &mut sizing_params.sizing { s.max_order_usd = room; }
                 let rt = &self.rt[&lane_id];
@@ -1212,7 +1261,14 @@ impl Trader {
                 };
                 let risk = &self.risk;
                 let edge_mult = risk.threshold_mult(pair);
-                let Some(rechecked) = decide::best_open(&sizing_params, eng, pair, dir, ch.layer, size_mult, edge_mult, now_ms, |add| risk.can_open(&ctx_base(add))) else {
+                let Some(rechecked) = decide::best_open(&sizing_params, eng, pair, dir, ch.layer, size_mult, edge_mult, now_ms, |add| {
+                    if let Some(cap) = pair_ov.max_position_usd {
+                        if pair_pos_used + add > cap + 1e-6 {
+                            return Err(moi_risk::Reject::PairNotional { now: pair_pos_used, add, limit: cap });
+                        }
+                    }
+                    risk.can_open(&ctx_base(add))
+                }) else {
                     continue;
                 };
                 ch = rechecked.with_lane(lane_id);

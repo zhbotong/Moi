@@ -88,8 +88,8 @@ mod tests {
             &p,
             &CostInputs { fees_a: hl(true), fees_b: lt(LighterTier::Standard), s_exit: 5.0, sigma_1s: 2.0, carry_rate_bp_h: 0.0 },
         );
-        // 1.8 + 5 + 2·√1.5 + 0.15 + 0 − 0 + 3
-        assert!((c.total - (1.8 + 5.0 + 2.0 * 1.5f64.sqrt() + 0.15 + 3.0)).abs() < 1e-9);
+        // 1.8 + 5 + 2·√1.5 + 0.15 + 0 − 0 + m_min(5.0)
+        assert!((c.total - (1.8 + 5.0 + 2.0 * 1.5f64.sqrt() + 0.15 + p.m_min)).abs() < 1e-9);
         let th = thresholds(&p, c.total, 4.0, 1.5);
         assert_eq!(th.len(), 4);
         assert!((th[1] - th[0] - 4.5).abs() < 1e-9); // Δ=3 × 1.5
@@ -102,8 +102,8 @@ mod tests {
         let base = CostInputs { fees_a: hl(true), fees_b: lt(LighterTier::Standard), s_exit: 0.0, sigma_1s: 0.0, carry_rate_bp_h: 1.0 };
         let pos = cost(&p, &base);
         let neg = cost(&p, &CostInputs { carry_rate_bp_h: -1.0, ..base });
-        assert!((pos.carry - 0.5 * 2.0 * 1.0).abs() < 1e-9); // η=0.5
-        assert!((neg.carry - (-1.0 * 2.0 * 1.0)).abs() < 1e-9); // η=1.0
+        assert!((pos.carry - (p.eta_pos * p.h_hold * 1.0)).abs() < 1e-9); // η_pos=0.5
+        assert!((neg.carry - (-p.eta_neg * p.h_hold * 1.0)).abs() < 1e-9); // η_neg=1.25
         assert!(neg.total > pos.total);
     }
 

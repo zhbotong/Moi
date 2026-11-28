@@ -28,8 +28,8 @@ pub struct ParamSet {
 impl ParamSet {
     /// 新建策略模板用的起步值：在 `Params::default()` 基础上，盘口最少档数取设计文档要求的 3，
     /// 行情新鲜度上限适配美股永续盘外低频推送（Hyperliquid 12s / Lighter 8s），
-    /// 开启美股周末开仓（同时保留 LULD 保护与盘外估计器）、启用 HL 止盈 Maker-First（3s），
-    /// 并按事件驱动唤醒后的真实对冲耗时校准 `tau_s` 与单边往返延迟。
+    /// 开启美股周末开仓（同时保留 LULD 保护与盘外估计器）、默认纯吃单止盈（`maker_tp_ms = 0`，低延迟机房可按需开启），
+    /// 并按实盘观测校准单边往返延迟（Hyperliquid 850ms / Lighter 50ms）与对冲耗时 `tau_s`。
     pub fn template() -> Self {
         let mut s = ParamSet { strategy: Params::default(), trade: TradeParams::default() };
         s.strategy.min_book_levels = 3;
@@ -37,9 +37,9 @@ impl ParamSet {
         s.strategy.stale_b_ms = 8_000;
         s.strategy.weekend_opens = WeekendOpens::On;
         s.strategy.tau_s = 0.8;
-        s.trade.latency_hl_ms = 400;
-        s.trade.latency_lighter_ms = 250;
-        s.trade.exec.maker_tp_ms = 3_000;
+        s.trade.latency_hl_ms = 850;
+        s.trade.latency_lighter_ms = 50;
+        s.trade.exec.maker_tp_ms = 0;
         s
     }
 }
@@ -89,6 +89,8 @@ pub const PARAMS: &[ParamMeta] = &[
     ParamMeta { hidden: true, ..m("strategy.u_usd", "单层规模", "美元", "signal", 20.0, 5000.0, true) },
     m("strategy.layers", "层数 K", "层", "signal", 1.0, 8.0, true),
     m("strategy.m_min", "开仓最低净利", "bp", "signal", 0.0, 50.0, true),
+    m("strategy.max_neg_entry_edge_bp", "开仓最大负毛价差容忍", "bp", "signal", 0.0, 100.0, true),
+    m("strategy.min_margin_cost_ratio", "开仓边际/往返成本最低倍数", "倍", "signal", 0.0, 10.0, true),
     m("strategy.delta_floor", "层间距下限", "bp", "signal", 0.0, 50.0, true),
     m("strategy.delta_sigma_coef", "层间距 σ 系数", "倍", "signal", 0.0, 5.0, true),
     m("strategy.z_l", "延迟风险系数 z_L", "", "signal", 0.0, 5.0, true),
@@ -116,6 +118,7 @@ pub const PARAMS: &[ParamMeta] = &[
     m("strategy.w_close", "盘外初始收盘权重（按盘外半衰期衰减）", "", "estimator", 0.0, 1.0, false),
     m("strategy.clip_sigma", "异常值截断", "倍 σ", "estimator", 1.0, 10.0, false),
     m("strategy.sigma_floor_bp", "σ 下限", "bp", "estimator", 0.1, 10.0, false),
+    m("strategy.oracle_div_max_bp", "预言机与中间价最大偏离护栏", "bp", "estimator", 0.0, 200.0, true),
     m("strategy.warmup_samples", "预热最少样本数", "个", "estimator", 100.0, 20_000.0, false),
     m("strategy.warmup_rth_secs", "预热最少正常时段时长", "秒", "estimator", 60.0, 7200.0, false),
     // ── 行情与准入
@@ -139,6 +142,7 @@ pub const PARAMS: &[ParamMeta] = &[
     m("trade.p0_bp", "止盈起始目标 P0", "bp", "exit", 0.0, 100.0, true),
     m("trade.tau_decay_min", "止盈目标衰减时间 τ", "分钟", "exit", 1.0, 1440.0, true),
     m("trade.p_floor_bp", "止盈目标下限", "bp", "exit", 0.0, 50.0, true),
+    m("trade.inventory_skew_bp", "同向多仓止盈加速偏斜（每多 1 笔）", "bp", "exit", 0.0, 20.0, true),
     m("trade.h_max_rth_hours", "正常时段开的 lot 最长持有", "小时", "exit", 0.5, 72.0, true),
     m("trade.off_hours_exit_after_open_min", "盘外开的 lot 开盘后退出等待", "分钟", "exit", 0.0, 240.0, true),
     m("trade.funding_defer_min_bp_h", "资金费推迟平仓的速率阈值", "bp/小时", "exit", 0.0, 5.0, true),
@@ -147,8 +151,8 @@ pub const PARAMS: &[ParamMeta] = &[
     ParamMeta { hidden: true, ..m("trade.layers", "层数 K（执行侧）", "层", "exec", 1.0, 8.0, true) },
     m("trade.min_intent_gap_ms", "同一品种两次意图的最小间隔", "毫秒", "exec", 200.0, 60_000.0, true),
     ParamMeta { hidden: true, ..m("trade.size_grid_max", "数量网格上限（U 的倍数）", "倍", "exec", 1.0, 8.0, true) },
-    m("trade.latency_hl_ms", "Hyperliquid 往返耗时（回滚成本估算）", "毫秒", "exec", 50.0, 5000.0, true),
-    m("trade.latency_lighter_ms", "Lighter 往返耗时（回滚成本估算）", "毫秒", "exec", 50.0, 5000.0, true),
+    m("trade.latency_hl_ms", "Hyperliquid 往返耗时（回滚成本估算）", "毫秒", "exec", 10.0, 5000.0, true),
+    m("trade.latency_lighter_ms", "Lighter 往返耗时（回滚成本估算）", "毫秒", "exec", 10.0, 5000.0, true),
     m("trade.exec.t1_ms", "等待第一腿成交的超时", "毫秒", "exec", 500.0, 10_000.0, true),
     m("trade.exec.t2_ms", "等待对冲腿的超时", "毫秒", "exec", 300.0, 10_000.0, true),
     m("trade.exec.hedge_slip_floor_bp", "对冲滑点下限", "bp", "exec", 5.0, 100.0, true),
@@ -639,5 +643,55 @@ mod tests {
         let (same_set, none) = apply_hot(&running, &running);
         assert!(none.is_empty());
         assert_eq!(same_set.strategy.u_usd, running.strategy.u_usd);
+    }
+
+    #[test]
+    fn production_profitability_defaults_and_legacy_deserialization() {
+        let sp = Params::default();
+        assert_eq!(sp.hl_pi_slow_s, 14400.0);
+        assert_eq!(sp.hl_pi_fast_s, 1800.0);
+        assert_eq!(sp.rho, 0.7);
+        assert_eq!(sp.m_min, 5.0);
+        assert_eq!(sp.max_neg_entry_edge_bp, 3.0);
+        assert_eq!(sp.min_margin_cost_ratio, 1.5);
+        assert_eq!(sp.oracle_div_max_bp, 15.0);
+        assert_eq!(sp.eta_pos, 0.5);
+        assert_eq!(sp.eta_neg, 1.25);
+
+        let tp = TradeParams::default();
+        assert_eq!(tp.p_floor_bp, 2.5);
+        assert_eq!(tp.tau_decay_min, 120.0);
+        assert_eq!(tp.inventory_skew_bp, 1.0);
+        assert_eq!(tp.latency_hl_ms, 850);
+        assert_eq!(tp.latency_lighter_ms, 50);
+        assert_eq!(tp.exec.maker_tp_ms, 0);
+
+        let tpl = ParamSet::template();
+        assert_eq!(tpl.strategy.hl_pi_slow_s, 14400.0);
+        assert_eq!(tpl.strategy.hl_pi_fast_s, 1800.0);
+        assert_eq!(tpl.strategy.rho, 0.7);
+        assert_eq!(tpl.strategy.m_min, 5.0);
+        assert_eq!(tpl.strategy.max_neg_entry_edge_bp, 3.0);
+        assert_eq!(tpl.strategy.min_margin_cost_ratio, 1.5);
+        assert_eq!(tpl.strategy.oracle_div_max_bp, 15.0);
+        assert_eq!(tpl.strategy.eta_neg, 1.25);
+        assert_eq!(tpl.trade.p_floor_bp, 2.5);
+        assert_eq!(tpl.trade.tau_decay_min, 120.0);
+        assert_eq!(tpl.trade.inventory_skew_bp, 1.0);
+        assert_eq!(tpl.trade.latency_hl_ms, 850);
+        assert_eq!(tpl.trade.latency_lighter_ms, 50);
+        assert_eq!(tpl.trade.exec.maker_tp_ms, 0);
+
+        // 旧模板 JSON 不含新增护栏字段时应平滑取默认值
+        let mut j = serde_json::to_value(&tpl).unwrap();
+        for k in ["max_neg_entry_edge_bp", "min_margin_cost_ratio", "oracle_div_max_bp"] {
+            j["strategy"].as_object_mut().unwrap().remove(k);
+        }
+        j["trade"].as_object_mut().unwrap().remove("inventory_skew_bp");
+        let legacy: ParamSet = serde_json::from_value(j).unwrap();
+        assert_eq!(legacy.strategy.max_neg_entry_edge_bp, 3.0);
+        assert_eq!(legacy.strategy.min_margin_cost_ratio, 1.5);
+        assert_eq!(legacy.strategy.oracle_div_max_bp, 15.0);
+        assert_eq!(legacy.trade.inventory_skew_bp, 1.0);
     }
 }

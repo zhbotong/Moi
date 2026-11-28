@@ -10,27 +10,67 @@ import { Select } from '../../ui/Select';
 import { toast } from '../../ui/Toast';
 import { Checkbox, Input, Segmented, Switch } from '../../ui/controls';
 import { Badge } from '../../ui/misc';
-import { STATE_LABEL, marketScope, pairLegA, pairLegB } from '../markets/types';
-import { SESSION_KIND_LABEL, type Pair, type RuntimeStatus, type SessionKind, type Strategy } from '../strategies/types';
+import { STATE_LABEL, pairLegA, pairLegB } from '../markets/types';
+import { SESSION_KIND_LABEL, defaultSessionKind, type Pair, type RuntimeStatus, type SessionKind, type Strategy } from '../strategies/types';
 import { LiveConfigForm, liveBody, liveToText, liveValid, type LiveText } from './LiveConfig';
 import type { BotPreset } from './preset';
 import { PaperFields, paperFromText, paperToText, type PaperText } from './PaperFields';
 import { SizingFields, sizingFromText, sizingProblem, sizingToText } from './SizingFields';
-import { botVenues, type Bot, type BotFirstLeg } from './types';
-
-function defaultKind(p: Pair): SessionKind {
-  const legA = pairLegA(p);
-  const extraKind = legA.extra?.default_session_kind;
-  if (extraKind === 'nyse' || extraKind === '24x7') return extraKind;
-  return marketScope(legA) === '' ? '24x7' : 'nyse';
-}
+import { PAIR_OVERRIDE_FIELDS, botVenues, type Bot, type BotFirstLeg, type PairOverrideKey, type PairOverrides } from './types';
 
 /** 一个 Bot 的所有匹配对必须来自同一对交易所数据源 */
 const sourceKey = (p: Pair) => `${pairLegA(p).source_id}-${pairLegB(p).source_id}`;
 
+type OverrideText = Record<PairOverrideKey, string>;
+
+const emptyOverrides = (): OverrideText => ({
+  m_min: '',
+  p_floor_bp: '',
+  max_neg_entry_edge_bp: '',
+  min_margin_cost_ratio: '',
+  max_order_usd: '',
+  max_position_usd: '',
+});
+
+function overridesToText(ov?: PairOverrides | null): OverrideText {
+  const out = emptyOverrides();
+  if (!ov) return out;
+  for (const f of PAIR_OVERRIDE_FIELDS) {
+    const v = ov[f.key];
+    if (typeof v === 'number' && Number.isFinite(v)) out[f.key] = String(v);
+  }
+  return out;
+}
+
+function countOverrideText(t: OverrideText): number {
+  return PAIR_OVERRIDE_FIELDS.filter((f) => t[f.key].trim() !== '').length;
+}
+
+function validateOverrideText(t: OverrideText): string | null {
+  for (const f of PAIR_OVERRIDE_FIELDS) {
+    const raw = t[f.key].trim();
+    if (raw === '') continue;
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return `${f.label} 必须是数字`;
+    if (f.positiveOnly ? n <= 0 : n < 0) return `${f.label} 必须${f.positiveOnly ? '大于 0' : '不小于 0'}`;
+  }
+  return null;
+}
+
+function overridesFromText(t: OverrideText): PairOverrides {
+  const out: PairOverrides = {};
+  for (const f of PAIR_OVERRIDE_FIELDS) {
+    const raw = t[f.key].trim();
+    if (raw !== '') out[f.key] = Number(raw);
+  }
+  return out;
+}
+
 interface Picked {
   kind: SessionKind;
   enabled: boolean;
+  overrides: OverrideText;
+  expanded: boolean;
 }
 
 /** 新建 / 编辑 Bot（编辑只在 Bot 停止时可用）。级联流程：选策略与模式 → 选匹配对（锁定交易所组合）→ 选先打腿与账户。 */
@@ -82,7 +122,7 @@ export function BotForm({
       setNote(pr.note);
       setStrategyId(String(pr.strategy_id));
       setFirstLeg('auto');
-      setPicked(new Map(pr.pairs.map((p) => [p.pair_id, { kind: p.kind, enabled: true }])));
+      setPicked(new Map(pr.pairs.map((p) => [p.pair_id, { kind: p.kind, enabled: true, overrides: emptyOverrides(), expanded: false }])));
       setPaper(paperToText(pr.paper));
       setMode('paper');
       setLive(liveToText());
@@ -94,7 +134,7 @@ export function BotForm({
     const initial = ss.find((s) => s.id === b?.strategy_id) ?? ss.find((s) => !s.archived);
     setStrategyId(String(initial?.id ?? ''));
     setFirstLeg(b?.first_leg ?? 'auto');
-    setPicked(new Map((b?.pairs ?? []).map((p) => [p.market_pair_id, { kind: p.session_kind, enabled: p.enabled }])));
+    setPicked(new Map((b?.pairs ?? []).map((p) => [p.market_pair_id, { kind: p.session_kind, enabled: p.enabled, overrides: overridesToText(p.overrides), expanded: false }])));
     setPaper(paperToText(b?.paper));
     setMode(b?.mode ?? 'paper');
     setLive(liveToText(b?.live?.config));
@@ -137,11 +177,17 @@ export function BotForm({
   const toggle = (p: Pair, on: boolean) =>
     setPicked((m) => {
       const n = new Map(m);
-      if (on) n.set(p.id, { kind: defaultKind(p), enabled: true });
+      if (on) n.set(p.id, { kind: defaultSessionKind(p), enabled: true, overrides: emptyOverrides(), expanded: false });
       else n.delete(p.id);
       return n;
     });
   const patchPick = (id: number, patch: Partial<Picked>) => setPicked((m) => (m.has(id) ? new Map(m).set(id, { ...m.get(id)!, ...patch }) : m));
+  const patchOverride = (id: number, key: PairOverrideKey, val: string) =>
+    setPicked((m) => {
+      const cur = m.get(id);
+      if (!cur) return m;
+      return new Map(m).set(id, { ...cur, overrides: { ...cur.overrides, [key]: val } });
+    });
 
   // 当是 legacy (hyperliquid, lighter) 时保持旧的 first_leg 枚举值以兼容旧后端
   const isLegacyPair = venueA === 'hyperliquid' && venueB === 'lighter';
@@ -164,9 +210,16 @@ export function BotForm({
     .filter((s) => !s.archived || String(s.id) === strategyId)
     .map((s) => ({ value: String(s.id), label: `${s.name}（v${s.version}）` }));
   const sizingError = sizingProblem(sizing);
+  const overrideError = useMemo(() => {
+    for (const pk of picked.values()) {
+      const e = validateOverrideText(pk.overrides);
+      if (e) return e;
+    }
+    return null;
+  }, [picked]);
   const liveAllowed = runtime?.live?.allow === true;
   const liveOk = mode === 'paper' || (liveAllowed && liveValid(live, byId(venueA), byId(venueB)));
-  const canSave = name.trim() !== '' && strategyId !== '' && strategies.some((s) => String(s.id) === strategyId) && picked.size > 0 && liveOk && sizingError == null;
+  const canSave = name.trim() !== '' && strategyId !== '' && strategies.some((s) => String(s.id) === strategyId) && picked.size > 0 && liveOk && sizingError == null && overrideError == null;
 
   const submit = async () => {
     setBusy(true);
@@ -178,7 +231,18 @@ export function BotForm({
         strategy_id: Number(strategyId),
         first_leg: normalizedFirstLeg,
         mode,
-        pairs: pairs.filter((p) => picked.has(p.id)).map((p) => ({ pair_id: p.id, session_kind: picked.get(p.id)!.kind, enabled: picked.get(p.id)!.enabled })),
+        pairs: pairs
+          .filter((p) => picked.has(p.id))
+          .map((p) => {
+            const pk = picked.get(p.id)!;
+            const ov = overridesFromText(pk.overrides);
+            return {
+              pair_id: p.id,
+              session_kind: pk.kind,
+              enabled: pk.enabled,
+              ...(Object.keys(ov).length > 0 ? { overrides: ov } : { overrides: {} }),
+            };
+          }),
         paper: paperFromText(paper, [venueA, venueB], (v) => capabilities(v)?.default_latency_ms ?? 500),
         sizing: sizingFromText(sizing),
       };
@@ -296,28 +360,72 @@ export function BotForm({
                 const otherSource = lockKey != null && !on && sourceKey(p) !== lockKey;
                 const reason = owner ? `「${owner}」运行中占用` : otherSource ? '数据源和已选的不同' : null;
                 const pk = picked.get(p.id);
+                const ovCount = pk ? countOverrideText(pk.overrides) : 0;
+                const ovErr = pk ? validateOverrideText(pk.overrides) : null;
                 return (
-                  <li key={p.id} className={`${on ? 'is-on' : ''}${reason ? ' is-off' : ''}`}>
-                    <label className="wm-pick">
-                      <Checkbox aria-label={`选择 ${p.symbol}`} checked={on} disabled={reason != null} onChange={(v) => toggle(p, v)} />
-                      <span className="wm-name">
-                        <span className="mk-name">
-                          {p.symbol}
-                          {p.state !== 'active' && <Badge tone="warn">{STATE_LABEL[p.state]}</Badge>}
-                          {reason && <Badge tone="neutral">{reason}</Badge>}
+                  <li key={p.id} className={`bf-pair-item${on ? ' is-on' : ''}${reason ? ' is-off' : ''}`}>
+                    <div className="bf-pair-row">
+                      <label className="wm-pick">
+                        <Checkbox aria-label={`选择 ${p.symbol}`} checked={on} disabled={reason != null} onChange={(v) => toggle(p, v)} />
+                        <span className="wm-name">
+                          <span className="mk-name">
+                            {p.symbol}
+                            {p.state !== 'active' && <Badge tone="warn">{STATE_LABEL[p.state]}</Badge>}
+                            {reason && <Badge tone="neutral">{reason}</Badge>}
+                          </span>
+                          <span className="mk-sub muted">
+                            <PairLabel legA={{ venue: legA.exchange, symbol: legA.symbol }} legB={{ venue: legB.exchange, symbol: legB.symbol }} compact />
+                          </span>
                         </span>
-                        <span className="mk-sub muted">
-                          <PairLabel legA={{ venue: legA.exchange, symbol: legA.symbol }} legB={{ venue: legB.exchange, symbol: legB.symbol }} compact />
-                        </span>
-                      </span>
-                    </label>
-                    {on && pk && (
-                      <div className="bf-pick-ctl">
-                        <Select<SessionKind> size="sm" aria-label={`${p.symbol} 的时段规则`} value={pk.kind} onChange={(v) => patchPick(p.id, { kind: v })} options={kinds} />
-                        <span className="bf-open">
-                          <Switch aria-label={`${p.symbol} 开仓`} checked={pk.enabled} onChange={(v) => patchPick(p.id, { enabled: v })} />
-                          <span className="muted">{pk.enabled ? '开仓' : '只看信号'}</span>
-                        </span>
+                      </label>
+                      {on && pk && (
+                        <div className="bf-pick-ctl">
+                          <Select<SessionKind> size="sm" aria-label={`${p.symbol} 的时段规则`} value={pk.kind} onChange={(v) => patchPick(p.id, { kind: v })} options={kinds} />
+                          <span className="bf-open">
+                            <Switch aria-label={`${p.symbol} 开仓`} checked={pk.enabled} onChange={(v) => patchPick(p.id, { enabled: v })} />
+                            <span className="muted">{pk.enabled ? '开仓' : '只看信号'}</span>
+                          </span>
+                          <Button
+                            size="sm"
+                            variant={ovCount > 0 ? 'secondary' : 'ghost'}
+                            aria-expanded={pk.expanded}
+                            onClick={() => patchPick(p.id, { expanded: !pk.expanded })}
+                          >
+                            参数覆写{ovCount > 0 ? ` (${ovCount})` : ''}
+                          </Button>
+                        </div>
+                      )}
+                    </div>
+                    {on && pk?.expanded && (
+                      <div className="bf-ovr">
+                        <div className="bf-ovr-hd">
+                          <span className="muted">留空继承策略模板 / Bot 默认值</span>
+                          {ovCount > 0 && (
+                            <Button size="sm" variant="ghost" onClick={() => patchPick(p.id, { overrides: emptyOverrides() })}>
+                              清空覆写
+                            </Button>
+                          )}
+                        </div>
+                        <div className="bf-ovr-grid">
+                          {PAIR_OVERRIDE_FIELDS.map((f) => (
+                            <label key={f.key} className="bf-ovr-field">
+                              <span>{f.label}</span>
+                              <Input
+                                mono
+                                size="sm"
+                                aria-label={`${p.symbol} ${f.label}`}
+                                value={pk.overrides[f.key]}
+                                onChange={(v) => patchOverride(p.id, f.key, v)}
+                                placeholder="默认"
+                              />
+                            </label>
+                          ))}
+                        </div>
+                        {ovErr && (
+                          <p className="form-err" role="alert">
+                            {ovErr}
+                          </p>
+                        )}
                       </div>
                     )}
                   </li>

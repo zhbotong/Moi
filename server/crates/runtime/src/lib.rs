@@ -663,7 +663,8 @@ impl Runtime {
         for bp in &bot_pairs {
             let view = pairs.iter().find(|p| p.pair.id == bp.market_pair_id).ok_or_else(|| BotError::Invalid(format!("匹配对 {} 已经不存在", bp.market_pair_id)))?;
             let kind = SessionKind::parse(&bp.session_kind).unwrap_or_else(|| default_session_kind(view));
-            let built = build_pair(view, kind).map_err(BotError::Invalid)?;
+            let mut built = build_pair(view, kind).map_err(BotError::Invalid)?;
+            built.meta.overrides = serde_json::from_str(&bp.overrides_json).unwrap_or_default();
             for ex in [&view.hl.exchange, &view.lt.exchange] {
                 if !bot_venues.contains(ex) {
                     bot_venues.push(ex.clone());

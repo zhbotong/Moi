@@ -166,6 +166,10 @@ pub struct BotPatch {
     pub sizing_json: Option<String>,
 }
 
+pub(crate) const SCHEMA_V14: &str = "
+ALTER TABLE bot_pairs ADD COLUMN overrides_json TEXT NOT NULL DEFAULT '{}';
+";
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct BotPairRow {
     pub bot_id: i64,
@@ -173,10 +177,11 @@ pub struct BotPairRow {
     pub session_kind: String,
     pub enabled: bool,
     pub position: i64,
+    pub overrides_json: String,
 }
 
-/// 写入 Bot 的一个匹配对：(匹配对 id, 时段类型, 是否启用)
-pub type BotPairInput = (i64, String, bool);
+/// 写入 Bot 的一个匹配对：(匹配对 id, 时段类型, 是否启用, 品种参数覆写 JSON)
+pub type BotPairInput = (i64, String, bool, String);
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct BotEventRow {
@@ -312,14 +317,14 @@ impl Store {
     }
 
     pub fn bot_pairs(&self, bot_id: i64) -> Result<Vec<BotPairRow>> {
-        let mut st = self.conn.prepare("SELECT bot_id, market_pair_id, session_kind, enabled, position FROM bot_pairs WHERE bot_id=?1 ORDER BY position, market_pair_id")?;
+        let mut st = self.conn.prepare("SELECT bot_id, market_pair_id, session_kind, enabled, position, overrides_json FROM bot_pairs WHERE bot_id=?1 ORDER BY position, market_pair_id")?;
         let rows = st.query_map(params![bot_id], bot_pair_of)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
     /// 全部 Bot 的匹配对（列表页用，避免 N+1）
     pub fn all_bot_pairs(&self) -> Result<Vec<BotPairRow>> {
-        let mut st = self.conn.prepare("SELECT bot_id, market_pair_id, session_kind, enabled, position FROM bot_pairs ORDER BY bot_id, position, market_pair_id")?;
+        let mut st = self.conn.prepare("SELECT bot_id, market_pair_id, session_kind, enabled, position, overrides_json FROM bot_pairs ORDER BY bot_id, position, market_pair_id")?;
         let rows = st.query_map([], bot_pair_of)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -565,12 +570,23 @@ impl Store {
 }
 
 fn bot_pair_of(r: &Row<'_>) -> rusqlite::Result<BotPairRow> {
-    Ok(BotPairRow { bot_id: r.get(0)?, market_pair_id: r.get(1)?, session_kind: r.get(2)?, enabled: r.get::<_, i64>(3)? != 0, position: r.get(4)? })
+    Ok(BotPairRow {
+        bot_id: r.get(0)?,
+        market_pair_id: r.get(1)?,
+        session_kind: r.get(2)?,
+        enabled: r.get::<_, i64>(3)? != 0,
+        position: r.get(4)?,
+        overrides_json: r.get(5)?,
+    })
 }
 
 fn insert_bot_pairs(tx: &rusqlite::Transaction<'_>, bot_id: i64, pairs: &[BotPairInput]) -> Result<()> {
-    for (pos, (pid, kind, enabled)) in pairs.iter().enumerate() {
-        match tx.execute("INSERT INTO bot_pairs (bot_id, market_pair_id, session_kind, enabled, position) VALUES (?1, ?2, ?3, ?4, ?5)", params![bot_id, pid, kind, *enabled as i64, pos as i64]) {
+    for (pos, (pid, kind, enabled, overrides_json)) in pairs.iter().enumerate() {
+        let ov = if overrides_json.trim().is_empty() { "{}" } else { overrides_json.as_str() };
+        match tx.execute(
+            "INSERT INTO bot_pairs (bot_id, market_pair_id, session_kind, enabled, position, overrides_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![bot_id, pid, kind, *enabled as i64, pos as i64, ov],
+        ) {
             Ok(_) => {}
             Err(e) if is_fk(&e) => return Err(StoreError::Data(format!("匹配对 {pid} 不存在"))),
             Err(e) => return Err(e.into()),
@@ -607,20 +623,22 @@ mod tests {
         let mut s = Store::open_memory().unwrap();
         let st = s.create_strategy("t", "", "{}", "o", "", 1).unwrap();
         let (p1, p2) = (make_pair(&mut s, "io:A"), make_pair(&mut s, "io:B"));
-        let b = s.create_bot(&nb("b1", st.id), &[(p1, "nyse".into(), true), (p2, "24x7".into(), false)], 10).unwrap();
+        let b = s.create_bot(&nb("b1", st.id), &[(p1, "nyse".into(), true, "{}".into()), (p2, "24x7".into(), false, r#"{"m_min":8.0}"#.into())], 10).unwrap();
         assert_eq!((b.mode.as_str(), b.desired_running, b.algo.as_str()), ("paper", false, "e1"));
-        assert_eq!(s.bot_pairs(b.id).unwrap().iter().map(|p| (p.market_pair_id, p.session_kind.as_str(), p.enabled)).collect::<Vec<_>>(), vec![(p1, "nyse", true), (p2, "24x7", false)]);
+        assert_eq!(s.bot_pairs(b.id).unwrap().iter().map(|p| (p.market_pair_id, p.session_kind.as_str(), p.enabled, p.overrides_json.as_str())).collect::<Vec<_>>(), vec![(p1, "nyse", true, "{}"), (p2, "24x7", false, r#"{"m_min":8.0}"#)]);
         // 名称唯一；模板不存在；匹配对不存在（整个创建回滚，不留半个 bot）
         assert!(matches!(s.create_bot(&nb("b1", st.id), &[], 11), Err(StoreError::LabelTaken(_))));
         assert!(matches!(s.create_bot(&nb("x", 9999), &[], 11), Err(StoreError::Data(_))));
-        assert!(matches!(s.create_bot(&nb("y", st.id), &[(p1, "nyse".into(), true), (4242, "nyse".into(), true)], 11), Err(StoreError::Data(_))));
+        assert!(matches!(s.create_bot(&nb("y", st.id), &[(p1, "nyse".into(), true, "{}".into()), (4242, "nyse".into(), true, "{}".into())], 11), Err(StoreError::Data(_))));
         assert_eq!(s.list_bots().unwrap().len(), 1);
         // 改字段 / 整体替换匹配对
         let u = s.update_bot(b.id, &BotPatch { name: Some("b1x".into()), algo: Some("e3".into()), ..Default::default() }, 20).unwrap();
         assert_eq!((u.name.as_str(), u.algo.as_str(), u.updated_at), ("b1x", "e3", 20));
-        s.set_bot_pairs(b.id, &[(p2, "24x7".into(), true)]).unwrap();
-        assert_eq!(s.all_bot_pairs().unwrap().len(), 1);
-        assert!(s.set_bot_pairs(b.id, &[(p1, "nyse".into(), true), (777, "nyse".into(), true)]).is_err());
+        s.set_bot_pairs(b.id, &[(p2, "24x7".into(), true, r#"{"m_min":8.0,"p_floor_bp":4.0}"#.into())]).unwrap();
+        let bps = s.all_bot_pairs().unwrap();
+        assert_eq!(bps.len(), 1);
+        assert_eq!(bps[0].overrides_json, r#"{"m_min":8.0,"p_floor_bp":4.0}"#);
+        assert!(s.set_bot_pairs(b.id, &[(p1, "nyse".into(), true, "{}".into()), (777, "nyse".into(), true, "{}".into())]).is_err());
         assert_eq!(s.bot_pairs(b.id).unwrap()[0].market_pair_id, p2, "失败的替换整个回滚");
         // RESTRICT：还有 bot 用着，模板删不掉、匹配对解除不了（并且说清楚是谁在用）
         assert!(matches!(s.delete_strategy(st.id), Err(StoreError::InUse(_))));

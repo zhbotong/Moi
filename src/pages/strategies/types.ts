@@ -1,12 +1,24 @@
 /** 与 `moi-api` 的策略接口一一对应（snake_case 原样保留） */
 
 import type { VenueId } from '../../lib/venues';
-import type { Pair } from '../markets/types';
+import { marketScope, pairLegA, pairLegB, type Pair } from '../markets/types';
 
 export type { Pair };
 
 export type SessionKind = 'nyse' | '24x7';
 export const SESSION_KIND_LABEL: Record<SessionKind, string> = { nyse: '按美股时段', '24x7': '全天候' };
+
+/** 匹配对的默认时段类型：优先后端标记，其次 HIP-3 / 非空作用域（如 io:NVDA、io:SNDK）按美股时段（nyse），其余全天候（24x7） */
+export function defaultSessionKind(p: Pair): SessionKind {
+  const legA = pairLegA(p);
+  const legB = pairLegB(p);
+  const extraKind = legA.extra?.default_session_kind ?? legB.extra?.default_session_kind;
+  if (extraKind === 'nyse' || extraKind === '24x7') return extraKind;
+  if (marketScope(legA) !== '' || marketScope(legB) !== '' || legA.symbol.includes(':') || legB.symbol.includes(':')) {
+    return 'nyse';
+  }
+  return '24x7';
+}
 
 /** 完整参数集：`strategy`（信号 / 成本 / 估计器 / 准入）+ `trade`（平仓 / 执行 / 守护；`trade.risk` 在模板里不可改） */
 export interface ParamSet {

@@ -100,6 +100,10 @@ pub struct Intent {
     pub hedge_qty: Qty,
     /// Maker 挂单是否已发出撤单指令（防重复撤单）
     pub cancel_sent: bool,
+    /// Maker 挂单已请求撤单（若下单尚未 Acked，先记下待撤，等 Acked 到达立刻发撤单，避免撤单先于下单到达交易所）
+    pub cancel_pending: bool,
+    /// 最近一次发出 `Command::Cancel` 的时间（用于 Handover / 迟到 Acked 时的重试去重）
+    pub last_cancel_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -152,6 +156,8 @@ enum TimerKind {
 
 const RECON_EVERY_MS: i64 = 2_000;
 const RECON_GIVE_UP_MS: i64 = 30_000;
+/// 迟到 Acked 或 Handover 对账发现仍在挂单时，重发撤单的最小间隔
+const CANCEL_RETRY_MS: i64 = 1_000;
 
 /// 守护下单请求
 #[derive(Clone, Debug)]
@@ -271,29 +277,50 @@ impl Exec {
         out.push(Command::Timer { at_ms, token });
     }
 
-    /// 仍在挂单中（且尚未发撤单）的 Maker 平仓意图：返回 `(intent_id, lot_id)`
+    /// 仍在挂单中（且尚未请求撤单）的 Maker 平仓意图：返回 `(intent_id, lot_id)`
     pub fn resting_maker_closes(&self) -> Vec<(u64, u64)> {
         self.intents
             .values()
             .filter_map(|i| match &i.spec.kind {
-                IntentKind::Close { lot, .. } if i.state == IntentState::First && i.spec.mode == ExecMode::Maker && !i.cancel_sent => Some((i.id, *lot)),
+                IntentKind::Close { lot, .. } if i.state == IntentState::First && i.spec.mode == ExecMode::Maker && !i.cancel_sent && !i.cancel_pending => Some((i.id, *lot)),
                 _ => None,
             })
             .collect()
     }
 
-    /// 主动撤掉一笔仍在挂单中的 Maker 第一腿（用于止损/强平/行情变化时立刻退出挂单）
+    /// 主动撤掉一笔仍在挂单中的 Maker 第一腿（用于止损/强平/行情变化时立刻退出挂单）。
+    /// 若下单尚未收到交易所确认（`OrderState::New | Sent`），只记 `cancel_pending = true` 并启动 T1 看门狗，
+    /// 不发必败的提前撤单；等 `Acked`/`Open` 到达时由 `on_order_event` 立刻补发 `Command::Cancel`。
     pub fn cancel_resting_maker(&mut self, id: u64, now_ms: i64, out: &mut Vec<Command>) -> bool {
-        let Some(cid) = self.intents.get_mut(&id).and_then(|it| {
-            if it.state == IntentState::First && it.spec.mode == ExecMode::Maker && !it.cancel_sent {
-                it.cancel_sent = true;
-                Some(it.first_cid)
+        let Some((cid, already_pending, already_sent)) = self.intents.get(&id).and_then(|it| {
+            if it.state == IntentState::First && it.spec.mode == ExecMode::Maker {
+                Some((it.first_cid, it.cancel_pending, it.cancel_sent))
             } else {
                 None
             }
         }) else {
             return false;
         };
+        if already_sent {
+            return false;
+        }
+        let state = self.orders.get(&cid).map(|o| o.state).unwrap_or(OrderState::Sent);
+        if state.is_terminal() {
+            return false;
+        }
+        if matches!(state, OrderState::New | OrderState::Sent) {
+            let it = self.intents.get_mut(&id).unwrap();
+            it.cancel_pending = true;
+            if !already_pending {
+                self.timer(now_ms + self.params.t1_ms, id, TimerKind::T1, out);
+                return true;
+            }
+            return false;
+        }
+        let it = self.intents.get_mut(&id).unwrap();
+        it.cancel_pending = true;
+        it.cancel_sent = true;
+        it.last_cancel_ms = Some(now_ms);
         out.push(Command::Cancel { cid });
         self.timer(now_ms + self.params.t1_ms, id, TimerKind::T1, out);
         true
@@ -327,7 +354,7 @@ impl Exec {
         }
         self.intents.insert(
             id,
-            Intent { id, spec, state: IntentState::First, created_ms: now_ms, legs: Default::default(), first_cid: cid, second_cid: None, hedge_qty: Qty::ZERO, cancel_sent: false },
+            Intent { id, spec, state: IntentState::First, created_ms: now_ms, legs: Default::default(), first_cid: cid, second_cid: None, hedge_qty: Qty::ZERO, cancel_sent: false, cancel_pending: false, last_cancel_ms: None },
         );
         id
     }
@@ -399,6 +426,32 @@ impl Exec {
             res.push(ExecOut::Rejected { intent: intent_id, venue, reason: reject.clone().unwrap_or_default() });
         }
         if !terminal || leg == 2 {
+            // 迟到的 Acked / 对账发现仍在挂单（Open / PartiallyFilled）：
+            // 若该 Maker 第一腿已标记待撤（cancel_pending）或意图已进入 Handover，立刻补发撤单（带退避去重），
+            // 防止下单 HTTP 晚于首次撤单返回导致孤儿挂单长期留在交易所簿上。
+            if !terminal && leg == 0 {
+                let order_state = self.orders.get(&ev.cid).map(|o| o.state).unwrap_or(OrderState::Sent);
+                if matches!(order_state, OrderState::Open | OrderState::PartiallyFilled) {
+                    let need_cancel = self.intents.get(&intent_id).is_some_and(|it| {
+                        it.spec.mode == ExecMode::Maker
+                            && (it.cancel_pending || it.state == IntentState::Handover)
+                            && it.last_cancel_ms.is_none_or(|t| now_ms - t >= CANCEL_RETRY_MS)
+                    });
+                    if need_cancel {
+                        let is_first = {
+                            let it = self.intents.get_mut(&intent_id).unwrap();
+                            it.cancel_pending = true;
+                            it.cancel_sent = true;
+                            it.last_cancel_ms = Some(now_ms);
+                            it.state == IntentState::First
+                        };
+                        out.push(Command::Cancel { cid: ev.cid });
+                        if is_first {
+                            self.timer(now_ms + self.params.t1_ms, intent_id, TimerKind::T1, out);
+                        }
+                    }
+                }
+            }
             return;
         }
         // 只有意图的第一腿 / 对冲腿的终态才推进状态机
@@ -682,13 +735,14 @@ mod tests {
             kind: IntentKind::Close { lot: 7, reason: "take-profit".into() },
             qty: Qty::from_f64(2.0), first: Venue::Hyperliquid, first_limit: Px::from_f64(99.9), mode: ExecMode::Maker,
         };
-        // 1) 超时撤单
+        // 1) 正常 Acked 后超时撤单
         let mut out = vec![];
         let id1 = e.start(spec.clone(), 1000, &mut out);
         let req1 = out.iter().find_map(|c| if let Command::Place(r) = c { Some(r.clone()) } else { None }).unwrap();
         assert_eq!(req1.tif, Tif::Alo);
         let tok1 = out.iter().find_map(|c| if let Command::Timer { at_ms, token } = c { assert_eq!(*at_ms, 3000); Some(*token) } else { None }).unwrap();
         let mut out2 = vec![]; let mut res = vec![];
+        e.on_order_event(&OrderEvent { ts_ms: 1100, cid: req1.cid, kind: OrderEventKind::Acked }, 1100, &StubQuotes, &mut out2, &mut res);
         e.on_timer(tok1, 3000, &mut out2, &mut res);
         assert!(out2.iter().any(|c| matches!(c, Command::Cancel { cid } if *cid == req1.cid)));
         e.on_order_event(&OrderEvent { ts_ms: 3100, cid: req1.cid, kind: OrderEventKind::Done { reason: DoneReason::Canceled } }, 3100, &StubQuotes, &mut out2, &mut res);
@@ -705,5 +759,80 @@ mod tests {
         let hedge = out4.iter().find_map(|c| if let Command::Place(r) = c { Some(r.clone()) } else { None }).expect("应发第二腿 IOC 对冲");
         assert_eq!((hedge.venue, hedge.tif, hedge.qty), (Venue::Lighter, Tif::Ioc, Qty::from_f64(0.5)));
         assert_eq!(e.intent(id2).unwrap().state, IntentState::Hedge);
+    }
+
+    #[test]
+    fn maker_timeout_before_ack_defers_cancel_until_ack_and_avoids_orphan_handover() {
+        use moi_core::trade::{DoneReason, OrderEventKind};
+        // 复现生产事故（intent 6000365）：Place HTTP 耗时 1462ms > MakerTimeout 1250ms，
+        // 若在 Sent 态提前发 Cancel 会先于 Place 到达 HL 被拒，随后 Place 返回 resting 成为孤儿挂单。
+        let mut e = Exec::new(ExecParams { maker_tp_ms: 1250, t1_ms: 2500, ..ExecParams::default() });
+        let spec = IntentSpec {
+            lane: LaneId(0), pair: 0, dir: Dir::Minus,
+            kind: IntentKind::Close { lot: 1, reason: "take-profit".into() },
+            qty: Qty::from_f64(0.835), first: Venue::Hyperliquid, first_limit: Px::from_f64(150.80), mode: ExecMode::Maker,
+        };
+        let mut out = vec![];
+        let id = e.start(spec, 3_319, &mut out);
+        let req = out.iter().find_map(|c| if let Command::Place(r) = c { Some(r.clone()) } else { None }).unwrap();
+        let maker_tok = out.iter().find_map(|c| if let Command::Timer { token, .. } = c { Some(*token) } else { None }).unwrap();
+
+        // 1) 4_570ms：MakerTimeout 触发，但 Place 仍未 Acked（OrderState::Sent）→ 不发必败撤单，只记 cancel_pending
+        let mut out2 = vec![]; let mut res = vec![];
+        e.on_timer(maker_tok, 4_570, &mut out2, &mut res);
+        assert!(!out2.iter().any(|c| matches!(c, Command::Cancel { .. })), "未收到 Acked 前不应提前发 Cancel");
+        assert!(e.intent(id).unwrap().cancel_pending);
+        assert!(!e.intent(id).unwrap().cancel_sent);
+        assert!(e.resting_maker_closes().is_empty(), "已标记待撤的挂单不再重复触发撤单");
+
+        // 2) 4_782ms：迟到的 Place HTTP 返回 resting → Acked 到达 → 立刻发出 Command::Cancel
+        let mut out3 = vec![];
+        e.on_order_event(&OrderEvent { ts_ms: 4_782, cid: req.cid, kind: OrderEventKind::Acked }, 4_782, &StubQuotes, &mut out3, &mut res);
+        assert!(out3.iter().any(|c| matches!(c, Command::Cancel { cid } if *cid == req.cid)), "收到迟到 Acked 后必须立刻补发 Cancel");
+        assert!(e.intent(id).unwrap().cancel_sent);
+
+        // 3) 4_950ms：撤单成功 → 意图干净中止，零 Handover / 零孤儿挂单
+        let mut out4 = vec![];
+        e.on_order_event(&OrderEvent { ts_ms: 4_950, cid: req.cid, kind: OrderEventKind::Done { reason: DoneReason::Canceled } }, 4_950, &StubQuotes, &mut out4, &mut res);
+        assert_eq!(e.intent(id).unwrap().state, IntentState::Aborted);
+        assert!(!res.iter().any(|r| matches!(r, ExecOut::Handover { .. })));
+    }
+
+    #[test]
+    fn handover_reconcile_finding_open_maker_order_reissues_cancel_with_dedup() {
+        use moi_core::trade::{DoneReason, OrderEventKind};
+        let mut e = Exec::new(ExecParams { maker_tp_ms: 1000, t1_ms: 2000, ..ExecParams::default() });
+        let spec = IntentSpec {
+            lane: LaneId(0), pair: 0, dir: Dir::Minus,
+            kind: IntentKind::Close { lot: 2, reason: "take-profit".into() },
+            qty: Qty::from_f64(1.0), first: Venue::Hyperliquid, first_limit: Px::from_f64(150.0), mode: ExecMode::Maker,
+        };
+        let mut out = vec![];
+        let id = e.start(spec, 1000, &mut out);
+        let req = out.iter().find_map(|c| if let Command::Place(r) = c { Some(r.clone()) } else { None }).unwrap();
+        let maker_tok = out.iter().find_map(|c| if let Command::Timer { token, .. } = c { Some(*token) } else { None }).unwrap();
+
+        // MakerTimeout 在 Sent 态触发，随后 T1 也在 Acked 前触发 → 进入 Handover
+        let mut out2 = vec![]; let mut res = vec![];
+        e.on_timer(maker_tok, 2000, &mut out2, &mut res);
+        let t1_tok = out2.iter().find_map(|c| if let Command::Timer { token, .. } = c { Some(*token) } else { None }).unwrap();
+        e.on_timer(t1_tok, 4000, &mut out2, &mut res);
+        assert_eq!(e.intent(id).unwrap().state, IntentState::Handover);
+
+        // 对账发现订单在交易所仍是 Open（Acked）→ 立刻发 Cancel；500ms 内重复 Acked 去重不重发；1000ms 后可再发
+        let mut out3 = vec![];
+        e.on_order_event(&OrderEvent { ts_ms: 4200, cid: req.cid, kind: OrderEventKind::Acked }, 4200, &StubQuotes, &mut out3, &mut res);
+        assert_eq!(out3.iter().filter(|c| matches!(c, Command::Cancel { cid } if *cid == req.cid)).count(), 1);
+        let mut out4 = vec![];
+        e.on_order_event(&OrderEvent { ts_ms: 4500, cid: req.cid, kind: OrderEventKind::Acked }, 4500, &StubQuotes, &mut out4, &mut res);
+        assert!(out4.is_empty(), "退避窗口内不重复发撤单");
+        let mut out5 = vec![];
+        e.on_order_event(&OrderEvent { ts_ms: 5300, cid: req.cid, kind: OrderEventKind::Acked }, 5300, &StubQuotes, &mut out5, &mut res);
+        assert_eq!(out5.iter().filter(|c| matches!(c, Command::Cancel { cid } if *cid == req.cid)).count(), 1);
+
+        // 撤单完成 → 订单终结
+        let mut out6 = vec![];
+        e.on_order_event(&OrderEvent { ts_ms: 5400, cid: req.cid, kind: OrderEventKind::Done { reason: DoneReason::Canceled } }, 5400, &StubQuotes, &mut out6, &mut res);
+        assert!(e.order(&req.cid).unwrap().state.is_terminal());
     }
 }

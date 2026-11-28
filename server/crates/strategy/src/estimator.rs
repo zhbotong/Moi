@@ -25,6 +25,9 @@ pub struct Estimator {
     pub mu: f64,
     pub mu_close: Option<f64>,
     pub off_ewma: Ewma,
+    /// 纯中间价价差 `x = ln(mid_a / mid_b)` 的 EWMA，用于防止预言机结构性偏离把 `μ` 拖离真实可执行价差
+    #[serde(default = "default_mid_ewma")]
+    pub mid_ewma: Ewma,
     pub in_off: bool,
     /// 当前非交易时段累计有效采样秒数（用于衰减收盘价锚定权重 w_close）
     #[serde(default)]
@@ -57,6 +60,10 @@ pub struct Sample {
 
 const MAX_DT_S: f64 = 10.0;
 
+fn default_mid_ewma() -> Ewma {
+    Ewma::new(1800.0)
+}
+
 impl Estimator {
     pub fn new(p: &Params) -> Self {
         Self {
@@ -71,6 +78,7 @@ impl Estimator {
             mu: 0.0,
             mu_close: None,
             off_ewma: Ewma::new(p.hl_off_s),
+            mid_ewma: Ewma::new(p.hl_pi_fast_s),
             in_off: false,
             off_secs: 0.0,
             samples: 0,
@@ -123,6 +131,13 @@ impl Estimator {
         }
 
         let sig = self.sigma_x(p);
+        // 持续追踪纯中间价价差 EWMA（带与盘外一致的插针截断），用于护栏预言机结构性偏移
+        let cx_mid = if self.mid_ewma.init {
+            x.clamp(self.mid_ewma.v - p.clip_sigma * sig, self.mid_ewma.v + p.clip_sigma * sig)
+        } else {
+            x
+        };
+        self.mid_ewma.update(cx_mid, dt);
         if s.rth {
             self.in_off = false;
             self.off_secs = 0.0;
@@ -155,6 +170,14 @@ impl Estimator {
                 Some(c) => w * c + (1.0 - w) * self.off_ewma.v,
                 None => self.off_ewma.v,
             };
+        }
+
+        // 预言机 vs 纯中间价偏离护栏：当 |μ − mid_ewma| 超过上限时，将 μ 夹紧在 mid_ewma ± oracle_div_max_bp 内
+        if p.oracle_div_max_bp > 0.0 && self.mid_ewma.init {
+            let diff = self.mu - self.mid_ewma.v;
+            if diff.abs() > p.oracle_div_max_bp {
+                self.mu = self.mid_ewma.v + diff.clamp(-p.oracle_div_max_bp, p.oracle_div_max_bp);
+            }
         }
 
         // σ_x：每分钟取一次截断后的 (x − μ)²，避免单次极端插针把 σ_x 与止损线瞬间拉爆
@@ -251,5 +274,35 @@ mod tests {
         let back: Estimator = serde_json::from_str(&j).unwrap();
         assert_eq!(back.samples, e.samples);
         assert!((back.mu - e.mu).abs() < 1e-12);
+    }
+
+    #[test]
+    fn oracle_div_guard_clamps_mu_toward_mid_ewma_and_legacy_state_loads() {
+        let mut p = Params::default();
+        p.oracle_div_max_bp = 15.0;
+        let mut e = Estimator::new(&p);
+        // 先稳定在 0bp（mid_a == mid_b == 100），但预言机基差突然跳偏 +30bp
+        let oracle_shifted = 100.0 * (30.0f64 / 1e4).exp();
+        for i in 0..300 {
+            e.sample(s(i * 1000, 100.0, 100.0, 100.0, 100.0, true), &p);
+        }
+        // 持续出现预言机 +30bp 偏移，而真实盘口 mid 仍保持 100 vs 100（x = 0bp）
+        for i in 300..600 {
+            e.sample(s(i * 1000, 100.0, 100.0, oracle_shifted, 100.0, true), &p);
+        }
+        assert!(e.mid_ewma.init && e.mid_ewma.v.abs() < 0.5, "mid_ewma={}", e.mid_ewma.v);
+        assert!(
+            (e.mu - e.mid_ewma.v).abs() <= p.oracle_div_max_bp + 1e-6,
+            "预言机偏移时 μ 应被夹紧在 mid_ewma ± {}bp 内，实际 mu={} mid_ewma={}",
+            p.oracle_div_max_bp,
+            e.mu,
+            e.mid_ewma.v
+        );
+
+        // 兼容旧状态 JSON（无 mid_ewma 字段）反序列化
+        let mut val = serde_json::to_value(&e).unwrap();
+        val.as_object_mut().unwrap().remove("mid_ewma");
+        let legacy: Estimator = serde_json::from_value(val).unwrap();
+        assert!(!legacy.mid_ewma.init);
     }
 }

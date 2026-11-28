@@ -6,6 +6,45 @@ export const STOP_WAIT_SECS = 15;
 import type { VenueId } from '../../lib/venues';
 import type { PairSignal, SessionKind } from '../strategies/types';
 
+export interface PairOverrides {
+  m_min?: number | null;
+  p_floor_bp?: number | null;
+  max_neg_entry_edge_bp?: number | null;
+  min_margin_cost_ratio?: number | null;
+  max_order_usd?: number | null;
+  max_position_usd?: number | null;
+}
+
+export type PairOverrideKey = keyof PairOverrides;
+
+export const PAIR_OVERRIDE_FIELDS: readonly {
+  key: PairOverrideKey;
+  label: string;
+  short: string;
+  unit: string;
+  positiveOnly?: boolean;
+}[] = [
+  { key: 'm_min', label: '最低毛利 m_min (bp)', short: 'm_min', unit: 'bp' },
+  { key: 'p_floor_bp', label: '止盈底线 p_floor (bp)', short: 'p_floor', unit: 'bp' },
+  { key: 'max_neg_entry_edge_bp', label: '最大负入场基差 (bp)', short: '负入场≤', unit: 'bp' },
+  { key: 'min_margin_cost_ratio', label: '最低成本比', short: '成本比≥', unit: 'x' },
+  { key: 'max_order_usd', label: '单笔上限 ($)', short: '单笔≤', unit: '$', positiveOnly: true },
+  { key: 'max_position_usd', label: '品种持仓上限 ($)', short: '持仓≤', unit: '$', positiveOnly: true },
+];
+
+export function formatOverrideSummary(ov?: PairOverrides | null): string | null {
+  if (!ov) return null;
+  const parts: string[] = [];
+  for (const f of PAIR_OVERRIDE_FIELDS) {
+    const v = ov[f.key];
+    if (typeof v !== 'number' || !Number.isFinite(v)) continue;
+    if (f.unit === '$') parts.push(`${f.short}$${v}`);
+    else if (f.unit === 'x') parts.push(`${f.short}${v}`);
+    else parts.push(`${f.short} ${v}${f.unit}`);
+  }
+  return parts.length > 0 ? parts.join(' · ') : null;
+}
+
 export interface BotPair {
   market_pair_id: number;
   session_kind: SessionKind;
@@ -20,6 +59,7 @@ export interface BotPair {
   lt_symbol: string;
   hl_dex: string;
   pair_state: string;
+  overrides?: PairOverrides;
 }
 
 /** 一个不能开仓的匹配对和原因（后端 `runtime::health`） */
@@ -288,7 +328,7 @@ export interface Pnl {
 }
 
 export const ALGO_LABEL: Record<BotAlgo, string> = { e1: 'E1 吃单对冲' };
-export const DEFAULT_PAPER: PaperCfg = { init_equity_usd: 5000, hl_latency_ms: 900, lighter_latency_ms: 400, jitter_ms: 150, depth_haircut: 0.5, seed: 42 };
+export const DEFAULT_PAPER: PaperCfg = { init_equity_usd: 5000, hl_latency_ms: 850, lighter_latency_ms: 50, jitter_ms: 150, depth_haircut: 0.5, seed: 42 };
 
 /** 推断一个 Bot 的两条腿交易所 id（优先实盘配置 legs，其次首个匹配对，兜底 hyperliquid / lighter） */
 export function botVenues(b: Pick<Bot, 'pairs' | 'live'>): [VenueId, VenueId] {

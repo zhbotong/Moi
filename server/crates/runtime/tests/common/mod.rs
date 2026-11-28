@@ -241,13 +241,13 @@ pub fn fast_strategy(s: &mut Store, name: &str) -> i64 {
 pub fn make_bot(s: &mut Store, name: &str, strategy: i64, pairs: &[i64]) -> i64 {
     let paper = json!({"hl_latency_ms": 50, "lighter_latency_ms": 50, "jitter_ms": 0});
     let nb = NewBot { name: name.into(), note: String::new(), strategy_id: strategy, mode: "paper".into(), algo: "e1".into(), first_leg: "hyperliquid".into(), sizing_json: String::new(), paper_cfg_json: paper.to_string() };
-    s.create_bot(&nb, &pairs.iter().map(|p| (*p, "24x7".to_string(), true)).collect::<Vec<_>>(), 1).unwrap().id
+    s.create_bot(&nb, &pairs.iter().map(|p| (*p, "24x7".to_string(), true, "{}".to_string())).collect::<Vec<_>>(), 1).unwrap().id
 }
 
 /// 实盘 Bot（E1，模式 live）。匹配对一律按 24x7 运行
 pub fn make_live_bot(s: &mut Store, name: &str, strategy: i64, pairs: &[i64], algo: &str) -> i64 {
     let nb = NewBot { name: name.into(), note: String::new(), strategy_id: strategy, mode: "live".into(), algo: algo.into(), first_leg: "hyperliquid".into(), sizing_json: String::new(), paper_cfg_json: "{}".into() };
-    s.create_bot(&nb, &pairs.iter().map(|p| (*p, "24x7".to_string(), true)).collect::<Vec<_>>(), 1).unwrap().id
+    s.create_bot(&nb, &pairs.iter().map(|p| (*p, "24x7".to_string(), true, "{}".to_string())).collect::<Vec<_>>(), 1).unwrap().id
 }
 
 

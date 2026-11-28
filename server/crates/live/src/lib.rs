@@ -582,6 +582,22 @@ impl LiveGateways {
         send(&self.tx, GwMsg::Order(OrderEvent { ts_ms, cid, kind: OrderEventKind::Acked }));
     }
 
+    /// 对账确认订单仍在交易所挂单簿上：即使此前已经 `acked`，也再次上报 `Acked`，
+    /// 让执行状态机在 `cancel_pending` / `Handover` 时有机会补发撤单，避免孤儿挂单。
+    fn ack_reconciled(&self, cid: ClientId, ts_ms: i64) {
+        {
+            let mut g = self.orders.lock();
+            match g.get_mut(&cid) {
+                Some(o) if !o.done_sent => {
+                    o.acked = true;
+                    o.updated_ms = ts_ms;
+                }
+                _ => return,
+            }
+        }
+        send(&self.tx, GwMsg::Order(OrderEvent { ts_ms, cid, kind: OrderEventKind::Acked }));
+    }
+
     /// HL IOC 收到 HTTP `PlaceOutcome::Filled`：立即发出尚未到达的成交增量与终态驱动第二腿；
     /// 随后由 WS `userFills`（若迟迟未到则异步 REST 对账）发出 `FillAdjust` 精确校正均价与手续费。
     fn on_hl_http_filled(&self, cid: ClientId, total_sz: Qty, avg_px: moi_core::Px, fee_a_bp: f64, ts: i64) {
@@ -844,7 +860,7 @@ impl LiveGateways {
                         return;
                     }
                     match status {
-                        OrderStatus::Open => gw.ack(cid, ts),
+                        OrderStatus::Open => gw.ack_reconciled(cid, ts),
                         OrderStatus::Filled => gw.expect_hl_fills(cid, current.qty, DoneReason::Filled, ts),
                         OrderStatus::Canceled if current.via_ws => gw.finish(cid, DoneReason::Canceled, ts),
                         // IOC 的 canceled 不带累计成交量；只收到部分明细不能证明已收齐。

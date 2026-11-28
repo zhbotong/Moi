@@ -19,7 +19,7 @@ import { SignalsGrid } from '../strategies/SignalsTable';
 import { SESSION_KIND_LABEL, type PairSignal } from '../strategies/types';
 import type { BotActions } from './BotsTable';
 import { CLOSE_REASON, EVENT_KIND_LABEL, StatusBadge, botHealth, closedText, describeEvent } from './status';
-import { ALGO_LABEL, STOP_WAIT_SECS, botVenues, firstLegLabel, liveStreams, type Bot, type BotEvent, type BotSnapshot, type Pnl } from './types';
+import { ALGO_LABEL, STOP_WAIT_SECS, botVenues, firstLegLabel, formatOverrideSummary, liveStreams, type Bot, type BotEvent, type BotSnapshot, type Pnl } from './types';
 
 type Tab = 'overview' | 'signals' | 'lots' | 'events' | 'pnl' | 'config';
 
@@ -192,9 +192,18 @@ function Overview({ bot, snap, onUnfreeze }: { bot: Bot; snap: BotSnapshot | nul
             <tbody>
               {t.positions.map((p) => {
                 const mp = snap.pairs[p.pair]?.market_pair_id;
+                const bp = mp != null ? bot.pairs.find((x) => x.market_pair_id === mp) : bot.pairs.find((x) => x.symbol === p.symbol);
+                const ovText = formatOverrideSummary(bp?.overrides);
                 return (
                   <tr key={`${p.lane}-${p.pair}`}>
-                    <td>{p.symbol}</td>
+                    <td>
+                      <div>{p.symbol}</div>
+                      {ovText && (
+                        <div className="bd-ovr-pills">
+                          <Badge tone="info">{ovText}</Badge>
+                        </div>
+                      )}
+                    </td>
                     <td className="num">{fmt(p.qty_a ?? p.hl, 4)}</td>
                     <td className="num">{fmt(p.qty_b ?? p.lighter, 4)}</td>
                     <td className={`num ${Math.abs(p.net) > 1e-9 ? 'down' : ''}`}>{fmt(p.net, 4)}</td>
@@ -464,15 +473,23 @@ function Config({ bot, onEdit, onRefresh }: { bot: Bot; onEdit: (b: Bot) => void
           <dt>匹配对</dt>
           <dd>
             <ul className="bd-pairs">
-              {bot.pairs.map((x) => (
-                <li key={x.market_pair_id}>
-                  <b>{x.symbol}</b>{' '}
-                  <span className="muted">
-                    <PairLabel legA={{ venue: x.leg_a_venue ?? va, symbol: x.leg_a_symbol ?? x.hl_symbol }} legB={{ venue: x.leg_b_venue ?? vb, symbol: x.leg_b_symbol ?? x.lt_symbol }} compact />
-                  </span>{' '}
-                  <Badge tone="neutral">{SESSION_KIND_LABEL[x.session_kind]}</Badge> {!x.enabled && <Badge tone="warn">只看信号</Badge>}
-                </li>
-              ))}
+              {bot.pairs.map((x) => {
+                const ovText = formatOverrideSummary(x.overrides);
+                return (
+                  <li key={x.market_pair_id}>
+                    <b>{x.symbol}</b>{' '}
+                    <span className="muted">
+                      <PairLabel legA={{ venue: x.leg_a_venue ?? va, symbol: x.leg_a_symbol ?? x.hl_symbol }} legB={{ venue: x.leg_b_venue ?? vb, symbol: x.leg_b_symbol ?? x.lt_symbol }} compact />
+                    </span>{' '}
+                    <Badge tone="neutral">{SESSION_KIND_LABEL[x.session_kind]}</Badge> {!x.enabled && <Badge tone="warn">只看信号</Badge>}
+                    {ovText && (
+                      <div className="bd-ovr-pills">
+                        <Badge tone="info">{ovText}</Badge>
+                      </div>
+                    )}
+                  </li>
+                );
+              })}
             </ul>
           </dd>
           <dt>创建时间</dt>

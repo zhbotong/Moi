@@ -119,7 +119,7 @@ async fn a_monitor_and_a_bot_on_the_same_pair_do_not_overwrite_each_others_bars(
         let sid = new_strategy(&mut s, "p", &[p]); // 监控按 24x7 关注
         let paper = serde_json::json!({"hl_latency_ms": 50, "lighter_latency_ms": 50, "jitter_ms": 0});
         let nb = moi_store::NewBot { name: "b".into(), note: String::new(), strategy_id: sid, mode: "paper".into(), algo: "e1".into(), first_leg: "hyperliquid".into(), sizing_json: String::new(), paper_cfg_json: paper.to_string() };
-        let bot = s.create_bot(&nb, &[(p, "nyse".to_string(), true)], 1).unwrap().id; // Bot 按 nyse 跑
+        let bot = s.create_bot(&nb, &[(p, "nyse".to_string(), true, "{}".to_string())], 1).unwrap().id; // Bot 按 nyse 跑
         (sid, bot, p)
     };
     let rt = Runtime::new(store.clone(), Calendar::nyse_default());

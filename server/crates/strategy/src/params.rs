@@ -7,6 +7,66 @@ use crate::cost::Fees;
 /// Lighter 账户等级：定义在 `moi-core`（与 `moi-accounts` 共用同一个类型）。
 pub use moi_core::LighterTier;
 
+/// 单品种参数覆写：任意字段为 `None` 时继承策略模板 / Bot 默认值；全空 `{}` 等同完全继承。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PairOverrides {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub m_min: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p_floor_bp: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_neg_entry_edge_bp: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_margin_cost_ratio: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_order_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_position_usd: Option<f64>,
+}
+
+impl PairOverrides {
+    pub fn is_empty(&self) -> bool {
+        self.m_min.is_none()
+            && self.p_floor_bp.is_none()
+            && self.max_neg_entry_edge_bp.is_none()
+            && self.min_margin_cost_ratio.is_none()
+            && self.max_order_usd.is_none()
+            && self.max_position_usd.is_none()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let non_neg = |name: &str, v: Option<f64>| -> Result<(), String> {
+            if let Some(x) = v {
+                if !x.is_finite() || x < 0.0 {
+                    return Err(format!("品种覆写 `{name}` 必须为 ≥ 0 的有限数值"));
+                }
+            }
+            Ok(())
+        };
+        let pos = |name: &str, v: Option<f64>| -> Result<(), String> {
+            if let Some(x) = v {
+                if !x.is_finite() || x <= 0.0 {
+                    return Err(format!("品种覆写 `{name}` 必须为 > 0 的有限数值"));
+                }
+            }
+            Ok(())
+        };
+        non_neg("m_min", self.m_min)?;
+        non_neg("p_floor_bp", self.p_floor_bp)?;
+        non_neg("max_neg_entry_edge_bp", self.max_neg_entry_edge_bp)?;
+        non_neg("min_margin_cost_ratio", self.min_margin_cost_ratio)?;
+        pos("max_order_usd", self.max_order_usd)?;
+        pos("max_position_usd", self.max_position_usd)?;
+        if let (Some(o), Some(p)) = (self.max_order_usd, self.max_position_usd) {
+            if o > p {
+                return Err("品种覆写 `max_order_usd` 不能大于 `max_position_usd`".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 /// 美股时段（`nyse`）在周末/节假日是否允许开仓。
 /// 设为 `on` 时仍保留 NYSE 日历语义：非交易时段继续启用盘外估计器与 Hyperliquid LULD 保护，
 /// 避免直接改成 `24x7` 把美股 LULD 带保护一并关掉。
@@ -130,6 +190,11 @@ pub struct Params {
     pub layers: usize,
     /// 开仓最低净利 bp
     pub m_min: f64,
+    /// 开仓原始可执行毛价差的最大负值容忍（bp）：当 `e_bp < -max_neg_entry_edge_bp` 时拦截开仓，
+    /// 防止 μ 滞后于预言机结构性偏移时以深负毛价差入场。设 `< 0` 可显式关闭。
+    pub max_neg_entry_edge_bp: f64,
+    /// 开仓边际与可观测往返执行成本（手续费 + 平仓摩擦）的最低倍数；0 表示关闭。
+    pub min_margin_cost_ratio: f64,
     /// 层间距 Δ = max(delta_floor, delta_sigma_coef · σ_x)
     pub delta_floor: f64,
     pub delta_sigma_coef: f64,
@@ -155,6 +220,8 @@ pub struct Params {
     pub w_close: f64,
     pub clip_sigma: f64,
     pub sigma_floor_bp: f64,
+    /// 预言机推导的 μ 与纯中间价价差 EWMA 的最大允许偏离（bp）；超出时将 μ 夹紧在 `mid_ewma ± oracle_div_max_bp` 内。0 表示关闭。
+    pub oracle_div_max_bp: f64,
     pub warmup_samples: u64,
     pub warmup_rth_secs: f64,
     /// 合理性检查 |x − μ| 上限（bp）
@@ -190,7 +257,9 @@ impl Default for Params {
             fees: FeeTable::default(),
             u_usd: 500.0,
             layers: 4,
-            m_min: 3.0,
+            m_min: 5.0,
+            max_neg_entry_edge_bp: 3.0,
+            min_margin_cost_ratio: 1.5,
             delta_floor: 3.0,
             delta_sigma_coef: 0.5,
             z_l: 1.0,
@@ -198,18 +267,19 @@ impl Default for Params {
             p_fail: 0.005,
             l_fail_bp: 30.0,
             eta_pos: 0.5,
-            eta_neg: 1.0,
+            eta_neg: 1.25,
             h_hold: 2.0,
             hl_a_s: 20.0,
-            hl_pi_fast_s: 2.0 * 3600.0,
-            hl_pi_slow_s: 24.0 * 3600.0,
+            hl_pi_fast_s: 1800.0,
+            hl_pi_slow_s: 14400.0,
             hl_off_s: 4.0 * 3600.0,
             hl_sigma_s: 1800.0,
             hl_phi_s: 1800.0,
-            rho: 0.5,
+            rho: 0.7,
             w_close: 0.5,
             clip_sigma: 4.0,
             sigma_floor_bp: 1.0,
+            oracle_div_max_bp: 15.0,
             warmup_samples: 1000,
             warmup_rth_secs: 1800.0,
             sanity_bp: 300.0,

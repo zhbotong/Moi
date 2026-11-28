@@ -5,7 +5,7 @@
 use crate::cost::{self, CostBreakdown, CostInputs, Fees};
 use crate::estimator::{Estimator, Sample};
 use crate::ewma::Ewma;
-use crate::params::Params;
+use crate::params::{PairOverrides, Params};
 use crate::session::{Calendar, SessionInfo, SessionKind, SessionState};
 use crate::view::*;
 use moi_book::{Book, DeltaError, LighterBook, Side};
@@ -44,6 +44,8 @@ pub struct PairMeta {
     /// 维持保证金率（比例）：交易所给了就用，没给按“最大杠杆下初始保证金的一半”估（Hyperliquid 的规则）；都不知道 = None
     pub hl_mmr: Option<f64>,
     pub lighter_mmr: Option<f64>,
+    /// 单品种参数覆写（空覆写则继承策略模板 / Bot 默认值）
+    pub overrides: PairOverrides,
 }
 
 #[derive(Default, Clone)]
@@ -656,7 +658,11 @@ impl Engine {
         let s_exit = phi_close.max(est_phi).max(0.0);
         let sigma_x = pr.est.sigma_x(p);
         let sigma_1s = pr.est.sigma_1s();
-        let c = cost::cost(p, &CostInputs { fees_a, fees_b, s_exit, sigma_1s, carry_rate_bp_h: carry_rate });
+        let mut c = cost::cost(p, &CostInputs { fees_a, fees_b, s_exit, sigma_1s, carry_rate_bp_h: carry_rate });
+        if let Some(m_min) = pr.meta.overrides.m_min {
+            c.total = c.total - c.m_min + m_min;
+            c.m_min = m_min;
+        }
         let mult = info.state.threshold_mult_with(p.off_hours_threshold_mult);
         let th = cost::thresholds(p, c.total, sigma_x, mult);
         let mu = pr.est.mu;
@@ -668,14 +674,22 @@ impl Engine {
         };
         let capacity = p.depth_frac * depth_a.min(depth_b);
         let luld = self.luld_state(pr, q.mid_a, info);
+        let max_neg = pr.meta.overrides.max_neg_entry_edge_bp.unwrap_or(p.max_neg_entry_edge_bp);
+        let min_ratio = pr.meta.overrides.min_margin_cost_ratio.unwrap_or(p.min_margin_cost_ratio);
+        let entry_edge_ok = max_neg < 0.0 || e >= -max_neg;
+        let obs_cost = (c.fee + c.s_exit).max(0.0);
+        let cost_ratio_ok = min_ratio <= 0.0 || margin >= min_ratio * obs_cost;
+        let layers_open = if entry_edge_ok && cost_ratio_ok { th.iter().filter(|t| margin >= **t).count() } else { 0 };
         Some(DirEval {
             luld_ok: self.luld_dir_ok(luld, dir),
+            entry_edge_ok,
+            cost_ratio_ok,
             qty: q.qty,
             notional_usd: q.notional,
             e_bp: e,
             margin_bp: margin,
             s_exit_bp: s_exit,
-            layers_open: th.iter().filter(|t| margin >= **t).count(),
+            layers_open,
             cost: c,
             session_mult: mult,
             thresholds_bp: th,
@@ -767,7 +781,7 @@ impl Engine {
                 margin_bp: Some(d.margin_bp),
                 s_exit_bp: Some(d.s_exit_bp),
                 cost: Some(d.cost),
-                edge_ok: d.thresholds_bp.first().map_or(false, |t0| d.margin_bp >= *t0),
+                edge_ok: d.entry_edge_ok && d.cost_ratio_ok && d.thresholds_bp.first().map_or(false, |t0| d.margin_bp >= *t0),
                 layers_open: d.layers_open,
                 thresholds_bp: d.thresholds_bp,
                 capacity_usd: d.capacity_usd,
@@ -795,8 +809,21 @@ impl Engine {
                 ok: ok_depth,
                 detail: format!("名义额 ${:.0} / 容量 ${:.0}（距最优价 {}bp 内深度的 {:.0}%）", q.as_ref().map_or(0.0, |q| q.notional), d.capacity_usd, p.depth_slip_bp, p.depth_frac * 100.0),
             });
-            let detail = match (d.margin_bp, d.thresholds_bp.first()) {
-                (Some(m), Some(t)) => format!("边际 M={m:.2}bp / 首层阈值 E0={t:.2}bp"),
+            let max_neg = pr.meta.overrides.max_neg_entry_edge_bp.unwrap_or(p.max_neg_entry_edge_bp);
+            let min_ratio = pr.meta.overrides.min_margin_cost_ratio.unwrap_or(p.min_margin_cost_ratio);
+            let detail = match (d.margin_bp, d.thresholds_bp.first(), d.e_bp, d.cost) {
+                (Some(m), Some(t), Some(e), c) if max_neg >= 0.0 && e < -max_neg => {
+                    let carry = c.map_or(0.0, |x| x.carry);
+                    format!("边际 M={m:.2}bp / 首层阈值 E0={t:.2}bp（原始毛价差 e={e:.2}bp < 下限 -{max_neg:.2}bp，资金费 carry={carry:+.2}bp）")
+                }
+                (Some(m), Some(t), _, Some(c)) if min_ratio > 0.0 && m < min_ratio * (c.fee + c.s_exit).max(0.0) => {
+                    let obs = (c.fee + c.s_exit).max(0.0);
+                    format!("边际 M={m:.2}bp / 首层阈值 E0={t:.2}bp（信噪比不足：需 ≥ {min_ratio:.2}×往返成本 {obs:.2}bp，资金费 carry={:+.2}bp）", c.carry)
+                }
+                (Some(m), Some(t), _, Some(c)) if c.carry.abs() > 1e-6 => {
+                    format!("边际 M={m:.2}bp / 首层阈值 E0={t:.2}bp（资金费 carry={:+.2}bp）", c.carry)
+                }
+                (Some(m), Some(t), _, _) => format!("边际 M={m:.2}bp / 首层阈值 E0={t:.2}bp"),
                 _ => "无法计算（盘口深度不足或缺数据）".into(),
             };
             checks.push(Check { code: if tag == "+" { "EDGE+" } else { "EDGE−" }, ok: d.edge_ok, detail });
@@ -872,6 +899,10 @@ pub struct DirEval {
     pub depth_ok: bool,
     /// 非交易时段：Hyperliquid 一腿离 LULD 带边足够远（RTH 恒为 true；没有收盘参考价时为 false）
     pub luld_ok: bool,
+    /// 原始可执行毛价差未突破最大负值容忍（`e_bp >= -max_neg_entry_edge_bp`）
+    pub entry_edge_ok: bool,
+    /// 开仓边际满足最低信噪比（`margin_bp >= min_margin_cost_ratio * (fee + s_exit)`）
+    pub cost_ratio_ok: bool,
 }
 
 /// Hyperliquid 的 LULD 带状态

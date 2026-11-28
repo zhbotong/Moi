@@ -32,10 +32,10 @@ pub(super) fn profit_limit(p: &TradeParams, l: &Lot, eng: &Engine, first: Venue,
     let fees = (fa.taker_bp, fb.taker_bp);
     // The decaying target triggers a take-profit decision; p_floor is the minimum
     // acceptable net return after consuming the execution budget.
-    let trigger_target_bp = p
-        .p_floor_bp
+    let p_floor = eng.pair_meta(l.pair as usize).overrides.p_floor_bp.unwrap_or(p.p_floor_bp);
+    let trigger_target_bp = p_floor
         .max(p.p0_bp * (-((now - l.open_ts).max(0) as f64 / 60_000.0) / p.tau_decay_min).exp());
-    let target_bp = p.p_floor_bp;
+    let target_bp = p_floor;
     let floor_unit = target_bp / 1e4 * l.notional_open_usd / l.qty_open.to_f64().max(1e-9);
     // An earlier slice may have slipped beyond its budget. Carry its shortfall
     // into the remaining quantity instead of calling a loss-making final lot a TP.
@@ -99,10 +99,10 @@ pub(super) fn profit_limit_maker(p: &TradeParams, l: &Lot, eng: &Engine, qty: Qt
     let second_bound = current_second * (1.0 + if second_side == Side::Buy { reserve } else { -reserve } / 1e4);
     let (fa, fb) = eng.pair_fees(l.pair as usize);
     let fees = (fa.maker_bp, fb.taker_bp);
-    let trigger_target_bp = p
-        .p_floor_bp
+    let p_floor = eng.pair_meta(l.pair as usize).overrides.p_floor_bp.unwrap_or(p.p_floor_bp);
+    let trigger_target_bp = p_floor
         .max(p.p0_bp * (-((now - l.open_ts).max(0) as f64 / 60_000.0) / p.tau_decay_min).exp());
-    let target_bp = p.p_floor_bp;
+    let target_bp = p_floor;
     let floor_unit = target_bp / 1e4 * l.notional_open_usd / l.qty_open.to_f64().max(1e-9);
     let past_net = if l.close_qty > 0.0 {
         close_net_unit(l, l.close_a_cost / l.close_qty, l.close_b_cost / l.close_qty, (0.0, 0.0)) * l.close_qty - l.close_fees_usd
@@ -129,6 +129,38 @@ pub(super) fn profit_limit_maker(p: &TradeParams, l: &Lot, eng: &Engine, qty: Qt
         "planned_net_usd":planned, "carried_shortfall_usd":carried_shortfall, "hedge_slip_bp":hedge_slip, "latency_buffer_bp":latency_buffer,
         "first_limit":rpx, "second_price_bound":second_bound}),
     ))
+}
+
+/// Taker 止盈平仓所需的第二腿滑点 + 延迟波动预留（bp），与 `profit_limit` 保持完全一致。
+pub(super) fn taker_close_reserve_bp(p: &TradeParams, eng: &Engine, pair: u16, second: Venue) -> f64 {
+    let sigma = eng.sigma_1s(pair as usize).max(0.0);
+    let second_lat_ms = if second == Venue::Hyperliquid { p.latency_hl_ms } else { p.latency_lighter_ms };
+    p.tp_hedge_reserve_bp.max(0.0) + sigma * (second_lat_ms.max(0) as f64 / 1000.0).sqrt()
+}
+
+/// 校验一张已在 HL 簿上挂出的 Maker 止盈单（固定挂单价 `resting_px`）在当前 Lighter 盘口下是否仍满足净利底线；
+/// 若 Lighter 价格已朝不利方向移动导致成交后对冲将跌破 `p_floor_bp`（甚至亏损），应立刻撤掉陈旧挂单防止逆向选择。
+pub(super) fn maker_resting_net_ok(p: &TradeParams, l: &Lot, eng: &Engine, resting_px: Px, qty: Qty) -> bool {
+    let second = Venue::Lighter;
+    let (_, second_side) = l.dir.close_sides();
+    let Some(current_second) = eng.vwap(l.pair as usize, second, second_side == Side::Buy, qty) else {
+        return false;
+    };
+    let reserve = taker_close_reserve_bp(p, eng, l.pair, second);
+    let second_bound = current_second * (1.0 + if second_side == Side::Buy { reserve } else { -reserve } / 1e4);
+    let (fa, fb) = eng.pair_fees(l.pair as usize);
+    let fees = (fa.maker_bp, fb.taker_bp);
+    let p_floor = eng.pair_meta(l.pair as usize).overrides.p_floor_bp.unwrap_or(p.p_floor_bp);
+    let floor_unit = p_floor / 1e4 * l.notional_open_usd / l.qty_open.to_f64().max(1e-9);
+    let past_net = if l.close_qty > 0.0 {
+        close_net_unit(l, l.close_a_cost / l.close_qty, l.close_b_cost / l.close_qty, (0.0, 0.0)) * l.close_qty - l.close_fees_usd
+    } else {
+        0.0
+    };
+    let carried_shortfall = (floor_unit * l.close_qty - past_net).max(0.0);
+    let target_unit = floor_unit + carried_shortfall / l.qty.to_f64().max(1e-9);
+    let planned = close_net_unit(l, resting_px.to_f64(), second_bound, fees) * qty.to_f64();
+    planned + 1e-8 >= target_unit * qty.to_f64()
 }
 
 #[derive(Clone, Debug, Default)]

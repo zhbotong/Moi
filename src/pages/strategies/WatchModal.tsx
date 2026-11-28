@@ -9,15 +9,8 @@ import { Select } from '../../ui/Select';
 import { toast } from '../../ui/Toast';
 import { Checkbox } from '../../ui/controls';
 import { Badge, Empty } from '../../ui/misc';
-import { STATE_LABEL, marketScope, pairLegA, pairLegB } from '../markets/types';
-import { SESSION_KIND_LABEL, type Pair, type SessionKind, type Strategy } from './types';
-
-function defaultKind(p: Pair): SessionKind {
-  const legA = pairLegA(p);
-  const extraKind = legA.extra?.default_session_kind;
-  if (extraKind === 'nyse' || extraKind === '24x7') return extraKind;
-  return marketScope(legA) === '' ? '24x7' : 'nyse';
-}
+import { STATE_LABEL, pairLegA, pairLegB } from '../markets/types';
+import { SESSION_KIND_LABEL, defaultSessionKind, type Pair, type SessionKind, type Strategy } from './types';
 
 /** 选择模板观察哪些匹配对（只能选「市场目录」里已经确认的），并为每个对指定时段类型 */
 export function WatchModal({ open, onClose, strategy, pairs, onSaved }: { open: boolean; onClose: () => void; strategy: Strategy; pairs: Pair[]; onSaved: () => Promise<void> | void }) {
@@ -57,7 +50,7 @@ export function WatchModal({ open, onClose, strategy, pairs, onSaved }: { open: 
   const toggle = (p: Pair, on: boolean) =>
     setPicked((m) => {
       const n = new Map(m);
-      if (on) n.set(p.id, defaultKind(p));
+      if (on) n.set(p.id, defaultSessionKind(p));
       else n.delete(p.id);
       return n;
     });
@@ -118,7 +111,7 @@ export function WatchModal({ open, onClose, strategy, pairs, onSaved }: { open: 
               const legA = pairLegA(p);
               const legB = pairLegB(p);
               const on = picked.has(p.id);
-              const kind = picked.get(p.id) ?? defaultKind(p);
+              const kind = picked.get(p.id) ?? defaultSessionKind(p);
               return (
                 <li key={p.id} className={on ? 'is-on' : undefined}>
                   <label className="wm-pick">

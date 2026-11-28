@@ -77,6 +77,7 @@ pub struct BotPairOut {
     lt_symbol: String,
     hl_dex: String,
     pair_state: String,
+    overrides: moi_strategy::PairOverrides,
 }
 
 #[derive(Serialize)]
@@ -229,6 +230,7 @@ fn bot_out(st: &ApiState, l: &Loaded, row: BotRow) -> BotOut {
                 lt_symbol: p.lt.symbol.clone(),
                 hl_dex: p.hl.dex.clone(),
                 pair_state: p.pair.state.clone(),
+                overrides: serde_json::from_str(&bp.overrides_json).unwrap_or_default(),
             })
         })
         .collect();
@@ -287,6 +289,8 @@ pub struct PairReq {
     session_kind: Option<String>,
     #[serde(default = "yes")]
     enabled: bool,
+    #[serde(default)]
+    overrides: moi_strategy::PairOverrides,
 }
 fn yes() -> bool {
     true
@@ -355,8 +359,10 @@ fn check_pairs(reqs: &[PairReq], all: &[PairView]) -> ApiResult<Vec<BotPairInput
             Some(k) => SessionKind::parse(k).ok_or_else(|| ApiError::bad_request("invalid_session_kind", "时段类型只能是 nyse 或 24x7"))?,
             None => default_session_kind(p),
         };
+        r.overrides.validate().map_err(|msg| ApiError::bad_request("invalid_overrides", msg))?;
+        let overrides_json = serde_json::to_string(&r.overrides).map_err(|_| ApiError::internal("序列化品种覆写失败"))?;
         sources.insert((p.hl.source_id, p.lt.source_id));
-        out.push((r.pair_id, kind.as_str().to_string(), r.enabled));
+        out.push((r.pair_id, kind.as_str().to_string(), r.enabled, overrides_json));
     }
     if sources.len() > 1 {
         return Err(ApiError::unprocessable("mixed_sources", "一个 Bot 的所有匹配对必须来自同一个 Hyperliquid 数据源（同一网络、同一个 dex）和同一个 Lighter 数据源"));

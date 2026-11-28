@@ -12,7 +12,7 @@ use moi_strategy::{PairMeta, SessionKind};
 
 /// 一个匹配对的默认时段类型：HL 侧是 HIP-3 dex（美股永续等）→ 按美股时段；主 dex（币种）→ 全天候。
 pub fn default_session_kind(p: &PairView) -> SessionKind {
-    if p.hl.dex.is_empty() {
+    if p.hl.dex.is_empty() && !p.hl.ext_id.contains(':') {
         SessionKind::Continuous
     } else {
         SessionKind::Nyse
@@ -82,6 +82,7 @@ pub fn build_pair(p: &PairView, kind: SessionKind) -> Result<BuiltPair, String> 
         lighter_max_leverage: p.lt.max_leverage.unwrap_or(0.0),
         hl_mmr: half_initial(p.hl.max_leverage),
         lighter_mmr: serde_json::from_str::<serde_json::Value>(&p.lt.extra_json).ok().and_then(|v| v.get("maintenance_margin")?.as_f64()).filter(|x| *x > 0.0).or_else(|| half_initial(p.lt.max_leverage)),
+        overrides: Default::default(),
     };
     let cfg = PairCfg { symbol: p.pair.symbol.clone(), hl_coin: p.hl.ext_id.clone(), lighter_market_id: lt_market, enabled: true, qty_step: step_text };
     Ok(BuiltPair { market_pair_id: p.pair.id, cfg, meta, hl_rest: p.hl.rest_url.clone(), lt_rest: p.lt.rest_url.clone(), lt_market })

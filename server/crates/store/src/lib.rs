@@ -113,6 +113,7 @@ const MIGRATIONS: &[&str] = &[
     catalog::SCHEMA_V11,
     live::SCHEMA_V12,
     bots::SCHEMA_V13,
+    bots::SCHEMA_V14,
 ];
 
 pub struct Store {

@@ -424,3 +424,50 @@ async fn bot_sizing_is_persisted_validated_and_independent_of_the_template() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(e.get(&format!("/api/bots/{id}")).await.1["sizing"], updated);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bot_pair_overrides_roundtrip_and_validate_via_api() {
+    let e = env_with(true).await;
+    let nvda = e.make_pair("io:NVDA", "io", 15);
+    let sndk = e.make_pair("io:SNDK", "io", 16);
+    let sid = strategy(&e, "ov-strat").await;
+    let ov = json!({
+        "m_min": 8.0,
+        "p_floor_bp": 4.0,
+        "max_neg_entry_edge_bp": 2.0,
+        "min_margin_cost_ratio": 2.0,
+        "max_order_usd": 300.0,
+        "max_position_usd": 800.0
+    });
+    let (status, bot) = e.post("/api/bots", json!({
+        "name": "ov-bot",
+        "strategy_id": sid,
+        "pairs": [
+            {"pair_id": nvda},
+            {"pair_id": sndk, "overrides": ov}
+        ]
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{bot}");
+    assert_eq!(bot["pairs"][0]["overrides"], json!({}));
+    assert_eq!(bot["pairs"][1]["overrides"], ov);
+    let id = bot["id"].as_i64().unwrap();
+    let (_, fetched) = e.get(&format!("/api/bots/{id}")).await;
+    assert_eq!(fetched["pairs"][1]["overrides"], ov);
+
+    // PATCH 更新覆写并校验非法覆写
+    let ov2 = json!({"m_min": 10.0, "max_position_usd": 600.0});
+    let (status, patched) = e.patch(&format!("/api/bots/{id}"), json!({
+        "pairs": [
+            {"pair_id": nvda, "overrides": {}},
+            {"pair_id": sndk, "overrides": ov2}
+        ]
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["pairs"][1]["overrides"], ov2);
+
+    let (status, err) = e.patch(&format!("/api/bots/{id}"), json!({
+        "pairs": [{"pair_id": sndk, "overrides": {"max_order_usd": 0.0}}]
+    })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err_code(&err), "invalid_overrides");
+}

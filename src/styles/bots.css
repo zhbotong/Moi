@@ -49,6 +49,48 @@
 .bf-pairs li.is-off {
   opacity: 0.55;
 }
+.bf-pairs li.bf-pair-item {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+.bf-pair-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.bf-ovr {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r2);
+  background: var(--surface-2);
+}
+.bf-ovr-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--fs-xs);
+}
+.bf-ovr-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px 10px;
+}
+.bf-ovr-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: var(--fs-xs);
+  color: var(--fg-2);
+}
+.bd-ovr-pills {
+  margin-top: 3px;
+}
 .bf-pick-ctl {
   display: flex;
   align-items: center;

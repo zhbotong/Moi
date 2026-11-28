@@ -124,7 +124,7 @@ function fallbackVenueMeta(id: string, name?: string, networks?: NetworkPreset[]
         margin_modes: ['cross', 'isolated'],
         supports_set_leverage: true,
         requires_monotonic_intent_seq: false,
-        default_latency_ms: 900,
+        default_latency_ms: 850,
         default_stale_ms: 5000,
         min_notional_usd: 10,
         fee_tiers: [],
@@ -195,7 +195,7 @@ function fallbackVenueMeta(id: string, name?: string, networks?: NetworkPreset[]
         margin_modes: ['cross'],
         supports_set_leverage: true,
         requires_monotonic_intent_seq: true,
-        default_latency_ms: 400,
+        default_latency_ms: 50,
         default_stale_ms: 5000,
         min_notional_usd: 10,
         fee_tiers: [
