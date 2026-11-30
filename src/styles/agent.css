@@ -453,6 +453,7 @@
   background: transparent;
   border: none;
   outline: none;
+  box-shadow: none;
   color: var(--fg);
   font-family: inherit;
   font-size: var(--fs-base);
@@ -460,6 +461,13 @@
   padding: 2px 2px;
   resize: none;
   min-height: 44px;
+}
+
+.ag-textarea:focus,
+.ag-textarea:focus-visible {
+  outline: none;
+  box-shadow: none;
+  border: none;
 }
 
 .ag-textarea::placeholder {
