@@ -214,26 +214,6 @@ pub fn all_tools() -> Vec<ToolDef> {
             },
         },
         ToolDef {
-            tier: PermissionTier::L1PaperOps,
-            spec: ToolSpec {
-                name: "push_paper_agent_signal".into(),
-                description: "【L1 仅限纸面】向运行中的纸面 agent_signal Bot 注入方向性信号（long/short/flat、置信度 0-1、TTL 毫秒、理由），并写入信号审计表。".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "properties": {
-                        "bot_id": { "type": "integer", "description": "目标纸面 Bot ID" },
-                        "symbol": { "type": "string", "description": "标的符号（例如 BTC / NVDA）" },
-                        "bias": { "type": "string", "enum": ["long", "short", "flat"], "description": "方向偏向" },
-                        "confidence": { "type": "number", "description": "置信度（0.0 - 1.0）" },
-                        "ttl_ms": { "type": "integer", "description": "信号有效期（毫秒，默认 900000）" },
-                        "max_notional_scale": { "type": "number", "description": "仓位缩放比例（0.1 - 1.0，默认 1.0）" },
-                        "rationale": { "type": "string", "description": "信号研判理由" }
-                    },
-                    "required": ["bot_id", "symbol", "bias", "confidence"]
-                }),
-            },
-        },
-        ToolDef {
             tier: PermissionTier::L2ProposeHitl,
             spec: ToolSpec {
                 name: "propose_bot_action".into(),
@@ -808,4 +788,19 @@ async fn tool_propose_bot_action(tc: &ToolContext, caller: &CallerContext, args:
         "target_summary": target_summary,
         "message": "已提交 L2 人工审批提案，需操作员在后台手动批准后才会执行。",
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn all_tool_names_are_unique() {
+        let tools = all_tools();
+        let mut seen = HashSet::new();
+        for t in &tools {
+            assert!(seen.insert(t.spec.name.clone()), "重复注册了工具名：{}", t.spec.name);
+        }
+    }
 }
