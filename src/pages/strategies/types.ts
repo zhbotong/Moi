@@ -30,7 +30,7 @@ export interface SchemaField {
   path: string;
   label: string;
   unit: string;
-  group: 'signal' | 'fees' | 'estimator' | 'gates' | 'exit' | 'exec' | 'guard' | 'risk';
+  group: 'signal' | 'fees' | 'estimator' | 'gates' | 'exit' | 'exec' | 'guard' | 'policy' | 'risk';
   min: number;
   max: number;
   /** 能否推给运行中的监控 / bot；false = 下次启动才生效 */
@@ -70,10 +70,30 @@ export interface WatchItem {
   default_session_kind: SessionKind;
 }
 
+export interface StrategyKindDesc {
+  kind: string;
+  name: string;
+  description: string;
+  target_kind: 'market_pair' | 'single_market';
+  leg_count: number;
+  risk_profile: string;
+  implemented: boolean;
+  param_groups: { id: string; label: string; hint: string }[];
+  param_fields: SchemaField[];
+}
+
+export const STRATEGY_KIND_LABEL: Record<string, string> = {
+  spread_arb: '价差套利',
+  directional: '单所方向性',
+  funding_arb: '资金费套利',
+  market_making: '盘口做市',
+};
+
 export interface Strategy {
   id: number;
   name: string;
   note: string;
+  kind?: string;
   version: number;
   archived: boolean;
   created_at: number;
@@ -321,8 +341,9 @@ export const GROUP_HINT: Record<string, string> = {
   fees: '两家交易所的吃单手续费（bp，每笔每边）。要按自己账户的真实费率填：它进开仓阈值、纸面和回测的成交手续费。改了要重启 Bot 才生效',
   estimator: '价差中枢 μ 与波动 σ 的估计器（盘外收盘权重按盘外半衰期衰减，σ 采样做异常值截断）。改了要重建状态，所以只在重启后生效',
   gates: '行情是否可信、能不能开仓的准入条件（Hyperliquid 较新 BBO 会叠加到整本快照上保留深档）',
-  exit: '什么时候平仓：结合 x−μ 回归程度与时间衰减的止盈目标、常态补腿滑点预留、单 lot 独立止损、时间止损与资金费推迟',
+  exit: '什么时候平仓：结合 x−μ 回归程度与时间衰减的止盈目标、常态补腿滑点预留、单 lot 止损与防插针、边际衰减自停、时间止损与资金费推迟',
   exec: '怎么下单、怎么对冲：超时与对冲极端保护滑点上限（hedge_slip_floor_bp 只用于对冲保护限价，不再拦截正常止盈）',
   guard: '对冲守护：净敞口超过零头并持续一段时间后介入补腿或回滚',
-  risk: '对所有 Bot 合计生效：名义额、净 Delta、保证金线、单 lot 止损、亏损熔断',
+  policy: '策略风控：仅作用于当前策略模板的 Delta 中性与双腿敞口约束（单品种名义额、净 Delta、单腿最大杠杆）',
+  risk: '全局硬风控（跨策略、跨 Bot 统一生效）：总名义额上限、保证金使用率线、单日亏损熔断',
 };

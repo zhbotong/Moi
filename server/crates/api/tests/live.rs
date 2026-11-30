@@ -505,14 +505,14 @@ async fn parameter_and_limit_changes_that_reach_a_running_live_bot_need_explicit
 
     // 全局风控限额：对所有实盘 Bot 立刻生效
     let rv = e.get("/api/risk").await.1["version"].as_i64().unwrap();
-    let patch = json!({"trade": {"risk": {"max_pair_notional_usd": 4000.0}}});
+    let patch = json!({"trade": {"risk": {"max_total_notional_usd": 15000.0}}});
     let (s, b) = e.post("/api/risk/apply", json!({"patch": patch, "expect_version": rv})).await;
     assert_eq!((s, err_code(&b)), (StatusCode::CONFLICT, "live_bots_affected"), "{b}");
     assert_eq!(e.post("/api/risk/apply", json!({"patch": patch, "expect_version": rv, "confirm_live": true})).await.0, StatusCode::OK);
     // 停掉实盘 Bot 之后又不需要了
     assert_eq!(e.post(&format!("/api/bots/{bot}/stop"), json!({})).await.0, StatusCode::OK);
     let rv = e.get("/api/risk").await.1["version"].as_i64().unwrap();
-    assert_eq!(e.post("/api/risk/apply", json!({"patch": {"trade": {"risk": {"max_pair_notional_usd": 3000.0}}}, "expect_version": rv})).await.0, StatusCode::OK);
+    assert_eq!(e.post("/api/risk/apply", json!({"patch": {"trade": {"risk": {"max_total_notional_usd": 12000.0}}}, "expect_version": rv})).await.0, StatusCode::OK);
     e.rt.shutdown();
 }
 

@@ -30,6 +30,12 @@ pub struct HlParams {
     /// 由 agent 私钥推导出来的地址（用户不填）
     #[serde(default)]
     pub agent_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taker_fee_bp: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub growth_taker_fee_bp: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maker_fee_bp: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -38,6 +44,10 @@ pub struct LtParams {
     pub l1_address: Option<String>,
     /// 签名用的 chain_id；空则取网络预设
     pub chain_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taker_fee_bp: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maker_fee_bp: Option<f64>,
 }
 
 // ---------------------------------------------------------------- 请求
@@ -50,6 +60,12 @@ struct HlParamsIn {
     dex: Option<String>,
     #[serde(default)]
     vault_address: Option<String>,
+    #[serde(default)]
+    taker_fee_bp: Option<f64>,
+    #[serde(default)]
+    growth_taker_fee_bp: Option<f64>,
+    #[serde(default)]
+    maker_fee_bp: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -60,6 +76,10 @@ struct LtParamsIn {
     l1_address: Option<String>,
     #[serde(default)]
     chain_id: Option<u32>,
+    #[serde(default)]
+    taker_fee_bp: Option<f64>,
+    #[serde(default)]
+    maker_fee_bp: Option<f64>,
 }
 
 /// 请求里的机密。释放时清零。同时支持通用 `slots` 映射与旧版 `agent_key` / `api_keys`。
@@ -213,8 +233,17 @@ fn opt_trim(s: Option<String>) -> Option<String> {
     s.map(|x| x.trim().to_string()).filter(|x| !x.is_empty())
 }
 
+fn check_fee_bp(name: &str, v: Option<f64>) -> ApiResult<Option<f64>> {
+    if let Some(x) = v {
+        if !x.is_finite() || !(-50.0..=100.0).contains(&x) {
+            return Err(invalid("invalid_fee", &format!("{name} 必须在 -50 到 100 bp 之间")));
+        }
+    }
+    Ok(v)
+}
+
 pub fn parse_hl_params(v: &Value) -> ApiResult<HlParams> {
-    let p: HlParamsIn = serde_json::from_value(v.clone()).map_err(|_| invalid("invalid_params", "Hyperliquid 参数不正确（需要 address，可选 dex / vault_address）"))?;
+    let p: HlParamsIn = serde_json::from_value(v.clone()).map_err(|_| invalid("invalid_params", "Hyperliquid 参数不正确（需要 address，可选 dex / vault_address / 手续费）"))?;
     let address = exchanges::normalize_address(&p.address).ok_or_else(|| invalid("invalid_address", "账户地址必须是 0x 开头的 40 位十六进制"))?;
     let dex = match opt_trim(p.dex) {
         Some(d) if exchanges::valid_dex(&d) => Some(d),
@@ -225,11 +254,14 @@ pub fn parse_hl_params(v: &Value) -> ApiResult<HlParams> {
         Some(a) => Some(exchanges::normalize_address(&a).ok_or_else(|| invalid("invalid_address", "vault 地址必须是 0x 开头的 40 位十六进制"))?),
         None => None,
     };
-    Ok(HlParams { address, dex, vault_address, agent_address: None })
+    let taker_fee_bp = check_fee_bp("吃单手续费", p.taker_fee_bp)?;
+    let growth_taker_fee_bp = check_fee_bp("HIP-3 growth 吃单手续费", p.growth_taker_fee_bp)?;
+    let maker_fee_bp = check_fee_bp("挂单手续费", p.maker_fee_bp)?;
+    Ok(HlParams { address, dex, vault_address, agent_address: None, taker_fee_bp, growth_taker_fee_bp, maker_fee_bp })
 }
 
 pub fn parse_lt_params(v: &Value) -> ApiResult<LtParams> {
-    let p: LtParamsIn = serde_json::from_value(v.clone()).map_err(|_| invalid("invalid_params", "Lighter 参数不正确（需要 account_index，可选 l1_address / chain_id）"))?;
+    let p: LtParamsIn = serde_json::from_value(v.clone()).map_err(|_| invalid("invalid_params", "Lighter 参数不正确（需要 account_index，可选 l1_address / chain_id / 手续费）"))?;
     if p.account_index < 0 {
         return Err(invalid("invalid_account_index", "account_index 不能为负"));
     }
@@ -237,7 +269,9 @@ pub fn parse_lt_params(v: &Value) -> ApiResult<LtParams> {
         Some(a) => Some(exchanges::normalize_address(&a).ok_or_else(|| invalid("invalid_address", "L1 地址必须是 0x 开头的 40 位十六进制"))?),
         None => None,
     };
-    Ok(LtParams { account_index: p.account_index, l1_address, chain_id: p.chain_id })
+    let taker_fee_bp = check_fee_bp("吃单手续费", p.taker_fee_bp)?;
+    let maker_fee_bp = check_fee_bp("挂单手续费", p.maker_fee_bp)?;
+    Ok(LtParams { account_index: p.account_index, l1_address, chain_id: p.chain_id, taker_fee_bp, maker_fee_bp })
 }
 
 /// 校验并规范化 Hyperliquid agent 私钥。返回 `(待入库密钥, 推导出的 agent 地址)`。

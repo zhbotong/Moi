@@ -64,6 +64,8 @@ pub struct LiveAttach {
     pub clamps: Vec<String>,
     /// 上次运行留下的 lot（运行时从库里读出填好）：实盘重启后必须先恢复，启动对账才能核对“交易所持仓 = lot 推算”
     pub restored_lots: Option<String>,
+    /// 从绑定账户解析出的手续费表（覆盖模板默认值，保证策略成本模型与实盘网关记账口径一致）
+    pub fees: Option<moi_strategy::FeeTable>,
 }
 
 /// 守护的时间窗口（从发现敞口起算）至少要多长，才够 `attempts` 次尝试都发得出去：

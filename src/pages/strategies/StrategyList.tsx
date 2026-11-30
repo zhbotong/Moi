@@ -1,5 +1,5 @@
 import { Badge } from '../../ui/misc';
-import type { Strategy } from './types';
+import { STRATEGY_KIND_LABEL, type Strategy } from './types';
 
 function MonitorBadge({ s }: { s: Strategy }) {
   if (s.archived) return <Badge tone="neutral">已归档</Badge>;
@@ -23,7 +23,8 @@ export function StrategyList({ strategies, selectedId, onSelect }: { strategies:
             </span>
             <span className="sl-sub">
               <MonitorBadge s={s} />
-              <span className="muted">{s.watch.length} 个匹配对</span>
+              {s.kind && s.kind !== 'spread_arb' && <Badge tone="neutral">{STRATEGY_KIND_LABEL[s.kind] ?? s.kind}</Badge>}
+              <span className="muted">{s.kind === 'directional' ? '单市场' : `${s.watch.length} 个匹配对`}</span>
             </span>
           </button>
         </li>

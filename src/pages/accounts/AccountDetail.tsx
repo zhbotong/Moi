@@ -105,10 +105,11 @@ export function AccountDetail({ account, open, unlocked, verifying, onClose, onV
             const raw = p[f.key];
             const empty = raw == null || String(raw) === '';
             if (empty && !f.required && f.kind !== 'scope') return null;
+            const unit = f.kind === 'number' && f.key.endsWith('_bp') ? ' bp' : '';
             return (
               <Fragment key={f.key}>
-                <dt>{f.label.replace(/（可选）$/, '')}</dt>
-                <dd>{empty ? <span className="muted">{f.kind === 'scope' ? '默认' : '未填写'}</span> : <code>{String(raw)}</code>}</dd>
+                <dt>{f.label.replace(/（可选）$/, '').replace(/\s*\(bp，可选\)$/, '')}</dt>
+                <dd>{empty ? <span className="muted">{f.kind === 'scope' ? '默认' : '未填写'}</span> : <code>{`${String(raw)}${unit}`}</code>}</dd>
               </Fragment>
             );
           })}

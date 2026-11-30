@@ -619,7 +619,18 @@ impl SimExchange {
                 self.push(at + self.cfg.pos_delay_ms, Item::Emit(SimOut::Position(pu)));
             }
             let all = Qty::from_f64(filled) >= req.qty || (req.qty.0 - Qty::from_f64(filled).0) <= 1;
-            evs.push(OrderEventKind::Done { reason: if all { DoneReason::Filled } else { DoneReason::Expired } });
+            if all {
+                evs.push(OrderEventKind::Done { reason: DoneReason::Filled });
+            } else if req.tif == moi_core::trade::Tif::Gtc {
+                let rem = Qty((req.qty.0 - Qty::from_f64(filled).0).max(0));
+                if rem.0 > 0 {
+                    self.resting.insert(req.cid, Resting { remaining: rem, req: req.clone(), last_fill_ms: at });
+                } else {
+                    evs.push(OrderEventKind::Done { reason: DoneReason::Filled });
+                }
+            } else {
+                evs.push(OrderEventKind::Done { reason: DoneReason::Expired });
+            }
         }
         let filled_qty: f64 = evs.iter().filter_map(|e| if let OrderEventKind::Fill { qty, .. } = e { Some(qty.to_f64()) } else { None }).sum();
         let rejected = evs.iter().any(|e| matches!(e, OrderEventKind::Rejected { .. }));
@@ -1004,5 +1015,22 @@ mod tests {
         let evs = y.poll(4_000, &bk);
         assert!(!evs.iter().any(|o| matches!(o, SimOut::Alert(..))));
         assert_eq!(y.position(LaneId(0), Venue::Hyperliquid, 0), Qty::from_f64(-2.0));
+    }
+
+    #[test]
+    fn gtc_order_rests_when_unfilled_and_fills_when_price_crosses() {
+        let mut x = SimExchange::new(SimConfig { jitter_ms: 0, ..Default::default() }, vec![LaneId(0)]);
+        let bk = Movable(std::cell::Cell::new(100.0));
+        // 挂在买价 99.0（不立即穿价）：应进入 resting 簿
+        let gtc = OrderReq { tif: Tif::Gtc, ..req(Side::Buy, 1.0, 99.0, Venue::Hyperliquid) };
+        x.submit(&gtc, 0);
+        let _ = x.poll(1_500, &bk);
+        assert_eq!(x.resting_count(), 1, "未成交的 GTC 应挂在簿上");
+        assert_eq!(x.position(LaneId(0), Venue::Hyperliquid, 0), Qty::ZERO);
+        // 价格跌到 98.5（卖一 < 99.0）：触发成交
+        bk.0.set(98.5);
+        let _ = x.poll(3_000, &bk);
+        assert_eq!(x.resting_count(), 0);
+        assert_eq!(x.position(LaneId(0), Venue::Hyperliquid, 0), Qty::from_f64(1.0));
     }
 }

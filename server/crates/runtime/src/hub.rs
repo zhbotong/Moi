@@ -51,6 +51,16 @@ pub struct PairSub {
     pub lt_market: u32,
 }
 
+/// 订阅者要的单个市场（供 `directional`、`market_making` 等单腿策略使用）
+#[derive(Clone, Debug)]
+pub struct SingleMarketSub {
+    pub local: u16,
+    pub venue: Venue,
+    pub rest_url: String,
+    /// 交易所侧市场标识（Hyperliquid 为币名如 `BTC` / `io:NVDA`，Lighter 为数字 market_id 字符串）
+    pub ext: String,
+}
+
 struct SubEntry {
     tx: mpsc::Sender<Event>,
     /// 每个 feed：slot → 本地 pair
@@ -233,6 +243,68 @@ impl Hub {
                 let Some(feed) = g.feeds.get(&key) else { continue };
                 if feed.running_set.contains(&ext) {
                     if let (Some(cmds), Some(slot)) = (feed.running.as_ref().and_then(|r| r.cmds.as_ref()), feed.slots.get(&ext)) {
+                        let _ = cmds.send(FeedCmd::Resync { pair: *slot });
+                    }
+                }
+            }
+            let keys: Vec<FeedKey> = wants.keys().cloned().collect();
+            g.subs.insert(id, SubEntry { tx, routes, wants, lt_of_local, dropped: dropped.clone() });
+            drop(g);
+            for k in keys {
+                self.schedule_reconcile(k);
+            }
+        }
+        Subscription { rx, id, hub: self.clone(), dropped }
+    }
+
+    /// 订阅一批单交易所市场（供单腿策略使用）。必须在 tokio 运行时里调用。
+    pub fn subscribe_markets(&self, markets: &[SingleMarketSub], queue: usize) -> Subscription {
+        let (tx, rx) = mpsc::channel(queue.max(64));
+        let dropped = Arc::new(AtomicU64::new(0));
+        let mut routes: HashMap<FeedKey, HashMap<u16, u16>> = HashMap::new();
+        let mut wants: HashMap<FeedKey, BTreeSet<String>> = HashMap::new();
+        let mut lt_of_local = HashMap::new();
+        let mut late_up: Vec<Event> = Vec::new();
+        let id;
+        {
+            let mut g = self.inner.lock();
+            id = g.next_sub;
+            g.next_sub += 1;
+            for m in markets {
+                let key = FeedKey::new(m.venue, &m.rest_url);
+                let feed = g.feeds.entry(key.clone()).or_default();
+                let slot = match feed.slots.get(&m.ext) {
+                    Some(s) => *s,
+                    None => {
+                        assert!(feed.next_slot < PAIR_NONE - 1, "同一个 feed 的 slot 用完了");
+                        let s = feed.next_slot;
+                        feed.next_slot += 1;
+                        feed.slots.insert(m.ext.clone(), s);
+                        s
+                    }
+                };
+                routes.entry(key.clone()).or_default().insert(slot, m.local);
+                wants.entry(key.clone()).or_default().insert(m.ext.clone());
+                if key.venue == Venue::Lighter {
+                    lt_of_local.insert(m.local, (key.clone(), slot));
+                }
+            }
+            for key in wants.keys() {
+                if g.feeds.get(key).and_then(|f| f.running.as_ref()).is_some_and(|r| r.stats.connected.load(Ordering::Relaxed)) {
+                    late_up.push(link_event(key.venue, LinkState::Up));
+                }
+            }
+            for ev in late_up {
+                let _ = tx.try_send(ev);
+            }
+            for m in markets {
+                if m.venue != Venue::Lighter {
+                    continue;
+                }
+                let key = FeedKey::new(Venue::Lighter, &m.rest_url);
+                let Some(feed) = g.feeds.get(&key) else { continue };
+                if feed.running_set.contains(&m.ext) {
+                    if let (Some(cmds), Some(slot)) = (feed.running.as_ref().and_then(|r| r.cmds.as_ref()), feed.slots.get(&m.ext)) {
                         let _ = cmds.send(FeedCmd::Resync { pair: *slot });
                     }
                 }

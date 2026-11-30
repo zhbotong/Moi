@@ -580,7 +580,13 @@ export function BotDetail({ bot, focus = null, staleSince = null, open, onClose,
             'Bot'
           )
         }
-        description={b ? `${b.strategy_name}（v${b.strategy_version}）· ${b.pairs.length} 个匹配对 · ${ALGO_LABEL[b.algo]}` : undefined}
+        description={
+          b
+            ? b.strategy_kind === 'directional'
+              ? `${b.strategy_name}（v${b.strategy_version}）· ${b.targets?.length ?? 0} 个单市场 · 单所方向性`
+              : `${b.strategy_name}（v${b.strategy_version}）· ${b.pairs.length} 个匹配对 · ${ALGO_LABEL[b.algo]}`
+            : undefined
+        }
       >
         {b && (
           <div className="bd">
@@ -594,7 +600,7 @@ export function BotDetail({ bot, focus = null, staleSince = null, open, onClose,
                 options={[
                   { value: 'overview', label: '总览', icon: 'dashboard' },
                   { value: 'signals', label: '信号', icon: 'activity' },
-                  { value: 'lots', label: `持仓 ${snap?.trading?.lots.length ?? 0}`, icon: 'layers' },
+                  { value: 'lots', label: `持仓 ${snap?.trading?.lots.length ?? snap?.core_snapshot?.open_positions ?? 0}`, icon: 'layers' },
                   { value: 'events', label: '事件', icon: 'history' },
                   { value: 'pnl', label: '盈亏', icon: 'barChart' },
                   { value: 'config', label: '配置', icon: 'settings' },
@@ -605,14 +611,54 @@ export function BotDetail({ bot, focus = null, staleSince = null, open, onClose,
             {tab === 'signals' &&
               (pairs.length === 0 ? (
                 <Card>
-                  <Empty icon="activity" title={b.state === 'running' ? '正在连接行情…' : 'Bot 没有在运行'} description="启动后这里实时显示每个匹配对的价差、中枢、各层阈值，以及为什么开 / 不开仓。" />
+                  <Empty icon="activity" title={b.state === 'running' ? (b.strategy_kind === 'directional' ? '单所方向性实时行情运行中' : '正在连接行情…') : 'Bot 没有在运行'} description={b.strategy_kind === 'directional' ? '单所方向性策略按 EWMA 均线偏离实时评估信号，持仓与成交流水见「持仓」和「事件」标签。' : '启动后这里实时显示每个匹配对的价差、中枢、各层阈值，以及为什么开 / 不开仓。'} />
                 </Card>
               ) : (
                 <Card title={`实时信号 · ${pairs.length}`} flush>
                   <SignalsGrid pairs={pairs} onOpen={(p) => setOpenPair(p.market_pair_id)} />
                 </Card>
               ))}
-            {tab === 'lots' && <Lots bot={b} snap={snap} />}
+            {tab === 'lots' &&
+              (b.strategy_kind === 'directional' ? (
+                <Card title={`方向性持仓 · ${snap?.core_snapshot?.open_positions ?? 0}`} flush={(snap?.core_snapshot?.detail?.positions?.length ?? 0) > 0}>
+                  {!(snap?.core_snapshot?.detail?.positions?.length) ? (
+                    <Empty icon="layers" title="暂无持仓" description="当前没有未平的方向性仓位。" />
+                  ) : (
+                    <div className="tbl-wrap">
+                      <table className="tbl">
+                        <thead>
+                          <tr>
+                            <th>市场</th>
+                            <th>方向</th>
+                            <th className="num">数量</th>
+                            <th className="num">入场均价</th>
+                            <th className="num">当前标记价</th>
+                            <th className="num">浮动盈亏</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {snap.core_snapshot.detail.positions.map((p) => (
+                            <tr key={p.target}>
+                              <td>{p.symbol}</td>
+                              <td>
+                                <Badge tone={p.side === 'Buy' ? 'good' : 'bad'}>{p.side === 'Buy' ? '做多' : '做空'}</Badge>
+                              </td>
+                              <td className="num">{fmt(p.qty, 4)}</td>
+                              <td className="num">{fmt(p.entry_px, 4)}</td>
+                              <td className="num">{fmt(p.mark_px, 4)}</td>
+                              <td className={`num ${pnlClass(p.unrealized_usd)}`}>
+                                {fmtPnl(p.unrealized_usd)} ({fmtBp(p.unrealized_bp)})
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </Card>
+              ) : (
+                <Lots bot={b} snap={snap} />
+              ))}
             {tab === 'events' && <Events bot={b} snapshotPairs={pairs} active={open && tab === 'events'} highlight={focus?.tab === 'events' ? focus.event : null} />}
             {tab === 'pnl' && <PnlTab bot={b} symbols={b.pairs.map((p) => p.symbol)} active={open && tab === 'pnl'} />}
             {tab === 'config' && <Config bot={b} onEdit={onEdit} onRefresh={onRefresh} />}

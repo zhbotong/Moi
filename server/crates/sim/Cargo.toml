@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 moi-core.workspace = true
 moi-book.workspace = true
+moi-strategy-api.workspace = true
 moi-strategy.workspace = true
 moi-recorder.workspace = true
 moi-venue-hl.workspace = true

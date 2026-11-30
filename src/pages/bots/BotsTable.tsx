@@ -213,9 +213,12 @@ export function BotsTable({ bots, busy, actions, onCreate }: { bots: Bot[]; busy
                     <div className="mk-name">
                       {b.name}
                       <Badge tone={b.mode === 'live' ? 'bad' : 'neutral'}>{b.mode === 'live' ? '实盘' : '纸面'}</Badge>
+                      {b.strategy_kind === 'directional' && <Badge tone="neutral">单所方向性</Badge>}
                     </div>
                     <div className="mk-sub muted">
-                      {venueShort(va)} ↔ {venueShort(vb)} · {ALGO_LABEL[b.algo]}
+                      {b.strategy_kind === 'directional'
+                        ? `${(b.targets ?? []).map((t) => `${venueShort(t.exchange)} ${t.symbol}`).join(' · ') || '未选市场'}`
+                        : `${venueShort(va)} ↔ ${venueShort(vb)} · ${ALGO_LABEL[b.algo]}`}
                     </div>
                   </td>
                   <td>

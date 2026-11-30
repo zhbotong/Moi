@@ -185,12 +185,25 @@ export interface BotSizing {
 
 export const DEFAULT_SIZING: BotSizing = { leverage: 3, max_order_usd: 500, max_position_usd: 2000 };
 
+export interface BotTarget {
+  target_type: string;
+  target_id: number;
+  session_kind: SessionKind;
+  enabled: boolean;
+  position: number;
+  symbol: string;
+  exchange: VenueId;
+  network: string;
+  dex: string;
+}
+
 export interface Bot {
   sizing?: BotSizing | null;
   id: number;
   name: string;
   note: string;
   strategy_id: number;
+  strategy_kind?: string;
   mode: 'paper' | 'live';
   desired_running: boolean;
   algo: BotAlgo;
@@ -201,6 +214,7 @@ export interface Bot {
   strategy_name: string;
   strategy_version: number;
   pairs: BotPair[];
+  targets?: BotTarget[];
   state: 'stopped' | 'running' | 'error';
   /** 正在停止（先平仓再停，最多 `STOP_WAIT_SECS` 秒）：这时 `state` 仍是 `running`。别再点停止 / 启动 */
   stopping?: boolean;
@@ -284,6 +298,7 @@ export interface TradeSnapshot {
 
 export interface BotSnapshot {
   bot_id: number;
+  strategy_kind?: string;
   /** `stopped` 时只有 `state` 和空的 `pairs` */
   state: 'running' | 'error' | 'stopped';
   error?: string | null;
@@ -298,6 +313,29 @@ export interface BotSnapshot {
   trading?: TradeSnapshot | null;
   pairs: PairSignal[];
   health?: BotHealthInfo;
+  core_snapshot?: {
+    strategy_kind: string;
+    notional_usd: number;
+    realized_today_usd: number;
+    realized_total_usd: number;
+    unrealized_usd: number;
+    paused: boolean;
+    kill: string;
+    open_positions: number;
+    detail?: {
+      positions?: Array<{
+        target: number;
+        symbol: string;
+        side: string;
+        qty: number;
+        entry_px: number;
+        mark_px: number;
+        unrealized_usd: number;
+        unrealized_bp: number;
+      }>;
+      margin?: MarginView;
+    };
+  } | null;
 }
 
 export interface BotEvent {

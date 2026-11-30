@@ -170,6 +170,153 @@ pub(crate) const SCHEMA_V14: &str = "
 ALTER TABLE bot_pairs ADD COLUMN overrides_json TEXT NOT NULL DEFAULT '{}';
 ";
 
+/// 迁移 v15：三层风控解耦——将原全局 `risk_settings` 中属于价差套利专属的
+/// `delta_neutral`（单品种上限 / 净 Delta / 单腿杠杆）与 `stop_edge`（止损 / 边际衰减）
+/// 回填进已有策略模板 `strategies.params_json`，并从 `risk_settings.limits_json` 清理已迁移字段。
+pub(crate) const SCHEMA_V15: &str = "
+UPDATE strategies
+SET params_json = json_set(
+  params_json,
+  '$.trade.delta_neutral',
+  COALESCE(
+    json_extract(params_json, '$.trade.delta_neutral'),
+    json_object(
+      'max_pair_notional_usd', COALESCE((SELECT json_extract(limits_json, '$.max_pair_notional_usd') FROM risk_settings WHERE id = 1), 5000.0),
+      'max_net_delta_usd', COALESCE((SELECT json_extract(limits_json, '$.max_net_delta_usd') FROM risk_settings WHERE id = 1), 300.0),
+      'max_net_delta_frac', COALESCE((SELECT json_extract(limits_json, '$.max_net_delta_frac') FROM risk_settings WHERE id = 1), 0.02),
+      'max_leg_leverage', COALESCE((SELECT json_extract(limits_json, '$.max_leg_leverage') FROM risk_settings WHERE id = 1), 3.0)
+    )
+  ),
+  '$.trade.stop_edge',
+  COALESCE(
+    json_extract(params_json, '$.trade.stop_edge'),
+    json_object(
+      'stop_floor_bp', COALESCE((SELECT json_extract(limits_json, '$.stop_floor_bp') FROM risk_settings WHERE id = 1), 20.0),
+      'stop_sigma_mult', COALESCE((SELECT json_extract(limits_json, '$.stop_sigma_mult') FROM risk_settings WHERE id = 1), 4.0),
+      'stop_cooldown_ms', COALESCE((SELECT json_extract(limits_json, '$.stop_cooldown_ms') FROM risk_settings WHERE id = 1), 900000),
+      'stop_confirm_ms', COALESCE((SELECT json_extract(limits_json, '$.stop_confirm_ms') FROM risk_settings WHERE id = 1), 2500),
+      'trade_loss_mult', COALESCE((SELECT json_extract(limits_json, '$.trade_loss_mult') FROM risk_settings WHERE id = 1), 2.0),
+      'edge_ewma_window', COALESCE((SELECT json_extract(limits_json, '$.edge_ewma_window') FROM risk_settings WHERE id = 1), 50.0),
+      'edge_degrade_below', COALESCE((SELECT json_extract(limits_json, '$.edge_degrade_below') FROM risk_settings WHERE id = 1), 0.5),
+      'edge_disable_below', COALESCE((SELECT json_extract(limits_json, '$.edge_disable_below') FROM risk_settings WHERE id = 1), 0.2),
+      'edge_degrade_mult', COALESCE((SELECT json_extract(limits_json, '$.edge_degrade_mult') FROM risk_settings WHERE id = 1), 1.5),
+      'edge_min_samples', COALESCE((SELECT json_extract(limits_json, '$.edge_min_samples') FROM risk_settings WHERE id = 1), 10)
+    )
+  )
+)
+WHERE json_valid(params_json) AND json_type(params_json, '$.trade') = 'object';
+
+UPDATE risk_settings
+SET limits_json = json_remove(
+  limits_json,
+  '$.max_pair_notional_usd',
+  '$.max_net_delta_usd',
+  '$.max_net_delta_frac',
+  '$.max_leg_leverage',
+  '$.trade_loss_mult',
+  '$.edge_ewma_window',
+  '$.edge_degrade_below',
+  '$.edge_disable_below',
+  '$.edge_degrade_mult',
+  '$.edge_min_samples',
+  '$.stop_floor_bp',
+  '$.stop_sigma_mult',
+  '$.stop_cooldown_ms',
+  '$.stop_confirm_ms'
+)
+WHERE id = 1 AND json_valid(limits_json);
+";
+
+/// 迁移 v16：多策略标的与状态泛化——
+/// 1) `strategies` 新增 `kind` 列（默认 `'spread_arb'`）；
+/// 2) 新增通用标的绑定表 `bot_targets`（支持 `'market_pair'` 与 `'market'`）并回填 `bot_pairs`；
+/// 3) 放宽 `bot_live_legs.leg` 约束以允许 `'single'`（单所单腿实盘）；
+/// 4) 新增通用持久化状态表 `bot_state` 并回填 `bot_lots`。
+pub(crate) const SCHEMA_V16: &str = "
+CREATE TABLE strategies_new (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  name        TEXT NOT NULL UNIQUE,
+  note        TEXT NOT NULL DEFAULT '',
+  kind        TEXT NOT NULL DEFAULT 'spread_arb',
+  params_json TEXT NOT NULL,
+  version     INTEGER NOT NULL DEFAULT 1,
+  archived    INTEGER NOT NULL DEFAULT 0,
+  created_at  INTEGER NOT NULL,
+  updated_at  INTEGER NOT NULL
+);
+INSERT INTO strategies_new (id, name, note, kind, params_json, version, archived, created_at, updated_at)
+  SELECT id, name, note, CASE WHEN kind IN ('spread','') THEN 'spread_arb' ELSE kind END, params_json, version, archived, created_at, updated_at
+  FROM strategies;
+DROP TABLE strategies;
+ALTER TABLE strategies_new RENAME TO strategies;
+
+CREATE TABLE bot_targets (
+  bot_id         INTEGER NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+  target_type    TEXT NOT NULL CHECK (target_type IN ('market_pair','market')),
+  target_id      INTEGER NOT NULL,
+  session_kind   TEXT NOT NULL CHECK (session_kind IN ('nyse','24x7')),
+  enabled        INTEGER NOT NULL DEFAULT 1,
+  position       INTEGER NOT NULL DEFAULT 0,
+  overrides_json TEXT NOT NULL DEFAULT '{}',
+  PRIMARY KEY (bot_id, target_type, target_id)
+);
+CREATE INDEX idx_bot_targets_ref ON bot_targets(target_type, target_id);
+INSERT OR IGNORE INTO bot_targets (bot_id, target_type, target_id, session_kind, enabled, position, overrides_json)
+  SELECT bot_id, 'market_pair', market_pair_id, session_kind, enabled, position, overrides_json FROM bot_pairs;
+
+CREATE TABLE bot_live_legs_new (
+  bot_id       INTEGER NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+  leg          TEXT NOT NULL CHECK (length(leg) > 0),
+  account_id   INTEGER NOT NULL REFERENCES accounts(id) ON DELETE RESTRICT,
+  venue_id     TEXT NOT NULL,
+  tier         TEXT NOT NULL DEFAULT '',
+  options_json TEXT NOT NULL DEFAULT '{}',
+  PRIMARY KEY (bot_id, leg)
+);
+CREATE INDEX idx_bot_live_legs_account_new ON bot_live_legs_new(account_id);
+INSERT INTO bot_live_legs_new SELECT bot_id, leg, account_id, venue_id, tier, options_json FROM bot_live_legs;
+DROP TABLE bot_live_legs;
+ALTER TABLE bot_live_legs_new RENAME TO bot_live_legs;
+
+CREATE TABLE bot_state (
+  bot_id        INTEGER PRIMARY KEY REFERENCES bots(id) ON DELETE CASCADE,
+  strategy_kind TEXT NOT NULL DEFAULT 'spread_arb',
+  ts            INTEGER NOT NULL,
+  json          TEXT NOT NULL
+);
+INSERT OR IGNORE INTO bot_state (bot_id, strategy_kind, ts, json)
+  SELECT bot_id, 'spread_arb', ts, json FROM bot_lots;
+";
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BotTargetRow {
+    pub bot_id: i64,
+    /// `'market_pair'` 或 `'market'`
+    pub target_type: String,
+    pub target_id: i64,
+    pub session_kind: String,
+    pub enabled: bool,
+    pub position: i64,
+    pub overrides_json: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct BotTargetInput {
+    pub target_type: String,
+    pub target_id: i64,
+    pub session_kind: String,
+    pub enabled: bool,
+    pub overrides_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BotStateRow {
+    pub bot_id: i64,
+    pub strategy_kind: String,
+    pub ts: i64,
+    pub json: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct BotPairRow {
     pub bot_id: i64,
@@ -567,6 +714,78 @@ impl Store {
         let rows = st.query_map([], |r| Ok(PairStateRow { market_pair_id: r.get(0)?, disabled: r.get::<_, i64>(1)? != 0, reason: r.get(2)?, updated_at: r.get(3)? }))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
+
+    // ------------------------------------------------------------ 通用标的（bot_targets）与通用状态（bot_state）
+
+    pub fn list_bot_targets(&self, bot_id: i64) -> Result<Vec<BotTargetRow>> {
+        let mut st = self.conn.prepare(
+            "SELECT bot_id, target_type, target_id, session_kind, enabled, position, overrides_json
+             FROM bot_targets WHERE bot_id = ?1 ORDER BY position, target_type, target_id",
+        )?;
+        let rows = st.query_map(params![bot_id], bot_target_of)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn all_bot_targets(&self) -> Result<Vec<BotTargetRow>> {
+        let mut st = self.conn.prepare(
+            "SELECT bot_id, target_type, target_id, session_kind, enabled, position, overrides_json
+             FROM bot_targets ORDER BY bot_id, position, target_type, target_id",
+        )?;
+        let rows = st.query_map([], bot_target_of)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn set_bot_targets(&mut self, bot_id: i64, targets: &[BotTargetInput]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM bot_targets WHERE bot_id = ?1", params![bot_id])?;
+        for (pos, t) in targets.iter().enumerate() {
+            let ov = if t.overrides_json.trim().is_empty() { "{}" } else { t.overrides_json.as_str() };
+            tx.execute(
+                "INSERT INTO bot_targets (bot_id, target_type, target_id, session_kind, enabled, position, overrides_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![bot_id, t.target_type, t.target_id, t.session_kind, t.enabled as i64, pos as i64, ov],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_bot_state(&self, bot_id: i64) -> Result<Option<BotStateRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT bot_id, strategy_kind, ts, json FROM bot_state WHERE bot_id = ?1",
+                params![bot_id],
+                |r| Ok(BotStateRow { bot_id: r.get(0)?, strategy_kind: r.get(1)?, ts: r.get(2)?, json: r.get(3)? }),
+            )
+            .optional()?)
+    }
+
+    pub fn save_bot_state(&self, bot_id: i64, strategy_kind: &str, ts: i64, json: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO bot_state (bot_id, strategy_kind, ts, json) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(bot_id) DO UPDATE SET strategy_kind=?2, ts=?3, json=?4",
+            params![bot_id, strategy_kind, ts, json],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_bot_state(&self, bot_id: i64) -> Result<()> {
+        self.conn.execute("DELETE FROM bot_state WHERE bot_id = ?1", params![bot_id])?;
+        Ok(())
+    }
+}
+
+fn bot_target_of(r: &Row<'_>) -> rusqlite::Result<BotTargetRow> {
+    Ok(BotTargetRow {
+        bot_id: r.get(0)?,
+        target_type: r.get(1)?,
+        target_id: r.get(2)?,
+        session_kind: r.get(3)?,
+        enabled: r.get::<_, i64>(4)? != 0,
+        position: r.get(5)?,
+        overrides_json: r.get(6)?,
+    })
 }
 
 fn bot_pair_of(r: &Row<'_>) -> rusqlite::Result<BotPairRow> {

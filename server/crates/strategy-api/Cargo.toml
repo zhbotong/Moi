@@ -1,0 +1,13 @@
+[package]
+name = "moi-strategy-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+moi-core.workspace = true
+moi-risk.workspace = true
+moi-venue-api.workspace = true
+serde.workspace = true
+serde_json.workspace = true

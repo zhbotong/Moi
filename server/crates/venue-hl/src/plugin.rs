@@ -29,6 +29,15 @@ pub struct HlAccountParams {
     pub vault_address: Option<String>,
     #[serde(default)]
     pub agent_address: Option<String>,
+    /// 吃单手续费（bp，每笔每边；留空按默认：主 dex 4.5 / HIP-3 非 growth 9.0）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taker_fee_bp: Option<f64>,
+    /// HIP-3 growth 市场吃单手续费（bp；留空默认 0.9）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub growth_taker_fee_bp: Option<f64>,
+    /// 挂单手续费（bp，负数=返佣；留空按默认）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maker_fee_bp: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -39,6 +48,21 @@ struct HlAccountParamsIn {
     dex: Option<String>,
     #[serde(default)]
     vault_address: Option<String>,
+    #[serde(default)]
+    taker_fee_bp: Option<f64>,
+    #[serde(default)]
+    growth_taker_fee_bp: Option<f64>,
+    #[serde(default)]
+    maker_fee_bp: Option<f64>,
+}
+
+fn check_fee_bp(name: &str, v: Option<f64>) -> Result<Option<f64>, ValidationError> {
+    if let Some(x) = v {
+        if !x.is_finite() || !(-50.0..=100.0).contains(&x) {
+            return Err(ValidationError::new("invalid_fee", format!("{name} 必须在 -50 到 100 bp 之间")));
+        }
+    }
+    Ok(v)
 }
 
 fn opt_trim(s: Option<String>) -> Option<String> {
@@ -47,7 +71,7 @@ fn opt_trim(s: Option<String>) -> Option<String> {
 
 fn parse_hl_params(v: &Value) -> Result<HlAccountParams, ValidationError> {
     let p: HlAccountParamsIn = serde_json::from_value(v.clone())
-        .map_err(|_| ValidationError::new("invalid_params", "Hyperliquid 参数不正确（需要 address，可选 dex / vault_address）"))?;
+        .map_err(|_| ValidationError::new("invalid_params", "Hyperliquid 参数不正确（需要 address，可选 dex / vault_address / 手续费）"))?;
     let address = normalize_eth_address(&p.address).ok_or_else(|| ValidationError::new("invalid_address", "账户地址必须是 0x 开头的 40 位十六进制"))?;
     let dex = match opt_trim(p.dex) {
         Some(d) if valid_scope_name(&d) => Some(d),
@@ -58,7 +82,10 @@ fn parse_hl_params(v: &Value) -> Result<HlAccountParams, ValidationError> {
         Some(a) => Some(normalize_eth_address(&a).ok_or_else(|| ValidationError::new("invalid_address", "vault 地址必须是 0x 开头的 40 位十六进制"))?),
         None => None,
     };
-    Ok(HlAccountParams { address, dex, vault_address, agent_address: None })
+    let taker_fee_bp = check_fee_bp("吃单手续费", p.taker_fee_bp)?;
+    let growth_taker_fee_bp = check_fee_bp("HIP-3 growth 吃单手续费", p.growth_taker_fee_bp)?;
+    let maker_fee_bp = check_fee_bp("挂单手续费", p.maker_fee_bp)?;
+    Ok(HlAccountParams { address, dex, vault_address, agent_address: None, taker_fee_bp, growth_taker_fee_bp, maker_fee_bp })
 }
 
 fn validate_agent_secret(raw: &str, account_address: &str) -> Result<(ValidatedSecret, String), ValidationError> {
@@ -437,6 +464,30 @@ impl VenuePlugin for HyperliquidPlugin {
                         required: false,
                         placeholder: "0x...".into(),
                         help: "可选，使用子账户或 vault 交易时填写".into(),
+                    },
+                    ParamField {
+                        key: "taker_fee_bp".into(),
+                        label: "吃单手续费（bp）".into(),
+                        kind: ParamFieldKind::Number,
+                        required: false,
+                        placeholder: "留空默认：主 dex 4.5 / HIP-3 9.0".into(),
+                        help: "按该账户实际费率填写（每笔每边，单位 bp）；用于开平仓成本模型与手续费记账".into(),
+                    },
+                    ParamField {
+                        key: "growth_taker_fee_bp".into(),
+                        label: "HIP-3 growth 吃单手续费（bp）".into(),
+                        kind: ParamFieldKind::Number,
+                        required: false,
+                        placeholder: "留空默认 0.9".into(),
+                        help: "该账户在 HIP-3 growth 市场上的吃单费率（单位 bp）".into(),
+                    },
+                    ParamField {
+                        key: "maker_fee_bp".into(),
+                        label: "挂单手续费（bp）".into(),
+                        kind: ParamFieldKind::Number,
+                        required: false,
+                        placeholder: "留空默认：主 dex 1.5 / HIP-3 3.0".into(),
+                        help: "Maker 费率（负数表示返佣，单位 bp）".into(),
                     },
                 ],
                 readonly_params: vec![ReadonlyParamField { key: "agent_address".into(), label: "Agent 地址".into() }],

@@ -22,10 +22,10 @@ pub mod persist;
 pub mod recording;
 
 pub use backtest::{BacktestConfig, BacktestRequest, BtPair};
-pub use bot::{Bot, BotCmd, BotSnapshot, PaperCfg, StopOutcome};
+pub use bot::{Bot, BotCmd, BotSnapshot, DirectionalBotSpec, PaperCfg, StopOutcome};
 pub use health::{BotHealth, PairIssue};
 pub use live::{LaneAttach, LiveAttach, LiveLimits, LiveStatus, StreamHealth};
-pub use hub::{FeedHealth, FeedKey, Hub, PairSub, RawFactory, Subscription};
+pub use hub::{FeedHealth, FeedKey, Hub, PairSub, RawFactory, SingleMarketSub, Subscription};
 pub use monitor::{Monitor, MonitorSnapshot, MonitorSpec, PairSnapshot};
 pub use pairs::{build_pair, default_session_kind, BuiltPair};
 pub use notify::{AlertStatus, Limits as AlertLimits, Notifier, TelegramCfg};
@@ -383,6 +383,15 @@ impl Runtime {
         }
     }
 
+    /// 通用策略（非 `spread_arb`）模板参数应用成功后，推送给运行中的同模板 Bot。
+    pub fn on_raw_params_applied(&self, strategy_id: i64, version: i64, params: serde_json::Value) {
+        for b in self.bots.lock().values() {
+            if b.strategy_id == strategy_id {
+                b.send(BotCmd::SetRawParams { version, params: params.clone() });
+            }
+        }
+    }
+
     /// kill：先落库（重启后保持），再扇出到所有运行中的 Bot。没有任何确认步骤——kill 必须随时一键生效。
     pub async fn set_kill(&self, level: u8) -> Result<(), String> {
         let level = level.clamp(1, 4);
@@ -606,6 +615,85 @@ impl Runtime {
         ids
     }
 
+    /// 启动单所方向性（`directional`）或 Agent 信号驱动（`agent_signal`）纸面 Bot：从 `bot_targets` 读取单市场并接入 `CoreRunner`。
+    async fn start_directional_bot_inner(&self, bot: moi_store::BotRow, strategy: moi_store::StrategyRow, is_live: bool) -> Result<(), BotError> {
+        if is_live || bot.mode == "live" {
+            return Err(BotError::Invalid("单所方向性 / Agent 信号策略目前仅支持纸面运行，实盘接入将在下一阶段开放".into()));
+        }
+        let strategy_kind: &'static str = if strategy.kind == "agent_signal" { "agent_signal" } else { "directional" };
+        let raw_params: serde_json::Value =
+            serde_json::from_str(&strategy.params_json).map_err(|e| BotError::Invalid(format!("策略参数已损坏：{e}")))?;
+        let params: moi_trader::DirectionalParams = if strategy_kind == "directional" {
+            serde_json::from_value(raw_params.clone()).map_err(|e| BotError::Invalid(format!("方向性策略参数已损坏：{e}")))?
+        } else {
+            moi_trader::DirectionalParams::default()
+        };
+        let paper: PaperCfg = serde_json::from_str(&bot.paper_cfg_json).map_err(|_| BotError::Invalid("纸面参数的数据已损坏".into()))?;
+        paper.validate().map_err(BotError::Invalid)?;
+
+        let id = bot.id;
+        let targets_and_markets = self
+            .db(move |s| {
+                let targets = s.list_bot_targets(id)?;
+                let mut rows = Vec::new();
+                for t in targets {
+                    if t.target_type == "market" {
+                        rows.push((t.enabled, t.target_id, s.get_market(t.target_id)?));
+                    }
+                }
+                Ok(rows)
+            })
+            .await
+            .map_err(BotError::Internal)?;
+
+        let mut subs = Vec::new();
+        let mut targets = Vec::new();
+        let mut metas = Vec::new();
+        let mut venues = Vec::new();
+        for (enabled, market_id, m_opt) in targets_and_markets {
+            let m = m_opt.ok_or_else(|| BotError::Invalid(format!("市场 #{market_id} 已不存在")))?;
+            let venue = match m.exchange.as_str() {
+                "hyperliquid" => moi_core::Venue::Hyperliquid,
+                "lighter" => moi_core::Venue::Lighter,
+                other => return Err(BotError::Invalid(format!("单所方向性行情暂不支持交易所「{other}」"))),
+            };
+            let ext = if venue == moi_core::Venue::Hyperliquid { m.symbol.clone() } else { m.ext_id.clone() };
+            let local = subs.len() as u16;
+            subs.push(SingleMarketSub { local, venue, rest_url: m.rest_url.clone(), ext });
+            let qty_step = 10_f64.powi(-(m.size_decimals as i32));
+            targets.push(moi_trader::DirectionalTarget { symbol: m.symbol.clone(), venue, qty_step, enabled });
+            metas.push(moi_sim::SingleMarketMeta { venue, qty_step, ..Default::default() });
+            if !venues.contains(&m.exchange) {
+                venues.push(m.exchange.clone());
+            }
+        }
+        if !targets.iter().any(|t| t.enabled) {
+            return Err(BotError::Invalid("没有启用的市场标的：至少选择一个并启用才能运行".into()));
+        }
+
+        let risk = self.risk_state();
+        let effective_kill = risk.effective_kill(&venues, &[]);
+        let spec = DirectionalBotSpec {
+            bot_id: id,
+            strategy_id: bot.strategy_id,
+            strategy_kind,
+            template_version: strategy.version,
+            params,
+            raw_params,
+            risk: risk.limits,
+            paper,
+            subs,
+            targets,
+            metas,
+            kill_level: effective_kill,
+            venues,
+        };
+        let handle = Bot::spawn_directional(&self.hub, spec, self.persist.clone());
+        self.bots.lock().insert(id, handle);
+        let _ = self.db(move |s| s.set_bot_desired(id, true)).await;
+        Ok(())
+    }
+
     /// `dry_live = Some((HL 账户 id, Lighter 账户 id))`：只读预检（按实盘 Bot 检查，但不占账户、不占匹配对、不启动）
     async fn start_bot_inner(&self, id: i64, mut live: Option<LiveAttach>, dry_live: Option<(i64, i64)>) -> Result<(), BotError> {
         let dry = dry_live.is_some();
@@ -647,6 +735,9 @@ impl Runtime {
         let strategy = strategy.ok_or_else(|| BotError::Invalid("这个 Bot 用的策略模板已经不存在".into()))?;
         if strategy.archived {
             return Err(BotError::Invalid(format!("策略模板「{}」已归档，先取消归档", strategy.name)));
+        }
+        if strategy.kind == "directional" || strategy.kind == "agent_signal" {
+            return self.start_directional_bot_inner(bot, strategy, live.is_some() || dry).await;
         }
         let mut params: ParamSet = serde_json::from_str(&strategy.params_json).map_err(|_| BotError::Internal("策略模板的参数数据已损坏".into()))?;
         let sizing: Option<moi_trader::BotSizing> = if bot.sizing_json.is_empty() { None } else {
@@ -695,6 +786,9 @@ impl Runtime {
         let accounts = live.as_ref().map(|a| (a.hl_account_id, a.lt_account_id)).or(dry_live);
         if let Some((hl_account_id, lt_account_id)) = accounts {
             if let Some(att) = live.as_mut() {
+                if let Some(f) = &att.fees {
+                    params.strategy.fees = f.clone();
+                }
                 let mut clamps = live::clamp_params(&mut params, &att.limits);
                 clamps.extend(live::clamp_risk(&mut risk_limits, &att.limits));
                 att.clamps = clamps;

@@ -30,7 +30,7 @@ type Tab = 'params' | 'history' | 'signals' | 'backtest';
  * 信号只是“按这套参数，现在两边行情意味着什么”，**不下单**——下单由 Bot 管理里的 Bot 负责。
  */
 export default function Strategies() {
-  const { phase, error, strategies, fields, groups, pairs, runtime, reload, refresh } = useStrategiesData();
+  const { phase, error, strategies, kinds, fields, groups, pairs, runtime, reload, refresh } = useStrategiesData();
   const navigate = useNavigate();
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [tab, setTab] = useState<Tab>('params');
@@ -42,6 +42,10 @@ export default function Strategies() {
   const [openPair, setOpenPair] = useState<number | null>(null);
 
   const selected = strategies.find((s) => s.id === selectedId) ?? null;
+  const selectedKind = selected?.kind ?? 'spread_arb';
+  const kindDesc = kinds.find((k) => k.kind === selectedKind);
+  const activeFields = selectedKind !== 'spread_arb' && kindDesc ? kindDesc.param_fields : fields;
+  const activeGroups = selectedKind !== 'spread_arb' && kindDesc ? kindDesc.param_groups : groups;
   const draftSize = useDraftSize(selected ? `strategy:${selected.id}` : null);
 
   // 默认选中第一个没归档的；选中的被删了就换一个
@@ -242,13 +246,13 @@ export default function Strategies() {
                     previewUrl: `/api/strategies/${selected.id}/params/preview`,
                     applyUrl: `/api/strategies/${selected.id}/params/apply`,
                   }}
-                  fields={fields}
-                  groups={groups}
+                  fields={activeFields}
+                  groups={activeGroups}
                   onApplied={reload}
-                  footnote="风控限额（单品种 / 总名义额、净 Delta、保证金线、止损…）是全局的，不在模板里，在「全局风控」里统一设置。"
+                  footnote="策略专属风控与止损在当前模板内独立配置；全局硬风控（总名义额上限、保证金使用率线、单日亏损熔断、Kill 开关）在「全局风控」统一设置。"
                 />
               )}
-              {tab === 'history' && <HistoryPanel version={selected.version} historyUrl={`/api/strategies/${selected.id}/history?limit=100`} rollbackUrl={`/api/strategies/${selected.id}/params/rollback`} applyUrl={`/api/strategies/${selected.id}/params/apply`} readOnly={selected.archived} fields={fields} onChanged={reload} />}
+              {tab === 'history' && <HistoryPanel version={selected.version} historyUrl={`/api/strategies/${selected.id}/history?limit=100`} rollbackUrl={`/api/strategies/${selected.id}/params/rollback`} applyUrl={`/api/strategies/${selected.id}/params/apply`} readOnly={selected.archived} fields={activeFields} onChanged={reload} />}
               {tab === 'backtest' && <BacktestPanel key={selected.id} strategy={selected} pairs={pairs} />}
               {tab === 'signals' && (
                 <>
@@ -271,7 +275,7 @@ export default function Strategies() {
         </div>
       )}
 
-      <CreateModal open={creating != null} copyFrom={creating?.copyFrom ?? null} strategies={strategies} onClose={() => setCreating(null)} onCreated={async (id) => (await reload(), setSelectedId(id), setTab('params'))} />
+      <CreateModal open={creating != null} copyFrom={creating?.copyFrom ?? null} strategies={strategies} kinds={kinds} onClose={() => setCreating(null)} onCreated={async (id) => (await reload(), setSelectedId(id), setTab('params'))} />
       <MetaModal strategy={editingMeta ? selected : null} onClose={() => setEditingMeta(false)} onSaved={reload} />
       {selected && <WatchModal open={watching} onClose={() => setWatching(false)} strategy={selected} pairs={pairs} onSaved={async () => (await reload(), setTab('signals'))} />}
       {selected && <PairDrawer open={openPair != null} onClose={() => setOpenPair(null)} strategyId={selected.id} pair={livePair} />}

@@ -150,7 +150,10 @@ export function AccountForm({ open, account, vault, onClose, onSaved, onNeedUnlo
       }
       if (f.kind === 'address' && !ADDR.test(raw)) e[`p:${f.key}`] = '需要 0x 开头的 40 位十六进制地址';
       else if (f.kind === 'integer' && !/^\d+$/.test(raw)) e[`p:${f.key}`] = `${f.label} 必须是非负整数`;
-      else if (f.kind === 'scope' && !SCOPE.test(raw)) e[`p:${f.key}`] = '只能包含字母、数字、下划线和连字符';
+      else if (f.kind === 'number') {
+        const n = Number(raw);
+        if (!Number.isFinite(n) || n < -50 || n > 100) e[`p:${f.key}`] = `${f.label} 必须是 -50 到 100 之间的数字`;
+      } else if (f.kind === 'scope' && !SCOPE.test(raw)) e[`p:${f.key}`] = '只能包含字母、数字、下划线和连字符';
     }
 
     if (secretsSchema?.kind === 'single') {
@@ -224,7 +227,7 @@ export function AccountForm({ open, account, vault, onClose, onSaved, onNeedUnlo
       }
       const raw = (paramVals[f.key] ?? '').trim();
       if (!raw) params[f.key] = null;
-      else if (f.kind === 'integer') params[f.key] = Number(raw);
+      else if (f.kind === 'integer' || f.kind === 'number') params[f.key] = Number(raw);
       else params[f.key] = raw;
     }
 

@@ -592,3 +592,104 @@ async fn venues_endpoint_vault_signers_and_generic_secret_slots_work() {
     assert_eq!(s, StatusCode::CREATED, "{v}");
     assert_eq!(v["keys"][0]["slot"], "api:4");
 }
+
+#[tokio::test]
+async fn account_fee_params_create_patch_and_validate() {
+    let e = env(true).await;
+    e.unlock().await;
+
+    // 1. /api/venues schema exposes fee fields as kind = "number"
+    let (s, venues, _) = e.get("/api/venues").await;
+    assert_eq!(s, StatusCode::OK, "{venues}");
+    let hl_params = venues[0]["account_schema"]["params"].as_array().unwrap();
+    assert!(hl_params.iter().any(|f| f["key"] == "taker_fee_bp" && f["kind"] == "number"));
+    assert!(hl_params.iter().any(|f| f["key"] == "growth_taker_fee_bp" && f["kind"] == "number"));
+    assert!(hl_params.iter().any(|f| f["key"] == "maker_fee_bp" && f["kind"] == "number"));
+    let lt_params = venues[1]["account_schema"]["params"].as_array().unwrap();
+    assert!(lt_params.iter().any(|f| f["key"] == "taker_fee_bp" && f["kind"] == "number"));
+    assert!(lt_params.iter().any(|f| f["key"] == "maker_fee_bp" && f["kind"] == "number"));
+
+    // 2. Create HL account with custom fee rates (including negative maker rebate)
+    let (s, hl, _) = e
+        .post(
+            "/api/accounts",
+            json!({
+                "exchange": "hyperliquid",
+                "label": "hl-vip",
+                "network": "custom",
+                "rest_url": e.mock_url,
+                "params": {
+                    "address": ACCOUNT,
+                    "taker_fee_bp": 3.2,
+                    "growth_taker_fee_bp": 0.6,
+                    "maker_fee_bp": -0.2
+                }
+            }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{hl}");
+    let hl_id = hl["id"].as_i64().unwrap();
+    assert_eq!(hl["params"]["taker_fee_bp"], json!(3.2));
+    assert_eq!(hl["params"]["growth_taker_fee_bp"], json!(0.6));
+    assert_eq!(hl["params"]["maker_fee_bp"], json!(-0.2));
+
+    // 3. Patch HL account fee rates and clear maker_fee_bp back to null
+    let (s, patched, _) = e
+        .patch(
+            &format!("/api/accounts/{hl_id}"),
+            json!({
+                "params": {
+                    "address": ACCOUNT,
+                    "taker_fee_bp": 2.8,
+                    "growth_taker_fee_bp": 0.5,
+                    "maker_fee_bp": null
+                }
+            }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{patched}");
+    assert_eq!(patched["params"]["taker_fee_bp"], json!(2.8));
+    assert_eq!(patched["params"]["growth_taker_fee_bp"], json!(0.5));
+    assert!(patched["params"]["maker_fee_bp"].is_null());
+
+    // 4. Create Lighter account with 0 bp Standard fee
+    let (s, lt, _) = e
+        .post(
+            "/api/accounts",
+            json!({
+                "exchange": "lighter",
+                "label": "lt-std",
+                "network": "custom",
+                "rest_url": e.mock_url,
+                "params": {
+                    "account_index": 42,
+                    "chain_id": 466324,
+                    "taker_fee_bp": 0.0,
+                    "maker_fee_bp": 0.0
+                }
+            }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{lt}");
+    assert_eq!(lt["params"]["taker_fee_bp"], json!(0.0));
+    assert_eq!(lt["params"]["maker_fee_bp"], json!(0.0));
+
+    // 5. Out-of-range fees are rejected
+    let (s, bad, _) = e
+        .post(
+            "/api/accounts",
+            json!({
+                "exchange": "hyperliquid",
+                "label": "hl-bad-fee",
+                "network": "custom",
+                "rest_url": e.mock_url,
+                "params": {
+                    "address": ACCOUNT,
+                    "taker_fee_bp": 150.0
+                }
+            }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+    assert_eq!(bad["error"]["code"], "invalid_fee");
+}

@@ -5,8 +5,12 @@ pub mod exec;
 pub mod guard;
 pub mod order;
 pub mod price;
+pub mod quoter;
+pub mod single;
 
 pub use exec::{Exec, ExecMode, ExecOut, ExecParams, IntentKind, IntentSpec, IntentState, Quotes};
 pub use guard::{Guard, GuardAction, GuardParams, GuardView, Plan};
 pub use order::{OrderRec, OrderState};
 pub use price::PriceRule;
+pub use quoter::{QuoteManager, QuoteParams, TargetQuote};
+pub use single::{SingleExecOut, SingleLegExec, SingleOrderSpec};

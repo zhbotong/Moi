@@ -23,7 +23,7 @@ import { useBotsData } from './bots/useBotsData';
  * 一律以暂停状态启动，要手动恢复交易；全局 kill 随时一键生效。
  */
 export default function Bots() {
-  const { phase, error, bots, strategies, pairs, runtime, staleSince, reload, refresh } = useBotsData();
+  const { phase, error, bots, strategies, pairs, markets, runtime, staleSince, reload, refresh } = useBotsData();
   const [form, setForm] = useState<{ bot: Bot | null; preset?: BotPreset | null } | null>(null);
   const [detailId, setDetailId] = useState<number | null>(null);
   const [focus, setFocus] = useState<DetailFocus | null>(null);
@@ -211,6 +211,7 @@ export default function Bots() {
         bots={bots}
         strategies={strategies}
         pairs={pairs}
+        markets={markets}
         runtime={runtime}
         onClose={() => setForm(null)}
         onSaved={async (id) => {

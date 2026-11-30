@@ -256,6 +256,7 @@ async fn a_live_bots_alert_reaches_telegram_through_the_runtime() {
         health,
         clamps: vec![],
         restored_lots: None,
+        fees: None,
     };
     rt.start_bot_live(live, att).await.unwrap();
     wait_for("启动", 15, || rt.bot_snapshot(live).filter(|s| s.live.is_some())).await;

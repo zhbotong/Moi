@@ -39,6 +39,7 @@ export const MENU: MenuGroup[] = [
       { key: 'dashboard', label: '总览', icon: 'dashboard', path: '/', keywords: 'dashboard overview home 首页 概览 仪表盘 总览 运营' },
       { key: 'bots', label: 'Bot 管理', icon: 'bot', path: '/bots', keywords: 'bot bots 机器人 实例 运行 模拟 纸面 实盘 启动 停止 运营' },
       { key: 'risk', label: '全局风控', icon: 'shield', path: '/risk', keywords: 'risk control 风控 风险 熔断 kill 止损 限额 冻结 解冻 停用 紧急 运营' },
+      { key: 'agent', label: 'Agent 中心', icon: 'sparkles', path: '/agent', keywords: 'agent copilot mcp ai llm 智能 助手 审批 提案 信号 巡检 诊断 运营' },
     ],
   },
   {

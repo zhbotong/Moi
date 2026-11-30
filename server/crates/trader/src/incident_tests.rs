@@ -532,7 +532,7 @@ fn decide_close_exits_at_floor_after_mu_reversion_and_stop_is_per_lot() {
         qty: Qty::from_f64(1.0), px_a: 849.35, px_b: 850.65, fees_usd: 0.0,
         ts: T - 60_000, expected_margin_bp: 15.0, mu_bp: 0.0,
     });
-    assert_eq!(decide::decide_close(&t.p, &t.risk.limits, t.port.lot(reverted_lot).unwrap(), &e, T, e.session_info_of(0, T)), Some("take-profit"));
+    assert_eq!(decide::decide_close(&t.p, t.port.lot(reverted_lot).unwrap(), &e, T, e.session_info_of(0, T)), Some("take-profit"));
 
     // 2) 单 lot 独立止损：同一方向两个 lot，早开的 l_bad 触发 -stop，后开的 l_ok 仍健康 → 只平 l_bad，不连坐 l_ok
     let (mut t2, mut e2) = setup();
@@ -690,10 +690,8 @@ fn profit_limit_includes_pro_rata_positive_funding_and_maker_tp_uses_alo() {
 #[test]
 fn stop_confirm_filters_brief_wick_and_soft_time_stop_defers_for_positive_carry() {
     use moi_core::CtxUpdate;
-    use moi_risk::RiskLimits;
     let (mut t, mut e) = setup();
-    t.p.risk.stop_confirm_ms = 2_500;
-    t.risk.limits.stop_confirm_ms = 2_500;
+    t.p.stop_edge.stop_confirm_ms = 2_500;
     let id = t.port.open_lot(OpenFill {
         lane: LaneId(0), pair: 0, dir: Dir::Plus, layer: 0,
         qty: Qty::from_f64(1.0), px_a: 850.0, px_b: 850.0, fees_usd: 0.0,
@@ -752,14 +750,14 @@ fn stop_confirm_filters_brief_wick_and_soft_time_stop_defers_for_positive_carry(
         payload: Payload::Ctx(CtxUpdate { funding_bp_h: Some(2.0), ..Default::default() }),
     }, &mut vec![]);
     let info = e.session_info_of(0, t2);
-    assert_eq!(decide::decide_close(&TradeParams::default(), &RiskLimits::default(), p2.lot(id2).unwrap(), &e, t2, info), None, "高正 carry 应暂缓时间止损");
+    assert_eq!(decide::decide_close(&TradeParams::default(), p2.lot(id2).unwrap(), &e, t2, info), None, "高正 carry 应暂缓时间止损");
     // 超过 2× 最大持有（49h）时硬上限兜底仍平仓
     let id3 = p2.open_lot(OpenFill {
         lane: LaneId(0), pair: 0, dir: Dir::Plus, layer: 0,
         qty: Qty::from_f64(1.0), px_a: 850.0, px_b: 850.0, fees_usd: 0.0,
         ts: t2 - 49 * 3_600_000, expected_margin_bp: 10.0, mu_bp: 0.0,
     });
-    assert_eq!(decide::decide_close(&TradeParams::default(), &RiskLimits::default(), p2.lot(id3).unwrap(), &e, t2, info), Some("time-stop"));
+    assert_eq!(decide::decide_close(&TradeParams::default(), p2.lot(id3).unwrap(), &e, t2, info), Some("time-stop"));
     let _ = id;
 }
 
@@ -1142,7 +1140,6 @@ fn inventory_skew_lowers_decayed_tp_target_without_breaching_floor() {
     }, &mut vec![]);
     let info = e.session_info_of(0, T);
     let tp = TradeParams::default(); // p0=8.0, tau=120m, p_floor=2.5, inventory_skew_bp=1.0
-    let limits = moi_risk::RiskLimits::default();
     // 刚开 1 分钟的 Minus lot：当前平仓净利约 5.8bp（高于偏斜后的 ~4.93bp，低于未偏斜的 ~7.93bp）
     // close_cost_bp ≈ bp_ln(850.01, 849.79) ≈ +2.59bp；开仓 entry_edge = bp_ln(850.74, 849.26) ≈ +17.41bp
     // 净利 ≈ 17.41 - 2.59 - 9.0 ≈ 5.82bp
@@ -1154,9 +1151,9 @@ fn inventory_skew_lowers_decayed_tp_target_without_breaching_floor() {
     });
     let lot = port.lot(id).unwrap();
     // 只有 1 笔同向仓位：目标 ~7.93bp > 5.82bp → 不止盈
-    assert_eq!(decide::decide_close_with_inventory(&tp, &limits, lot, &e, T, info, 1), None);
+    assert_eq!(decide::decide_close_with_inventory(&tp, lot, &e, T, info, 1), None);
     // 持有 4 笔同向仓位：偏斜 (4-1)*1.0 = 3.0bp → 目标降至 ~4.93bp <= 5.82bp → 加速止盈
-    assert_eq!(decide::decide_close_with_inventory(&tp, &limits, lot, &e, T, info, 4), Some("take-profit"));
+    assert_eq!(decide::decide_close_with_inventory(&tp, lot, &e, T, info, 4), Some("take-profit"));
 
     // 即使持有 20 笔同向仓位，若净利低于 p_floor_bp (2.5bp) 也绝不能跌破底线止盈
     let id_low = port.open_lot(OpenFill {
@@ -1165,7 +1162,7 @@ fn inventory_skew_lowers_decayed_tp_target_without_breaching_floor() {
         ts: T - 60_000, expected_margin_bp: 13.0, mu_bp: 0.0,
     });
     let low_lot = port.lot(id_low).unwrap();
-    assert_eq!(decide::decide_close_with_inventory(&tp, &limits, low_lot, &e, T, info, 20), None);
+    assert_eq!(decide::decide_close_with_inventory(&tp, low_lot, &e, T, info, 20), None);
 }
 
 #[test]
@@ -1242,12 +1239,11 @@ fn pair_overrides_isolate_sndk_from_nvda_for_m_min_p_floor_and_max_position() {
         }, &mut vec![]);
     }
     let tp = TradeParams::default();
-    let limits = moi_risk::RiskLimits::default();
     let mut port = moi_portfolio::Portfolio::new();
     let l0 = port.open_lot(OpenFill { lane: LaneId(0), pair: 0, dir: Dir::Minus, layer: 0, qty: Qty::from_f64(1.0), px_a: 99.97, px_b: 100.03, fees_usd: 0.0, ts: T - 3_600_000, expected_margin_bp: 6.0, mu_bp: 0.0 });
     let l1 = port.open_lot(OpenFill { lane: LaneId(0), pair: 1, dir: Dir::Minus, layer: 0, qty: Qty::from_f64(1.0), px_a: 99.97, px_b: 100.03, fees_usd: 0.0, ts: T - 3_600_000, expected_margin_bp: 6.0, mu_bp: 0.0 });
-    assert_eq!(decide::decide_close(&tp, &limits, port.lot(l0).unwrap(), &e, T + 100, e.session_info_of(0, T + 100)), Some("take-profit"));
-    assert_eq!(decide::decide_close(&tp, &limits, port.lot(l1).unwrap(), &e, T + 100, e.session_info_of(1, T + 100)), None);
+    assert_eq!(decide::decide_close(&tp, port.lot(l0).unwrap(), &e, T + 100, e.session_info_of(0, T + 100)), Some("take-profit"));
+    assert_eq!(decide::decide_close(&tp, port.lot(l1).unwrap(), &e, T + 100, e.session_info_of(1, T + 100)), None);
 
     // 3) max_position_usd 覆写：SNDK 给 +25bp 强信号但已持仓 $390（上限 $400），在 Trader::decide_opens 中不得再开满额仓
     e.on_event(&Event {

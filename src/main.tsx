@@ -12,6 +12,7 @@ import './styles/markets.css';
 import './styles/strategies.css';
 import './styles/bots.css';
 import './styles/risk.css';
+import './styles/agent.css';
 import './styles/login.css';
 
 createRoot(document.getElementById('root')!).render(

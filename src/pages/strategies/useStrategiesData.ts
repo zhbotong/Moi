@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, BackendDownError, errorMessage } from '../../lib/api';
-import type { Pair, RuntimeStatus, SchemaField, SchemaGroup, Strategy } from './types';
+import type { Pair, RuntimeStatus, SchemaField, SchemaGroup, Strategy, StrategyKindDesc } from './types';
 
 type Phase = 'loading' | 'down' | 'ready';
 
-/** 策略管理页的数据：模板列表 + 参数表 + 已确认的匹配对（观察对选择器用）+ 运行时状态 */
+/** 策略管理页的数据：模板列表 + 策略类型注册表 + 参数表 + 已确认的匹配对 + 运行时状态 */
 export function useStrategiesData() {
   const [phase, setPhase] = useState<Phase>('loading');
   const [error, setError] = useState<string | null>(null);
   const [strategies, setStrategies] = useState<Strategy[]>([]);
+  const [kinds, setKinds] = useState<StrategyKindDesc[]>([]);
   const [fields, setFields] = useState<SchemaField[]>([]);
   const [groups, setGroups] = useState<SchemaGroup[]>([]);
   const [pairs, setPairs] = useState<Pair[]>([]);
@@ -25,14 +26,16 @@ export function useStrategiesData() {
 
   const reload = useCallback(async () => {
     try {
-      const [s, sc, p, rt] = await Promise.all([
+      const [s, ks, sc, p, rt] = await Promise.all([
         api.get<Strategy[]>('/api/strategies?archived=true'),
+        api.get<StrategyKindDesc[]>('/api/strategy-kinds').catch(() => []),
         api.get<{ fields: SchemaField[]; groups: SchemaGroup[] }>('/api/strategies/schema'),
         api.get<{ pairs: Pair[] }>('/api/market-pairs'),
         api.get<RuntimeStatus>('/api/runtime'),
       ]);
       if (!alive.current) return;
       setStrategies(s);
+      setKinds(ks);
       setFields(sc.fields);
       setGroups(sc.groups);
       setPairs(p.pairs);
@@ -68,5 +71,5 @@ export function useStrategiesData() {
     void reload();
   }, [reload]);
 
-  return { phase, error, strategies, fields, groups, pairs, runtime, reload, refresh };
+  return { phase, error, strategies, kinds, fields, groups, pairs, runtime, reload, refresh };
 }

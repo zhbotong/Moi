@@ -10,6 +10,7 @@ moi-core.workspace = true
 moi-venue-api.workspace = true
 moi-venue-hl.workspace = true
 moi-venue-lighter.workspace = true
+moi-strategy-api.workspace = true
 moi-strategy.workspace = true
 moi-trader.workspace = true
 moi-sim.workspace = true

@@ -136,6 +136,8 @@ pub struct BotSpec {
 #[derive(Clone, Debug, Serialize)]
 pub struct BotSnapshot {
     pub bot_id: i64,
+    /// 策略类型（`"spread_arb"` / `"directional"` 等）
+    pub strategy_kind: &'static str,
     /// `running` / `error` / `stopped`
     pub state: &'static str,
     pub error: Option<String>,
@@ -148,7 +150,7 @@ pub struct BotSnapshot {
     pub paused: bool,
     /// `None` / `L1` … `L4`
     pub kill: String,
-    /// 这个 Bot 自己当前未平 lot 的名义额（美元）
+    /// 这个 Bot 自己当前未平仓位的名义额（美元）
     pub notional_usd: f64,
     pub engine: EngineHealth,
     pub trading: Option<TradeSnapshot>,
@@ -157,6 +159,9 @@ pub struct BotSnapshot {
     pub health: BotHealth,
     /// 实盘状态（纸面为 None）
     pub live: Option<LiveStatus>,
+    /// 非价差套利策略（`BotCore`）的通用快照（含持仓、已实现/未实现盈亏与策略专属 detail）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub core_snapshot: Option<moi_strategy_api::BotCoreSnapshot>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -176,6 +181,10 @@ pub enum BotCmd {
     Unfreeze(i64),
     /// 模板有了新版本：热更新参数立刻生效，需重启的参数记为待重启
     SetParams { version: i64, params: Box<ParamSet> },
+    /// 通用策略（如 `directional` / `agent_signal`）的 JSON 参数热更新
+    SetRawParams { version: i64, params: serde_json::Value },
+    /// 慢周期 Agent 信号注入（供 `agent_signal` 策略消费）
+    InjectSignal(serde_json::Value),
     SetRisk(Box<RiskLimits>),
     SetExternal(f64),
     Stop { flatten: bool, reply: oneshot::Sender<StopOutcome> },
@@ -202,6 +211,7 @@ impl Bot {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let initial = Arc::new(BotSnapshot {
             bot_id: spec.bot_id,
+            strategy_kind: "spread_arb",
             state: "running",
             error: None,
             ts_ms: moi_core::now_wall_ms(),
@@ -217,6 +227,7 @@ impl Bot {
             pairs: vec![],
             health: BotHealth::default(),
             live: None,
+            core_snapshot: None,
         });
         let (snap_tx, snap_rx) = watch::channel(initial);
         // 监督任务要在 actor 崩溃时改写快照，所以发送端是共享的
@@ -230,6 +241,40 @@ impl Bot {
         let inner = tokio::spawn(run(spec, live, sub, persist.clone(), cmd_rx, snap_tx.clone()));
         let task = tokio::spawn(supervise(inner, snap_tx, persist, bot_id, is_live));
         Bot { cmd: cmd_tx, snap: snap_rx, task, pair_ids, strategy_id, live: is_live, venues, accounts }
+    }
+
+    /// 启动一个单所方向性（`directional`）纸面 Bot，基于通用 `CoreRunner` + `DirectionalCore`。
+    pub fn spawn_directional(hub: &Hub, spec: DirectionalBotSpec, persist: Persist) -> Bot {
+        let venues = spec.venues.clone();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let initial = Arc::new(BotSnapshot {
+            bot_id: spec.bot_id,
+            strategy_kind: spec.strategy_kind,
+            state: "running",
+            error: None,
+            ts_ms: moi_core::now_wall_ms(),
+            tick_lag_ms: 0,
+            dropped_events: 0,
+            version: spec.template_version,
+            pending_restart: vec![],
+            paused: true,
+            kill: "None".into(),
+            notional_usd: 0.0,
+            engine: EngineHealth::default(),
+            trading: None,
+            pairs: vec![],
+            health: BotHealth::default(),
+            live: None,
+            core_snapshot: None,
+        });
+        let (snap_tx, snap_rx) = watch::channel(initial);
+        let snap_tx = Arc::new(snap_tx);
+        let sub = hub.subscribe_markets(&spec.subs, EVENT_QUEUE);
+        let strategy_id = spec.strategy_id;
+        let bot_id = spec.bot_id;
+        let inner = tokio::spawn(run_directional(spec, sub, persist.clone(), cmd_rx, snap_tx.clone()));
+        let task = tokio::spawn(supervise(inner, snap_tx, persist, bot_id, false));
+        Bot { cmd: cmd_tx, snap: snap_rx, task, pair_ids: vec![], strategy_id, live: false, venues, accounts: vec![] }
     }
 
     pub fn snapshot(&self) -> Arc<BotSnapshot> {
@@ -759,6 +804,7 @@ async fn run(spec: BotSpec, live_attach: Option<LiveAttach>, mut sub: Subscripti
         }
         BotSnapshot {
             bot_id: spec.bot_id,
+            strategy_kind: "spread_arb",
             state: "running",
             error: None,
             ts_ms: now,
@@ -774,6 +820,7 @@ async fn run(spec: BotSpec, live_attach: Option<LiveAttach>, mut sub: Subscripti
             pairs,
             health: hl,
             live,
+            core_snapshot: None,
         }
     };
 
@@ -880,6 +927,7 @@ async fn run(spec: BotSpec, live_attach: Option<LiveAttach>, mut sub: Subscripti
                         version = v;
                         pending = pend;
                     }
+                    BotCmd::SetRawParams { .. } | BotCmd::InjectSignal(_) => {}
                     BotCmd::SetRisk(l) => {
                         risk = *l;
                         if let Some(lv) = &live {
@@ -1019,12 +1067,215 @@ async fn run(spec: BotSpec, live_attach: Option<LiveAttach>, mut sub: Subscripti
     let _ = snap_tx.send(Arc::new(s));
 }
 
+/// 单所方向性纸面 Bot 启动规格。
+pub struct DirectionalBotSpec {
+    pub bot_id: i64,
+    pub strategy_id: i64,
+    pub strategy_kind: &'static str,
+    pub template_version: i64,
+    pub params: moi_trader::DirectionalParams,
+    pub raw_params: serde_json::Value,
+    pub risk: RiskLimits,
+    pub paper: PaperCfg,
+    pub subs: Vec<crate::hub::SingleMarketSub>,
+    pub targets: Vec<moi_trader::DirectionalTarget>,
+    pub metas: Vec<moi_sim::SingleMarketMeta>,
+    pub kill_level: u8,
+    pub venues: Vec<String>,
+}
+
+async fn run_directional(
+    spec: DirectionalBotSpec,
+    mut sub: Subscription,
+    persist: Persist,
+    mut cmd_rx: mpsc::UnboundedReceiver<BotCmd>,
+    snap_tx: Arc<watch::Sender<Arc<BotSnapshot>>>,
+) {
+    let kind = spec.strategy_kind;
+    let core: Box<dyn moi_strategy_api::BotCore> = if kind == "agent_signal" {
+        let p: moi_trader::AgentSignalParams = serde_json::from_value(spec.raw_params.clone()).unwrap_or_default();
+        Box::new(moi_trader::AgentSignalCore::new(p, spec.targets.clone(), spec.risk.clone()))
+    } else {
+        Box::new(moi_trader::DirectionalCore::new(spec.params.clone(), spec.targets.clone(), spec.risk.clone()))
+    };
+    let books = moi_sim::SingleVenueBooks::new(spec.metas.clone());
+    let mut runner = moi_sim::CoreRunner::new(core, books, spec.paper.sim());
+    let mut risk = spec.risk.clone();
+    let mut external_notional = 0.0_f64;
+    let mut version = spec.template_version;
+    let mut pending: Vec<String> = Vec::new();
+    let now0 = moi_core::now_wall_ms();
+    if spec.kill_level > 0 {
+        runner.control(moi_strategy_api::CoreControl::Kill(spec.kill_level), now0);
+    }
+
+    let mut tick = tokio::time::interval(TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_pub = 0i64;
+    let mut stopping: Option<(Instant, oneshot::Sender<StopOutcome>)> = None;
+
+    let make_snap = |runner: &moi_sim::CoreRunner, now: i64, lag: i64, dropped: u64, version: i64, pending: &[String]| {
+        let cs = runner.snapshot(now);
+        BotSnapshot {
+            bot_id: spec.bot_id,
+            strategy_kind: spec.strategy_kind,
+            state: "running",
+            error: None,
+            ts_ms: now,
+            tick_lag_ms: lag,
+            dropped_events: dropped,
+            version,
+            pending_restart: pending.to_vec(),
+            paused: cs.paused,
+            kill: cs.kill.clone(),
+            notional_usd: cs.notional_usd,
+            engine: EngineHealth::default(),
+            trading: None,
+            pairs: vec![],
+            health: BotHealth::default(),
+            live: None,
+            core_snapshot: Some(cs),
+        }
+    };
+
+    loop {
+        let step = tokio::select! {
+            biased;
+            cmd = cmd_rx.recv() => {
+                let Some(cmd) = cmd else { break };
+                let now = moi_core::now_wall_ms();
+                catch_unwind(AssertUnwindSafe(|| {
+                    match cmd {
+                        BotCmd::Resume { reply } => {
+                            let cs = runner.snapshot(now);
+                            if cs.kill != "None" {
+                                let _ = reply.send(Err(format!("kill 级别为 {}，先解除 kill", cs.kill)));
+                            } else {
+                                runner.control(moi_strategy_api::CoreControl::Resume, now);
+                                let _ = reply.send(Ok(()));
+                            }
+                        }
+                        BotCmd::Pause => runner.control(moi_strategy_api::CoreControl::Pause, now),
+                        BotCmd::Kill(lv) => runner.control(moi_strategy_api::CoreControl::Kill(lv), now),
+                        BotCmd::ClearKill => runner.control(moi_strategy_api::CoreControl::ClearKill, now),
+                        BotCmd::DisablePair(p) => runner.control(moi_strategy_api::CoreControl::DisableTarget(p as u16), now),
+                        BotCmd::EnablePair(p) => runner.control(moi_strategy_api::CoreControl::EnableTarget(p as u16), now),
+                        BotCmd::Unfreeze(_) | BotCmd::SetParams { .. } => {}
+                        BotCmd::SetRawParams { version: v, params } => {
+                            if let Ok(pend) = runner.apply_hot_params(&params) {
+                                version = v;
+                                pending = pend;
+                            }
+                        }
+                        BotCmd::InjectSignal(v) => {
+                            runner.control(moi_strategy_api::CoreControl::InjectSignal(v), now);
+                        }
+                        BotCmd::SetRisk(l) => {
+                            risk = *l;
+                            runner.set_global_risk(risk.clone(), external_notional);
+                        }
+                        BotCmd::SetExternal(usd) => {
+                            external_notional = usd;
+                            runner.set_global_risk(risk.clone(), external_notional);
+                        }
+                        BotCmd::Stop { flatten, reply } => {
+                            if flatten {
+                                runner.control(moi_strategy_api::CoreControl::Flatten, now);
+                                if runner.stop_flat(now) {
+                                    let _ = reply.send(StopOutcome { flat: true, open_lots: 0 });
+                                    return true;
+                                }
+                                stopping = Some((Instant::now(), reply));
+                            } else {
+                                let open = runner.snapshot(now).open_positions;
+                                let _ = reply.send(StopOutcome { flat: open == 0, open_lots: open });
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                }))
+            }
+            ev = sub.rx.recv() => {
+                let Some(ev) = ev else { break };
+                catch_unwind(AssertUnwindSafe(|| {
+                    runner.market(&ev);
+                    false
+                }))
+            }
+            _ = tick.tick() => {
+                let t0 = Instant::now();
+                let now = moi_core::now_wall_ms();
+                catch_unwind(AssertUnwindSafe(|| {
+                    runner.tick(now);
+                    let lag = t0.elapsed().as_millis() as i64;
+                    let evs = runner.drain_events();
+                    if !evs.is_empty() {
+                        let rows: Vec<NewBotEvent> = evs
+                            .into_iter()
+                            .map(|v| {
+                                let kind = v.as_object().and_then(|m| m.keys().next().cloned()).unwrap_or_else(|| "Event".into());
+                                let level = if kind == "Alert" { "alert" } else if kind == "Risk" { "warn" } else { "info" };
+                                NewBotEvent { bot_id: spec.bot_id, ts: now, kind, level: level.into(), json: v.to_string() }
+                            })
+                            .collect();
+                        persist.bot_events(rows);
+                    }
+                    if now - last_pub >= PUBLISH_EVERY_MS {
+                        last_pub = now;
+                        let _ = snap_tx.send(Arc::new(make_snap(&runner, now, lag, sub.dropped(), version, &pending)));
+                    }
+                    if let Some((since, _)) = &stopping {
+                        if runner.stop_flat(now) || since.elapsed() >= FLATTEN_TIMEOUT {
+                            if let Some((_, reply)) = stopping.take() {
+                                let open = runner.snapshot(now).open_positions;
+                                let _ = reply.send(StopOutcome { flat: open == 0, open_lots: open });
+                            }
+                            return true;
+                        }
+                    }
+                    false
+                }))
+            }
+        };
+        match step {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(p) => {
+                let msg = format!("Bot 内部异常：{}", panic_message(&*p));
+                tracing::error!("bot {} panic: {msg}", spec.bot_id);
+                let _ = snap_tx.send(Arc::new(BotSnapshot {
+                    bot_id: spec.bot_id,
+                    strategy_kind: spec.strategy_kind,
+                    state: "error",
+                    error: Some(msg),
+                    ts_ms: moi_core::now_wall_ms(),
+                    tick_lag_ms: 0,
+                    dropped_events: sub.dropped(),
+                    version,
+                    pending_restart: pending,
+                    paused: true,
+                    kill: "None".into(),
+                    notional_usd: 0.0,
+                    engine: EngineHealth::default(),
+                    trading: None,
+                    pairs: vec![],
+                    health: BotHealth::default(),
+                    live: None,
+                    core_snapshot: None,
+                }));
+                break;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn snap(state: &'static str) -> Arc<BotSnapshot> {
-        Arc::new(BotSnapshot { bot_id: 1, state, error: None, ts_ms: 1, tick_lag_ms: 0, dropped_events: 0, version: 1, pending_restart: vec![], paused: true, kill: "None".into(), notional_usd: 0.0, engine: EngineHealth::default(), trading: None, pairs: vec![], health: BotHealth::default(), live: None })
+        Arc::new(BotSnapshot { bot_id: 1, strategy_kind: "spread_arb", state, error: None, ts_ms: 1, tick_lag_ms: 0, dropped_events: 0, version: 1, pending_restart: vec![], paused: true, kill: "None".into(), notional_usd: 0.0, engine: EngineHealth::default(), trading: None, pairs: vec![], health: BotHealth::default(), live: None, core_snapshot: None })
     }
 
     #[test]

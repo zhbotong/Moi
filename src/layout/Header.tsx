@@ -10,6 +10,7 @@ import { confirm } from '../ui/confirm';
 import { Avatar, Kbd } from '../ui/misc';
 import { Breadcrumb } from './Breadcrumb';
 import { ChangePasswordModal } from './ChangePasswordModal';
+import { CopilotDrawer } from './CopilotDrawer';
 import { EmergencyMenu } from './EmergencyMenu';
 import { Notifications } from './Notifications';
 import { StatusChips } from './StatusChips';
@@ -25,6 +26,18 @@ export function Header() {
   const { prefs, collapsed, setPref, toggleCollapsed, isMobile, setMobileNavOpen, setPaletteOpen, setSettingsOpen, resolvedTheme } = useLayout();
   const { username, defaultPassword, logout } = useAuth();
   const [pwOpen, setPwOpen] = useState(false);
+  const [copilotOpen, setCopilotOpen] = useState(false);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'j') {
+        e.preventDefault();
+        setCopilotOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   // 还在用内置的默认口令：每个标签页只提醒一次
   useEffect(() => {
@@ -82,6 +95,7 @@ export function Header() {
           <Kbd>{hotkey('K')}</Kbd>
         </button>
         <Notifications />
+        <IconButton icon="sparkles" label="Moi Copilot" shortcut={hotkey('J')} onClick={() => setCopilotOpen(true)} />
         <Dropdown trigger={<IconButton icon={resolvedTheme === 'dark' ? 'moon' : 'sun'} label="切换主题" />} items={themeItems} />
         <IconButton icon="sliders" label="布局设置" onClick={() => setSettingsOpen(true)} />
         <Dropdown
@@ -94,6 +108,7 @@ export function Header() {
         />
       </div>
       <ChangePasswordModal open={pwOpen} onClose={() => setPwOpen(false)} />
+      <CopilotDrawer open={copilotOpen} onClose={() => setCopilotOpen(false)} />
     </header>
   );
 }

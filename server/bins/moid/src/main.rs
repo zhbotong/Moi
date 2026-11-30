@@ -27,6 +27,23 @@ struct Config {
     strategy: StrategyToml,
     #[serde(default)]
     alerts: AlertsToml,
+    #[serde(default)]
+    agent: AgentToml,
+}
+
+/// Agent 控制面与定时巡检配置（模型 API Key 在后台界面程序内配置并加密存储，不走环境变量）
+#[derive(Deserialize)]
+#[serde(default)]
+struct AgentToml {
+    patrol_enabled: bool,
+    patrol_interval_minutes: u64,
+    max_steps: usize,
+}
+
+impl Default for AgentToml {
+    fn default() -> Self {
+        Self { patrol_enabled: false, patrol_interval_minutes: 30, max_steps: 8 }
+    }
 }
 
 /// 对外告警：实盘 Bot 的 P0 / P1 告警、冻结、崩溃会推送到这里（纸面 Bot 不推）。不配就只有界面右上角的铃铛——没人盯着页面就看不到
@@ -231,16 +248,49 @@ async fn main() -> Result<()> {
     let sub = std::env::args().nth(1);
     let reset_admin = sub.as_deref() == Some("reset-admin-password");
     let test_alert = sub.as_deref() == Some("test-alert");
-    let cfg_path = PathBuf::from(std::env::args().nth(if reset_admin || test_alert { 2 } else { 1 }).unwrap_or_else(|| "config/moi.toml".into()));
+    let mcp_stdio = sub.as_deref() == Some("mcp-stdio");
+    let cfg_path = PathBuf::from(std::env::args().nth(if reset_admin || test_alert || mcp_stdio { 2 } else { 1 }).unwrap_or_else(|| "config/moi.toml".into()));
     let cfg: Config = match std::fs::read_to_string(&cfg_path) {
         Ok(t) => toml::from_str(&t).with_context(|| format!("解析配置 {}", cfg_path.display()))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             tracing::warn!("找不到配置 {}，使用默认值", cfg_path.display());
-            Config { server: ServerCfg::default(), lighter: LighterCfg::default(), venues: HashMap::new(), catalog: CatalogToml::default(), strategy: StrategyToml::default(), alerts: AlertsToml::default() }
+            Config {
+                server: ServerCfg::default(),
+                lighter: LighterCfg::default(),
+                venues: HashMap::new(),
+                catalog: CatalogToml::default(),
+                strategy: StrategyToml::default(),
+                alerts: AlertsToml::default(),
+                agent: AgentToml::default(),
+            }
         }
         Err(e) => bail!("读取配置 {} 失败: {e}", cfg_path.display()),
     };
     let base = cfg_path.parent().map(Path::to_path_buf).unwrap_or_default();
+
+    if mcp_stdio {
+        let db_path = resolve(&base, &cfg.server.data_dir).join("moi.db");
+        let store = Arc::new(parking_lot::Mutex::new(Store::open(&db_path).with_context(|| format!("打开数据库 {}", db_path.display()))?));
+        let tc = moi_agent::tools::ToolContext { store, runtime: None };
+        let caller = moi_agent::policy::CallerContext::mcp("readonly", "stdio");
+        use std::io::{BufRead, Write};
+        let stdin = std::io::stdin();
+        let mut stdout = std::io::stdout();
+        for line in stdin.lock().lines() {
+            let line = line?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(req) = serde_json::from_str::<moi_agent::mcp::JsonRpcRequest>(trimmed) {
+                if let Some(resp) = moi_agent::mcp::handle_rpc(&tc, &caller, req).await {
+                    writeln!(stdout, "{}", serde_json::to_string(&resp)?)?;
+                    stdout.flush()?;
+                }
+            }
+        }
+        return Ok(());
+    }
     // 告警配置写错要在启动时就报出来，而不是等到第一条告警发不出去
     let telegram = cfg.alerts.telegram.build()?;
 
@@ -395,6 +445,20 @@ async fn main() -> Result<()> {
     };
 
     let (tx, rx) = tokio::sync::watch::channel(false);
+    if cfg.agent.patrol_enabled {
+        moi_agent::patrol::spawn_patrol(
+            moi_agent::patrol::PatrolConfig {
+                enabled: true,
+                interval_minutes: cfg.agent.patrol_interval_minutes,
+                max_steps: cfg.agent.max_steps,
+            },
+            state.shared_store(),
+            runtime.clone(),
+            state.shared_master_key(),
+            rx.clone(),
+        );
+        tracing::info!("Agent 后台巡检已启用：每 {} 分钟一次", cfg.agent.patrol_interval_minutes);
+    }
     tokio::spawn(async move {
         let signal = shutdown_signal().await;
         tracing::info!("收到 {signal}，正在退出");

@@ -3,6 +3,7 @@
 //! 安全模型：只监听回环地址；除了 `health` 和 `auth/*` 之外的接口都要登录（见 `auth.rs`）；
 //! 再加 `guard.rs` 挡住浏览器里别的网页对本机接口的攻击。
 
+mod agent;
 mod assets;
 mod auth;
 mod backtests;
@@ -236,6 +237,11 @@ impl ApiState {
         self.store.clone()
     }
 
+    /// 与后台 Agent 巡检共享的主密钥槽位（锁定时为 `None`）
+    pub fn shared_master_key(&self) -> Arc<RwLock<Option<Arc<MasterKey>>>> {
+        self.key.clone()
+    }
+
     /// 测试用：直接发一个管理员的有效会话令牌，免得每个用例都跑一遍 64 MiB 的 argon2 登录。
     /// 只在 `test-util` 特性下存在，正式构建里没有这个入口。
     #[cfg(feature = "test-util")]
@@ -259,7 +265,9 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/health", get(health))
         .route("/api/auth/login", post(auth::login))
         .route("/api/auth/me", get(auth::me))
-        .route("/api/auth/logout", post(auth::logout));
+        .route("/api/auth/logout", post(auth::logout))
+        // 外部 MCP 客户端入口：使用独立作用域 Bearer Token 鉴权（`agent_tokens`），不走登录 cookie
+        .route("/api/mcp", post(agent::mcp_rpc));
     let protected = Router::new()
         .route("/api/auth/password", post(auth::change_password))
         .route("/api/venues", get(venues_list))
@@ -284,6 +292,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/market-pairs/suggestions", get(catalog::pairs_suggestions))
         .route("/api/market-pairs/{id}", axum::routing::patch(catalog::pairs_patch).delete(catalog::pairs_delete))
         .route("/api/market-pairs/{id}/recheck", post(catalog::pairs_recheck))
+        .route("/api/strategy-kinds", get(strategies::kinds))
         .route("/api/strategies", get(strategies::list).post(strategies::create))
         .route("/api/strategies/schema", get(strategies::schema))
         .route("/api/strategies/{id}", get(strategies::get_one).patch(strategies::patch).delete(strategies::delete))
@@ -325,6 +334,19 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/risk/pause-all", post(bots::pause_all))
         .route("/api/risk/pairs/{pair_id}/disable", post(bots::pair_disable))
         .route("/api/risk/pairs/{pair_id}/enable", post(bots::pair_enable))
+        .route("/api/bots/{id}/agent-signal", post(agent::bot_inject_signal))
+        .route("/api/agent/providers", get(agent::providers_list).post(agent::providers_create))
+        .route("/api/agent/providers/{id}", axum::routing::patch(agent::providers_patch).delete(agent::providers_delete))
+        .route("/api/agent/providers/{id}/test", post(agent::providers_test))
+        .route("/api/agent/tokens", get(agent::tokens_list).post(agent::tokens_create))
+        .route("/api/agent/tokens/{id}/revoke", post(agent::tokens_revoke))
+        .route("/api/agent/sessions", get(agent::sessions_list).post(agent::sessions_create))
+        .route("/api/agent/sessions/{id}", get(agent::sessions_get).delete(agent::sessions_delete))
+        .route("/api/agent/sessions/{id}/messages", post(agent::sessions_post_message))
+        .route("/api/agent/proposals", get(agent::proposals_list))
+        .route("/api/agent/proposals/{id}/approve", post(agent::proposals_approve))
+        .route("/api/agent/proposals/{id}/reject", post(agent::proposals_reject))
+        .route("/api/agent/signals", get(agent::signals_list))
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), auth::require_auth));
     public
         .merge(protected)

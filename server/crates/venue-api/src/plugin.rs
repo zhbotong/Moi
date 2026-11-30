@@ -73,6 +73,7 @@ pub enum ParamFieldKind {
     Address,
     String,
     Integer,
+    Number,
     Scope,
 }
 

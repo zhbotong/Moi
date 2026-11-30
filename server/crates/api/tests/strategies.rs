@@ -129,15 +129,15 @@ async fn strategy_crud_schema_copy_and_delete() {
 }
 
 #[tokio::test]
-async fn exchange_fees_are_configurable_in_the_template() {
+async fn exchange_fees_are_hidden_from_strategy_schema_but_backward_compatible() {
     let e = env_with(false).await;
-    // 参数表只列出 6 个吃单费率，都标为需要重启。
+    // 手续费已迁入账户管理：策略参数分组不再暴露 fees，但旧字段仍保留（hidden=true）以兼容旧模板与历史回滚。
     let (_, schema) = e.get("/api/strategies/schema").await;
-    assert!(schema["groups"].as_array().unwrap().iter().any(|g| g["id"] == "fees" && g["label"] == "手续费"), "{schema}");
+    assert!(!schema["groups"].as_array().unwrap().iter().any(|g| g["id"] == "fees"), "{schema}");
     let fees: Vec<_> = schema["fields"].as_array().unwrap().iter().filter(|x| x["group"] == "fees").collect();
     assert_eq!(fees.len(), 6);
     assert!(fees.iter().all(|x| x["path"].as_str().is_some_and(|p| p.ends_with("_taker_bp"))
-        && x["hot"] == json!(false) && x["unit"] == "bp" && x["int"] == json!(false)));
+        && x["hot"] == json!(false) && x["hidden"] == json!(true) && x["unit"] == "bp" && x["int"] == json!(false)));
     let main_taker = fees.iter().find(|x| x["path"] == "strategy.fees.hl_main_taker_bp").unwrap();
     assert_eq!((main_taker["default"].clone(), main_taker["label"].clone()), (json!(4.5), json!("Hyperliquid 主 dex · taker")));
 
@@ -206,8 +206,8 @@ async fn params_preview_apply_conflict_and_rollback() {
     let (s, bad) = e.post(&url("preview"), json!({"patch": {"strategy": {"u_usd": 99999.0, "nope": 1}}})).await;
     assert_eq!((s, err_code(&bad)), (StatusCode::UNPROCESSABLE_ENTITY, "invalid_params"));
     assert!(bad["error"]["details"]["errors"][0].as_str().unwrap().contains("未知参数"), "{bad}");
-    // 风控限额不能在模板里改
-    let (s, risk) = e.post(&url("preview"), json!({"patch": {"trade": {"risk": {"max_pair_notional_usd": 100.0}}}})).await;
+    // 全局硬风控限额不能在模板里改
+    let (s, risk) = e.post(&url("preview"), json!({"patch": {"trade": {"risk": {"max_total_notional_usd": 1000.0}}}})).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(risk["error"]["message"].as_str().unwrap().contains("全局风控"), "{risk}");
 
@@ -332,4 +332,39 @@ async fn signals_with_runtime_start_and_stop_with_the_watch_list() {
     assert_eq!(e.get(&format!("/api/strategies/{id}/signals")).await.1["state"], json!("idle"));
     // 删除模板
     assert_eq!(e.delete(&format!("/api/strategies/{id}")).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn strategy_kinds_and_directional_template_lifecycle() {
+    let e = env_with(false).await;
+    let (s, kinds) = e.get("/api/strategy-kinds").await;
+    assert_eq!(s, StatusCode::OK, "{kinds}");
+    let arr = kinds.as_array().unwrap();
+    assert!(arr.iter().any(|k| k["kind"] == "spread_arb" && k["implemented"] == true));
+    assert!(arr.iter().any(|k| k["kind"] == "directional" && k["implemented"] == true && k["target_kind"] == "single_market"));
+    assert!(arr.iter().any(|k| k["kind"] == "market_making" && k["required_capabilities"]["requires_post_only"] == true));
+
+    // 未开放实现的策略类型禁止创建
+    let (s, bad) = e.post("/api/strategies", json!({"name": "做市试水", "kind": "market_making"})).await;
+    assert_eq!((s, err_code(&bad)), (StatusCode::UNPROCESSABLE_ENTITY, "strategy_kind_unimplemented"));
+
+    // 创建单所方向性策略模板，支持预览、应用、回滚
+    let (s, created) = e.post("/api/strategies", json!({"name": "BTC 均值回归", "kind": "directional", "note": "单腿试点"})).await;
+    assert_eq!(s, StatusCode::OK, "{created}");
+    assert_eq!(created["kind"], json!("directional"));
+    let id = created["id"].as_i64().unwrap();
+
+    let (s, pv) = e.post(&format!("/api/strategies/{id}/params/preview"), json!({"patch": {"signal": {"entry_z": 2.5}, "exit": {"stop_loss_bp": 30.0}}})).await;
+    assert_eq!(s, StatusCode::OK, "{pv}");
+    assert_eq!(pv["changes"].as_array().unwrap().len(), 2);
+
+    let (s, ap) = e.post(&format!("/api/strategies/{id}/params/apply"), json!({"patch": {"signal": {"entry_z": 2.5}}, "expect_version": 1, "note": "调高阈值"})).await;
+    assert_eq!(s, StatusCode::OK, "{ap}");
+    assert_eq!(ap["strategy"]["version"], json!(2));
+    assert_eq!(ap["strategy"]["params"]["signal"]["entry_z"], json!(2.5));
+
+    let (s, rb) = e.post(&format!("/api/strategies/{id}/params/rollback"), json!({"expect_version": 2})).await;
+    assert_eq!(s, StatusCode::OK, "{rb}");
+    assert_eq!(rb["strategy"]["version"], json!(3));
+    assert_eq!(rb["strategy"]["params"]["signal"]["entry_z"], json!(2.0));
 }

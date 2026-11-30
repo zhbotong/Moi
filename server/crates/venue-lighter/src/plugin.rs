@@ -28,6 +28,12 @@ pub struct LtAccountParams {
     pub account_index: i64,
     pub l1_address: Option<String>,
     pub chain_id: Option<u32>,
+    /// 吃单手续费（bp，每笔每边；留空按默认档位）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taker_fee_bp: Option<f64>,
+    /// 挂单手续费（bp，负数=返佣；留空按默认档位）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maker_fee_bp: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -38,6 +44,10 @@ struct LtAccountParamsIn {
     l1_address: Option<String>,
     #[serde(default)]
     chain_id: Option<u32>,
+    #[serde(default)]
+    taker_fee_bp: Option<f64>,
+    #[serde(default)]
+    maker_fee_bp: Option<f64>,
 }
 
 pub fn lighter_networks() -> Vec<NetworkPreset> {
@@ -63,9 +73,18 @@ fn opt_trim(s: Option<String>) -> Option<String> {
     s.map(|x| x.trim().to_string()).filter(|x| !x.is_empty())
 }
 
+fn check_fee_bp(name: &str, v: Option<f64>) -> Result<Option<f64>, ValidationError> {
+    if let Some(x) = v {
+        if !x.is_finite() || !(-50.0..=100.0).contains(&x) {
+            return Err(ValidationError::new("invalid_fee", format!("{name} 必须在 -50 到 100 bp 之间")));
+        }
+    }
+    Ok(v)
+}
+
 fn parse_lt_params(v: &Value) -> Result<LtAccountParams, ValidationError> {
     let p: LtAccountParamsIn = serde_json::from_value(v.clone())
-        .map_err(|_| ValidationError::new("invalid_params", "Lighter 参数不正确（需要 account_index，可选 l1_address / chain_id）"))?;
+        .map_err(|_| ValidationError::new("invalid_params", "Lighter 参数不正确（需要 account_index，可选 l1_address / chain_id / 手续费）"))?;
     if p.account_index < 0 {
         return Err(ValidationError::new("invalid_account_index", "account_index 不能为负"));
     }
@@ -73,7 +92,9 @@ fn parse_lt_params(v: &Value) -> Result<LtAccountParams, ValidationError> {
         Some(a) => Some(normalize_eth_address(&a).ok_or_else(|| ValidationError::new("invalid_address", "L1 地址必须是 0x 开头的 40 位十六进制"))?),
         None => None,
     };
-    Ok(LtAccountParams { account_index: p.account_index, l1_address, chain_id: p.chain_id })
+    let taker_fee_bp = check_fee_bp("吃单手续费", p.taker_fee_bp)?;
+    let maker_fee_bp = check_fee_bp("挂单手续费", p.maker_fee_bp)?;
+    Ok(LtAccountParams { account_index: p.account_index, l1_address, chain_id: p.chain_id, taker_fee_bp, maker_fee_bp })
 }
 
 fn validate_lt_secrets(secrets: &BTreeMap<String, String>) -> Result<Vec<ValidatedSecret>, ValidationError> {
@@ -405,6 +426,22 @@ impl VenuePlugin for LighterPlugin {
                         required: false,
                         placeholder: "自定义网络必填".into(),
                         help: "预设网络可留空，自定义网络必填".into(),
+                    },
+                    ParamField {
+                        key: "taker_fee_bp".into(),
+                        label: "吃单手续费（bp）".into(),
+                        kind: ParamFieldKind::Number,
+                        required: false,
+                        placeholder: "留空默认：Standard 0 / Plus 1.5 / Premium 3.5".into(),
+                        help: "按该账户实际费率填写（每笔每边，单位 bp）；用于开平仓成本模型与手续费记账".into(),
+                    },
+                    ParamField {
+                        key: "maker_fee_bp".into(),
+                        label: "挂单手续费（bp）".into(),
+                        kind: ParamFieldKind::Number,
+                        required: false,
+                        placeholder: "留空默认 0".into(),
+                        help: "Maker 费率（负数表示返佣，单位 bp）".into(),
                     },
                 ],
                 readonly_params: vec![],

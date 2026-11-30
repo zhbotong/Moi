@@ -1,7 +1,49 @@
 use moi_execution::{ExecParams, GuardParams};
-use moi_risk::RiskLimits;
+use moi_risk::{DeltaNeutralLimits, GlobalRiskLimits};
 use moi_strategy::Engine;
 use serde::{Deserialize, Serialize};
+
+/// L3 价差套利专属的止损与边际衰减参数（归属策略模板，支持按模板独立配置与热更新）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpreadExitParams {
+    /// 止损：`S_stop = max(stop_floor_bp, stop_sigma_mult·σ_x)`
+    pub stop_floor_bp: f64,
+    pub stop_sigma_mult: f64,
+    pub stop_cooldown_ms: i64,
+    /// 止损防插针确认时长（毫秒）：亏损须持续达到止损线超过该时长才执行（单次 ≥ 2× 止损线时立即止损；0 = 立即）
+    pub stop_confirm_ms: i64,
+    /// 单笔亏损超过 `trade_loss_mult × S_stop` 即停用该品种
+    pub trade_loss_mult: f64,
+    pub edge_ewma_window: f64,
+    pub edge_degrade_below: f64,
+    pub edge_disable_below: f64,
+    pub edge_degrade_mult: f64,
+    pub edge_min_samples: u32,
+}
+
+impl Default for SpreadExitParams {
+    fn default() -> Self {
+        Self {
+            stop_floor_bp: 20.0,
+            stop_sigma_mult: 4.0,
+            stop_cooldown_ms: 15 * 60_000,
+            stop_confirm_ms: 2_500,
+            trade_loss_mult: 2.0,
+            edge_ewma_window: 50.0,
+            edge_degrade_below: 0.5,
+            edge_disable_below: 0.2,
+            edge_degrade_mult: 1.5,
+            edge_min_samples: 10,
+        }
+    }
+}
+
+impl SpreadExitParams {
+    pub fn s_stop(&self, sigma_x: f64) -> f64 {
+        self.stop_floor_bp.max(self.stop_sigma_mult * sigma_x)
+    }
+}
 
 /// Bot 自己的仓位配置；金额均为每个交易所一侧的美元名义额。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -79,7 +121,12 @@ pub struct TradeParams {
     pub latency_lighter_ms: i64,
     pub exec: ExecParams,
     pub guard: GuardParams,
-    pub risk: RiskLimits,
+    /// L2 策略类风控画像（Delta 中性 / 双腿套利专属，归属策略模板）
+    pub delta_neutral: DeltaNeutralLimits,
+    /// L3 价差套利止损与边际衰减参数（归属策略模板）
+    pub stop_edge: SpreadExitParams,
+    /// L1 全局硬风控限额（由运行时从全局风控同步注入，模板内不可改）
+    pub risk: GlobalRiskLimits,
 }
 
 impl Default for TradeParams {
@@ -108,7 +155,9 @@ impl Default for TradeParams {
             latency_lighter_ms: 50,
             exec: ExecParams::default(),
             guard: GuardParams::default(),
-            risk: RiskLimits::default(),
+            delta_neutral: DeltaNeutralLimits::default(),
+            stop_edge: SpreadExitParams::default(),
+            risk: GlobalRiskLimits::default(),
         }
     }
 }

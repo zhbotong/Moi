@@ -733,11 +733,33 @@ pub(crate) async fn start_live(st: &ApiState, remote: std::net::SocketAddr, bot:
 
     // 品种：顺序必须和运行时里引擎的下标一致（都是 bot_pairs 的顺序，含未启用的）
     let tier = parse_tier(&c.live.lt_tier).unwrap_or(LighterTier::Standard);
-    // 网关记账用的手续费来自模板里的费率表（所以改费率要重启 Bot 才生效）；模板解析不了就不能启动，不能悄悄换成默认值
-    let fees = serde_json::from_str::<ParamSet>(&c.strategy.params_json)
+    // 手续费跟随绑定账户配置（未在账户上填写时回退模板/默认值）
+    let mut fees = serde_json::from_str::<ParamSet>(&c.strategy.params_json)
         .map_err(|e| ApiError::unprocessable("bad_template", format!("模板的参数无法解析：{e}")))?
         .strategy
         .fees;
+    if let Some(t) = hl_p.taker_fee_bp {
+        fees.hl_main_taker_bp = t;
+        fees.hl_hip3_taker_bp = t;
+    }
+    if let Some(g) = hl_p.growth_taker_fee_bp {
+        fees.hl_growth_taker_bp = g;
+    }
+    if let Some(m) = hl_p.maker_fee_bp {
+        fees.hl_main_maker_bp = m;
+        fees.hl_hip3_maker_bp = m;
+        fees.hl_growth_maker_bp = m;
+    }
+    if let Some(t) = lt_p.taker_fee_bp {
+        fees.lt_standard_taker_bp = t;
+        fees.lt_plus_taker_bp = t;
+        fees.lt_premium_taker_bp = t;
+    }
+    if let Some(m) = lt_p.maker_fee_bp {
+        fees.lt_standard_maker_bp = m;
+        fees.lt_plus_maker_bp = m;
+        fees.lt_premium_maker_bp = m;
+    }
     let mut specs = Vec::new();
     for bp in &c.bot_pairs {
         let view = c.pairs.iter().find(|p| p.pair.id == bp.market_pair_id).ok_or_else(|| ApiError::conflict("pair_missing", format!("匹配对 {} 已不存在", bp.market_pair_id)))?;
@@ -783,6 +805,7 @@ pub(crate) async fn start_live(st: &ApiState, remote: std::net::SocketAddr, bot:
         health: built.health,
         clamps: vec![],
         restored_lots: None,
+        fees: Some(fees),
     };
     rt.start_bot_live(id, attach).await.map_err(crate::bots::bot_err)?;
     db(st, move |s| s.mark_live_since(id, now())).await?;

@@ -3,7 +3,7 @@ resolver = "2"
 members = [
   "bins/moid",
   "crates/core", "crates/venue-api", "crates/venue-hl", "crates/venue-lighter", "crates/accounts", "crates/store", "crates/catalog", "crates/api",
-  "crates/book", "crates/strategy", "crates/portfolio", "crates/risk", "crates/execution", "crates/trader", "crates/recorder", "crates/sim", "crates/live", "crates/runtime",
+  "crates/book", "crates/strategy-api", "crates/strategy", "crates/portfolio", "crates/risk", "crates/execution", "crates/trader", "crates/recorder", "crates/sim", "crates/live", "crates/runtime", "crates/agent",
 ]
 
 [workspace.package]
@@ -22,6 +22,7 @@ moi-store = { path = "crates/store" }
 moi-catalog = { path = "crates/catalog" }
 moi-api = { path = "crates/api" }
 moi-book = { path = "crates/book" }
+moi-strategy-api = { path = "crates/strategy-api" }
 moi-strategy = { path = "crates/strategy" }
 moi-portfolio = { path = "crates/portfolio" }
 moi-risk = { path = "crates/risk" }
@@ -31,6 +32,7 @@ moi-recorder = { path = "crates/recorder" }
 moi-sim = { path = "crates/sim" }
 moi-live = { path = "crates/live" }
 moi-runtime = { path = "crates/runtime" }
+moi-agent = { path = "crates/agent" }
 
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "sync", "net", "signal", "fs", "io-util"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }

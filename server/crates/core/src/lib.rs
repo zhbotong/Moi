@@ -190,6 +190,38 @@ impl SourceKey {
     }
 }
 
+/// 策略 / Bot 绑定的标的模式：跨所匹配对（双腿）或单个市场（单腿）。
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetKind {
+    MarketPair,
+    SingleMarket,
+}
+
+impl TargetKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TargetKind::MarketPair => "market_pair",
+            TargetKind::SingleMarket => "market",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "market_pair" => Some(TargetKind::MarketPair),
+            "market" | "single_market" => Some(TargetKind::SingleMarket),
+            _ => None,
+        }
+    }
+}
+
+/// 通用标的引用（数据库主键层面）。
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", content = "id", rename_all = "snake_case")]
+pub enum TargetRef {
+    MarketPair(i64),
+    Market(i64),
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Venue {

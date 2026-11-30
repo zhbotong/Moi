@@ -81,6 +81,8 @@ pub struct StrategyRow {
     pub id: i64,
     pub name: String,
     pub note: String,
+    /// 策略类型标识（如 `"spread_arb"`、`"directional"`、`"funding_arb"`、`"market_making"`）
+    pub kind: String,
     /// 完整的参数集（JSON）。接口层解析后再输出，不重复输出原始文本
     #[serde(skip_serializing)]
     pub params_json: String,
@@ -90,18 +92,19 @@ pub struct StrategyRow {
     pub updated_at: i64,
 }
 
-const STRATEGY_COLS: &str = "id, name, note, params_json, version, archived, created_at, updated_at";
+const STRATEGY_COLS: &str = "id, name, note, kind, params_json, version, archived, created_at, updated_at";
 
 fn strategy_of(r: &Row<'_>) -> rusqlite::Result<StrategyRow> {
     Ok(StrategyRow {
         id: r.get(0)?,
         name: r.get(1)?,
         note: r.get(2)?,
-        params_json: r.get(3)?,
-        version: r.get(4)?,
-        archived: r.get::<_, i64>(5)? != 0,
-        created_at: r.get(6)?,
-        updated_at: r.get(7)?,
+        kind: r.get(3)?,
+        params_json: r.get(4)?,
+        version: r.get(5)?,
+        archived: r.get::<_, i64>(6)? != 0,
+        created_at: r.get(7)?,
+        updated_at: r.get(8)?,
     })
 }
 
@@ -186,12 +189,27 @@ fn is_name_taken(e: &rusqlite::Error) -> bool {
 impl Store {
     // ------------------------------------------------------------ 模板
 
-    /// 新建模板（版本 1），并留下版本 1 的历史快照。`changes_json` 是创建原因的描述（复制自哪个模板等）。
+    /// 新建模板（默认 `spread_arb`，版本 1），并留下版本 1 的历史快照。
     pub fn create_strategy(&mut self, name: &str, note: &str, params_json: &str, actor: &str, history_note: &str, now_ms: i64) -> Result<StrategyRow> {
+        self.create_strategy_with_kind(name, note, "spread_arb", params_json, actor, history_note, now_ms)
+    }
+
+    /// 新建指定类型的策略模板（版本 1），并留下版本 1 的历史快照。
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_strategy_with_kind(
+        &mut self,
+        name: &str,
+        note: &str,
+        kind: &str,
+        params_json: &str,
+        actor: &str,
+        history_note: &str,
+        now_ms: i64,
+    ) -> Result<StrategyRow> {
         let tx = self.conn.transaction()?;
         let ins = tx.execute(
-            "INSERT INTO strategies (name, note, params_json, version, archived, created_at, updated_at) VALUES (?1, ?2, ?3, 1, 0, ?4, ?4)",
-            params![name, note, params_json, now_ms],
+            "INSERT INTO strategies (name, note, kind, params_json, version, archived, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 1, 0, ?5, ?5)",
+            params![name, note, kind, params_json, now_ms],
         );
         match ins {
             Ok(_) => {}

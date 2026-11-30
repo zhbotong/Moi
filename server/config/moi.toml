@@ -73,3 +73,11 @@ live_auto_resume_secs = 30
 # [alerts.telegram]
 # bot_token = "123456789:AAxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 # chat_id = "-1001234567890"
+
+# ───────── Agent 控制面与定时巡检 ─────────
+# 模型 Provider（OpenAI / Anthropic / Gemini / Ollama）与 API Key 均在后台「Agent 中心」程序内配置并通过密钥库加密存储。
+[agent]
+# 是否开启后台定时巡检（Patrol）：按周期检查新告警与 Bot 健康并生成归因会话（绝不自动执行实盘操作）
+patrol_enabled = false
+patrol_interval_minutes = 30
+max_steps = 8

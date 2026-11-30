@@ -1,21 +1,20 @@
-//! moi-portfolio：lot、持仓账本、PnL（收敛 / 手续费 / 资金费）、冷却。
+//! moi-portfolio：底层通用持仓账本（`PositionLedger`）与各策略业务视图
+//! （价差套利 `Portfolio`/`Lot`、单所方向性 `DirectionalBook`、做市库存 `InventoryBook`）。
 //!
 //! 持仓以交易所持仓流为真相（`set_position`）；成交只是即时的估计（`apply_fill`），随后被持仓流校正。
+
+pub mod directional;
+pub mod inventory;
+pub mod ledger;
+
+pub use directional::{ClosedDirectionalTrade, DirectionalBook, DirectionalPos};
+pub use inventory::{InventoryBook, InventoryPos};
+pub use ledger::PositionLedger;
 
 use moi_core::trade::{Dir, LaneId, PositionUpdate, Side};
 use moi_core::{bp_ln, Px, Qty, Venue};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-
-/// 持仓账本的一项：以交易所持仓流（带状态时间戳）为真相，成交只是在两次快照之间的增量估计。
-#[derive(Default, Clone, Debug)]
-struct PosState {
-    size: i64,
-    /// 最近一次持仓快照对应的交易所状态时间
-    truth_ts: i64,
-    /// 快照之后已累计的成交增量（时间, 带符号数量），用于快照到达时重放
-    recent: VecDeque<(i64, i64)>,
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Lot {
@@ -93,7 +92,7 @@ pub struct Portfolio {
     lots: BTreeMap<u64, Lot>,
     next_lot: u64,
     closed: VecDeque<ClosedLot>,
-    pos: HashMap<(LaneId, Venue, u16), PosState>,
+    ledger: PositionLedger,
     /// 止损后的冷却：(品种, 方向) → 截止时间
     cooldown: HashMap<(u16, Dir), i64>,
     pub realized_usd_today: f64,
@@ -308,51 +307,35 @@ impl Portfolio {
         self.cooldown.get(&(pair, dir)).map_or(false, |t| now_ms < *t)
     }
 
-    // ---------------------------------------------------------------- 持仓账本
+    // ---------------------------------------------------------------- 持仓账本（委托给通用 PositionLedger）
+
+    pub fn ledger(&self) -> &PositionLedger {
+        &self.ledger
+    }
 
     /// 成交的即时估计。`ts_ms` 是成交在交易所发生的时间：早于（或等于）最近一次持仓快照的成交已经包含在快照里，
     /// 不能再叠加——否则回报迟到（例如对账补回）时会把同一笔成交算两次。
     pub fn apply_fill(&mut self, lane: LaneId, venue: Venue, pair: u16, side: Side, qty: Qty, ts_ms: i64) {
-        if !self.estimate_from_fills {
-            return;
-        }
-        let st = self.pos.entry((lane, venue, pair)).or_default();
-        if ts_ms <= st.truth_ts {
-            return;
-        }
-        let d = side.sign() * qty.0;
-        st.size += d;
-        st.recent.push_back((ts_ms, d));
-        while st.recent.len() > 256 || st.recent.front().map_or(false, |(t, _)| ts_ms - *t > 120_000) {
-            st.recent.pop_front();
-        }
+        self.ledger.estimate_from_fills = self.estimate_from_fills;
+        self.ledger.apply_fill(lane, venue.id(), pair, side, qty, ts_ms);
     }
     /// 交易所持仓流（真相）：覆盖估计，并把快照时刻之后已发生的成交重新叠上去
     pub fn set_position(&mut self, u: &PositionUpdate) {
-        let st = self.pos.entry((u.lane, u.venue, u.pair)).or_default();
-        if u.ts_ms < st.truth_ts {
-            return; // 乱序到达的旧快照
-        }
-        st.truth_ts = u.ts_ms;
-        st.recent.retain(|(t, _)| *t > u.ts_ms);
-        st.size = u.size.0 + st.recent.iter().map(|(_, d)| *d).sum::<i64>();
+        self.ledger.set_position(u.lane, u.venue.id(), u.pair, u.size, u.ts_ms);
     }
     /// 是否收到过这个持仓的交易所快照（没收到之前不能据此判断“已平”）
     pub fn has_truth(&self, lane: LaneId, venue: Venue, pair: u16) -> bool {
-        self.pos.get(&(lane, venue, pair)).map_or(false, |s| s.truth_ts > 0)
+        self.ledger.has_truth(lane, &venue.id(), pair)
     }
     pub fn pos(&self, lane: LaneId, venue: Venue, pair: u16) -> Qty {
-        Qty(self.pos.get(&(lane, venue, pair)).map_or(0, |s| s.size))
+        self.ledger.pos(lane, &venue.id(), pair)
     }
     /// 净敞口 = posA + posB（带符号的基础币数量）
     pub fn net(&self, lane: LaneId, pair: u16) -> Qty {
         Qty(self.pos(lane, Venue::Hyperliquid, pair).0 + self.pos(lane, Venue::Lighter, pair).0)
     }
     pub fn tracked(&self) -> Vec<(LaneId, u16)> {
-        let mut v: Vec<(LaneId, u16)> = self.pos.keys().map(|(l, _, p)| (*l, *p)).collect();
-        v.sort();
-        v.dedup();
-        v
+        self.ledger.tracked_targets()
     }
 
     // ---------------------------------------------------------------- 汇总

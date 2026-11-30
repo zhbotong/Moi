@@ -6,12 +6,14 @@
 //!   `hint` 只是给人看的脱敏提示，不能还原密钥。
 
 use moi_accounts::vault::{secret_aad, MasterKey, Sealed, VaultError, VaultHeader};
+mod agent;
 mod backtests;
 mod bots;
 mod catalog;
 mod live;
 mod strategy;
 mod users;
+pub use agent::*;
 pub use backtests::*;
 pub use bots::*;
 pub use catalog::*;
@@ -114,6 +116,9 @@ const MIGRATIONS: &[&str] = &[
     live::SCHEMA_V12,
     bots::SCHEMA_V13,
     bots::SCHEMA_V14,
+    bots::SCHEMA_V15,
+    bots::SCHEMA_V16,
+    agent::SCHEMA_V17,
 ];
 
 pub struct Store {
@@ -258,6 +263,17 @@ impl Store {
         let res = (|| -> Result<()> {
             for (i, sql) in MIGRATIONS.iter().enumerate().skip(cur) {
                 let tx = self.conn.transaction()?;
+                // 迁移 v16（下标 15）：历史 v8 曾给 strategies 加过 kind 列，线上库可能已存在；缺列时再补列
+                if i == 15 {
+                    let has_kind: bool = {
+                        let mut st = tx.prepare("PRAGMA table_info(strategies)")?;
+                        let cols = st.query_map([], |r| r.get::<_, String>(1))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                        cols.iter().any(|c| c == "kind")
+                    };
+                    if !has_kind {
+                        tx.execute_batch("ALTER TABLE strategies ADD COLUMN kind TEXT NOT NULL DEFAULT 'spread_arb';")?;
+                    }
+                }
                 tx.execute_batch(sql)?;
                 tx.pragma_update(None, "user_version", (i + 1) as i64)?;
                 tx.commit()?;
@@ -659,7 +675,10 @@ mod tests {
             let path = dir.path().join("old.db");
             {
                 let c = Connection::open(&path).unwrap();
-                for sql in &MIGRATIONS[..old] {
+                for (idx, sql) in MIGRATIONS[..old].iter().enumerate() {
+                    if idx == 15 {
+                        let _ = c.execute_batch("ALTER TABLE strategies ADD COLUMN kind TEXT NOT NULL DEFAULT 'spread_arb';");
+                    }
                     c.execute_batch(sql).unwrap();
                 }
                 c.pragma_update(None, "user_version", old as i64).unwrap();
@@ -677,6 +696,81 @@ mod tests {
             drop(s);
             drop(Store::open(&path).unwrap());
         }
+    }
+
+    #[test]
+    fn v15_migrates_spread_risk_fields_from_global_risk_into_existing_templates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v14.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            for sql in &MIGRATIONS[..14] {
+                c.execute_batch(sql).unwrap();
+            }
+            c.pragma_update(None, "user_version", 14i64).unwrap();
+            c.execute(
+                "INSERT INTO risk_settings (id, limits_json, version, kill_level, updated_at) VALUES (1, ?, 3, 0, 100)",
+                [r#"{"max_pair_notional_usd":3333.0,"max_total_notional_usd":15000.0,"max_net_delta_usd":180.0,"max_net_delta_frac":0.03,"max_leg_leverage":4.0,"margin_warn":0.45,"margin_no_open":0.55,"margin_reduce":0.7,"daily_loss_frac":0.02,"stop_floor_bp":28.0,"stop_sigma_mult":5.0,"stop_cooldown_ms":600000,"stop_confirm_ms":1500,"trade_loss_mult":2.5,"edge_ewma_window":40.0,"edge_degrade_below":0.4,"edge_disable_below":0.15,"edge_degrade_mult":1.8,"edge_min_samples":8}"#],
+            ).unwrap();
+            c.execute(
+                "INSERT INTO strategies (name, note, params_json, version, archived, created_at, updated_at) VALUES ('old_tpl', '', ?, 1, 0, 100, 100)",
+                [r#"{"strategy":{"u_usd":500.0},"trade":{"p0_bp":8.0}}"#],
+            ).unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        let st = s.list_strategies(true).unwrap();
+        let p: serde_json::Value = serde_json::from_str(&st[0].params_json).unwrap();
+        assert_eq!(p["trade"]["delta_neutral"]["max_pair_notional_usd"], serde_json::json!(3333.0));
+        assert_eq!(p["trade"]["delta_neutral"]["max_net_delta_usd"], serde_json::json!(180.0));
+        assert_eq!(p["trade"]["stop_edge"]["stop_floor_bp"], serde_json::json!(28.0));
+        assert_eq!(p["trade"]["stop_edge"]["edge_min_samples"], serde_json::json!(8));
+        let rs = s.get_risk_settings().unwrap().unwrap();
+        let rj: serde_json::Value = serde_json::from_str(&rs.limits_json).unwrap();
+        assert_eq!(rj["max_total_notional_usd"], serde_json::json!(15000.0));
+        assert!(rj.get("max_pair_notional_usd").is_none());
+        assert!(rj.get("stop_floor_bp").is_none());
+    }
+
+    #[test]
+    fn v16_supports_strategy_kind_bot_targets_and_bot_state() {
+        let mut s = Store::open_memory().unwrap();
+        let st = s.create_strategy_with_kind("dir_1", "方向性", "directional", "{}", "admin", "init", 100).unwrap();
+        assert_eq!(st.kind, "directional");
+        let bot = s
+            .create_bot(
+                &NewBot {
+                    name: "dir_bot".into(),
+                    note: "".into(),
+                    strategy_id: st.id,
+                    mode: "paper".into(),
+                    algo: "e1".into(),
+                    first_leg: "leg_a".into(),
+                    paper_cfg_json: "{}".into(),
+                    sizing_json: "".into(),
+                },
+                &[],
+                100,
+            )
+            .unwrap();
+        s.set_bot_targets(
+            bot.id,
+            &[BotTargetInput {
+                target_type: "market".into(),
+                target_id: 42,
+                session_kind: "24x7".into(),
+                enabled: true,
+                overrides_json: "{}".into(),
+            }],
+        )
+        .unwrap();
+        let targets = s.list_bot_targets(bot.id).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!((targets[0].target_type.as_str(), targets[0].target_id), ("market", 42));
+        s.save_bot_state(bot.id, "directional", 200, r#"{"positions":[]}"#).unwrap();
+        let state = s.load_bot_state(bot.id).unwrap().unwrap();
+        assert_eq!((state.strategy_kind.as_str(), state.ts), ("directional", 200));
+        s.clear_bot_state(bot.id).unwrap();
+        assert!(s.load_bot_state(bot.id).unwrap().is_none());
     }
 
     #[test]

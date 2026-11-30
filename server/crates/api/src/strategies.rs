@@ -128,12 +128,21 @@ pub async fn get_one(State(st): State<ApiState>, Path(id): Path<i64>) -> ApiResu
     Ok(Json(load_out(&st, id).await?))
 }
 
+/// 已注册的全部策略类型及其参数 schema、标的模式、风控画像与交易所能力要求。
+pub async fn kinds() -> Json<Value> {
+    let list = moi_trader::default_strategy_registry().list();
+    Json(serde_json::to_value(list).unwrap_or_else(|_| json!([])))
+}
+
 #[derive(Deserialize)]
 pub struct CreateReq {
     name: String,
     #[serde(default)]
     note: String,
-    /// 从哪个模板复制参数；不给就用起步默认值
+    /// 策略类型（默认 `"spread_arb"`；复制已有模板时自动沿用源模板类型）
+    #[serde(default)]
+    kind: Option<String>,
+    /// 从哪个模板复制参数；不给就用该策略类型的起步默认值
     #[serde(default)]
     copy_from: Option<i64>,
 }
@@ -141,17 +150,29 @@ pub struct CreateReq {
 pub async fn create(State(st): State<ApiState>, ConnectInfo(remote): Remote, ApiJson(req): ApiJson<CreateReq>) -> ApiResult<Json<StrategyOut>> {
     let name = model::check_label(&req.name)?;
     let note = model::check_notes(&req.note)?;
-    let (params_json, why) = match req.copy_from {
+    let reg = moi_trader::default_strategy_registry();
+    let (kind, params_json, why) = match req.copy_from {
         Some(src) => {
             let row = load_strategy(&st, src).await?;
-            (row.params_json.clone(), format!("复制自「{}」v{}", row.name, row.version))
+            (row.kind.clone(), row.params_json.clone(), format!("复制自「{}」v{}", row.name, row.version))
         }
-        None => (serde_json::to_string(&ParamSet::template()).map_err(|_| ApiError::internal("序列化默认参数失败"))?, "创建（起步默认值）".to_string()),
+        None => {
+            let kind = req.kind.as_deref().unwrap_or("spread_arb").trim().to_string();
+            let Some(desc) = reg.get(&kind) else {
+                return Err(ApiError::unprocessable("invalid_strategy_kind", format!("未知策略类型：{kind}")));
+            };
+            if !desc.implemented {
+                return Err(ApiError::unprocessable("strategy_kind_unimplemented", format!("策略类型「{}」尚未开放创建", desc.name)));
+            }
+            let json_str = serde_json::to_string(&desc.default_params).map_err(|_| ApiError::internal("序列化默认参数失败"))?;
+            (kind, json_str, "创建（起步默认值）".to_string())
+        }
     };
     let who = actor(remote);
     let n2 = name.clone();
-    let row = db(&st, move |s| s.create_strategy(&n2, &note, &params_json, &who, &why, now())).await?;
-    audit(&st, remote, "strategy.create", &name, &format!("id={}", row.id)).await;
+    let k2 = kind.clone();
+    let row = db(&st, move |s| s.create_strategy_with_kind(&n2, &note, &k2, &params_json, &who, &why, now())).await?;
+    audit(&st, remote, "strategy.create", &name, &format!("id={} kind={kind}", row.id)).await;
     Ok(Json(load_out(&st, row.id).await?))
 }
 
@@ -196,12 +217,12 @@ pub async fn schema() -> Json<Value> {
         "fields": hotparams::schema(),
         "groups": [
             {"id": "signal", "label": "信号与成本"},
-            {"id": "fees", "label": "手续费"},
             {"id": "estimator", "label": "估计器"},
             {"id": "gates", "label": "行情与准入"},
-            {"id": "exit", "label": "平仓"},
+            {"id": "exit", "label": "平仓与止损"},
             {"id": "exec", "label": "执行"},
             {"id": "guard", "label": "对冲守护"},
+            {"id": "policy", "label": "策略风控"},
         ],
     }))
 }
@@ -218,9 +239,100 @@ fn invalid_params(errors: Vec<String>) -> ApiError {
     ApiError::unprocessable("invalid_params", first).with_details(json!({ "errors": errors }))
 }
 
+fn preview_generic_params(kind: &str, cur: &Value, patch: &Value) -> Result<(Value, Vec<Change>, Vec<String>), Vec<String>> {
+    let reg = moi_trader::default_strategy_registry();
+    let Some(desc) = reg.get(kind) else {
+        return Err(vec![format!("未知策略类型：{kind}")]);
+    };
+    fn flatten_obj(prefix: &str, v: &Value, out: &mut std::collections::BTreeMap<String, Value>) {
+        if let Value::Object(m) = v {
+            for (k, x) in m {
+                let p = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+                flatten_obj(&p, x, out);
+            }
+        } else if !prefix.is_empty() {
+            out.insert(prefix.to_string(), v.clone());
+        }
+    }
+    fn merge_json(dst: &mut Value, src: &Value) {
+        match (dst, src) {
+            (Value::Object(d), Value::Object(s)) => {
+                for (k, v) in s {
+                    match d.get_mut(k) {
+                        Some(slot) => merge_json(slot, v),
+                        None => {
+                            d.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+            (slot, s) => *slot = s.clone(),
+        }
+    }
+    let mut patch_flat = std::collections::BTreeMap::new();
+    flatten_obj("", patch, &mut patch_flat);
+    let mut cur_flat = std::collections::BTreeMap::new();
+    flatten_obj("", cur, &mut cur_flat);
+
+    let mut errors = Vec::new();
+    let mut changes = Vec::new();
+    let mut needs_restart = Vec::new();
+    for (path, nv) in &patch_flat {
+        let Some(meta) = desc.param_fields.iter().find(|f| f.path == *path) else {
+            errors.push(format!("未知参数：`{path}`"));
+            continue;
+        };
+        if let Some(choices) = &meta.choices {
+            if !nv.as_str().is_some_and(|s| choices.iter().any(|c| c == s)) {
+                errors.push(format!("`{path}` 只能是 {}", choices.join(" / ")));
+                continue;
+            }
+        } else {
+            match nv.as_f64() {
+                Some(x) if x.is_finite() && x >= meta.min && x <= meta.max => {
+                    if meta.int && x.fract() != 0.0 {
+                        errors.push(format!("`{path}` 必须是整数"));
+                        continue;
+                    }
+                }
+                Some(x) => {
+                    errors.push(format!("`{path}`（{}）= {x} 超出允许范围 [{}, {}]", meta.label, meta.min, meta.max));
+                    continue;
+                }
+                None => {
+                    errors.push(format!("`{path}` 必须是数字"));
+                    continue;
+                }
+            }
+        }
+        let ov = cur_flat.get(path).cloned().unwrap_or(Value::Null);
+        let same = match (ov.as_f64(), nv.as_f64()) {
+            (Some(a), Some(b)) => a == b,
+            _ => ov == *nv,
+        };
+        if !same {
+            if !meta.hot {
+                needs_restart.push(path.clone());
+            }
+            changes.push(Change { path: path.clone(), old: ov, new: nv.clone() });
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let mut merged = cur.clone();
+    merge_json(&mut merged, patch);
+    Ok((merged, changes, needs_restart))
+}
+
 /// 预览：合并、校验、列出变更与需重启项；什么都不写
 pub async fn params_preview(State(st): State<ApiState>, Path(id): Path<i64>, ApiJson(req): ApiJson<PreviewReq>) -> ApiResult<Json<Value>> {
     let row = load_strategy(&st, id).await?;
+    if row.kind != "spread_arb" {
+        let cur: Value = serde_json::from_str(&row.params_json).map_err(|_| ApiError::internal("策略模板的参数数据已损坏"))?;
+        let (_, changes, needs_restart) = preview_generic_params(&row.kind, &cur, &req.patch).map_err(invalid_params)?;
+        return Ok(Json(json!({ "version": row.version, "changes": changes, "needs_restart": needs_restart })));
+    }
     let cur = parse_params(&row)?;
     let p = hotparams::preview(&cur, &req.patch, Scope::Template).map_err(invalid_params)?;
     Ok(Json(json!({ "version": row.version, "changes": p.changes, "needs_restart": p.needs_restart })))
@@ -243,6 +355,24 @@ async fn apply_patch(st: &ApiState, remote: SocketAddr, id: i64, patch: Value, e
     let row = load_strategy(st, id).await?;
     if row.version != expect_version {
         return Err(moi_store::StoreError::VersionConflict { current: row.version }.into());
+    }
+    if row.kind != "spread_arb" {
+        let cur: Value = serde_json::from_str(&row.params_json).map_err(|_| ApiError::internal("策略模板的参数数据已损坏"))?;
+        let (merged, changes, needs_restart) = preview_generic_params(&row.kind, &cur, &patch).map_err(invalid_params)?;
+        if changes.is_empty() {
+            return Err(ApiError::unprocessable("no_changes", "没有任何变更"));
+        }
+        crate::live::require_live_confirm(st, Some(id), confirm_live).await?;
+        let params_json = serde_json::to_string(&merged).map_err(|_| ApiError::internal("序列化参数失败"))?;
+        let changes_json = serde_json::to_string(&changes).map_err(|_| ApiError::internal("序列化变更失败"))?;
+        let who = actor(remote);
+        let updated = db(st, move |s| s.apply_strategy_params(id, expect_version, &params_json, &changes_json, &who, &note, now())).await?;
+        if let Some(rt) = &st.runtime {
+            rt.on_raw_params_applied(id, updated.version, merged.clone());
+        }
+        audit(st, remote, "strategy.params", &updated.name, &format!("v{} {}项变更", updated.version, changes.len())).await;
+        let out = load_out(st, id).await?;
+        return Ok(Json(json!({ "strategy": out, "changes": changes, "needs_restart": needs_restart })));
     }
     let cur = parse_params(&row)?;
     let p = hotparams::preview(&cur, &patch, Scope::Template).map_err(invalid_params)?;
@@ -274,9 +404,13 @@ pub struct RollbackReq {
     confirm_live: bool,
 }
 
-fn active_history_changes(raw: &str) -> Vec<Change> {
+fn active_history_changes(kind: &str, raw: &str) -> Vec<Change> {
     let mut changes: Vec<Change> = serde_json::from_str(raw).unwrap_or_default();
-    changes.retain(|change| hotparams::meta_of(&change.path).is_some());
+    if kind == "spread_arb" {
+        changes.retain(|change| hotparams::meta_of(&change.path).is_some());
+    } else if let Some(desc) = moi_trader::default_strategy_registry().get(kind) {
+        changes.retain(|change| desc.param_fields.iter().any(|f| f.path == change.path));
+    }
     changes
 }
 
@@ -288,7 +422,7 @@ pub async fn params_rollback(State(st): State<ApiState>, ConnectInfo(remote): Re
     }
     let version = row.version;
     let last = db(&st, move |s| s.strategy_history_at(id, version)).await?.ok_or_else(|| ApiError::unprocessable("no_rollback", "没有可回滚的变更"))?;
-    let changes = active_history_changes(&last.changes_json);
+    let changes = active_history_changes(&row.kind, &last.changes_json);
     if changes.is_empty() {
         return Err(ApiError::unprocessable("no_rollback", "这个版本没有可回滚的变更"));
     }
@@ -312,12 +446,12 @@ pub struct HistoryQuery {
 }
 
 pub async fn history(State(st): State<ApiState>, Path(id): Path<i64>, Query(q): Query<HistoryQuery>) -> ApiResult<Json<Vec<HistoryOut>>> {
-    load_strategy(&st, id).await?;
+    let row = load_strategy(&st, id).await?;
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     let rows: Vec<HistoryRow> = db(&st, move |s| s.strategy_history(id, limit)).await?;
     Ok(Json(
         rows.into_iter()
-            .map(|r| HistoryOut { version: r.version, ts: r.ts, actor: r.actor, note: r.note, changes: active_history_changes(&r.changes_json) })
+            .map(|r| HistoryOut { version: r.version, ts: r.ts, actor: r.actor, note: r.note, changes: active_history_changes(&row.kind, &r.changes_json) })
             .collect(),
     ))
 }

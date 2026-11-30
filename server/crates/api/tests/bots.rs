@@ -308,37 +308,37 @@ async fn global_risk_limits_versions_kill_and_pair_disable() {
     assert_eq!(s, StatusCode::OK, "{r}");
     // 风控运行时要先 init（moid 启动时做）；这里用第一次 apply 之前的读取验证：没有初始化时版本是 0 → 先 apply 会 409
     let v0 = r["version"].as_i64().unwrap();
-    assert!(r["fields"].as_array().unwrap().iter().all(|f| f["group"] == "risk"), "风控页只显示限额类参数");
-    assert_eq!(r["limits"]["max_pair_notional_usd"], json!(5000.0));
+    assert!(r["fields"].as_array().unwrap().iter().all(|f| f["group"] == "risk"), "风控页只显示全局硬风控参数");
+    assert_eq!(r["limits"]["max_total_notional_usd"], json!(20000.0));
     let url = |p: &str| format!("/api/risk/{p}");
 
     // 预览：列出变更；模板范围的参数在这里被拒
-    let (s, pv) = e.post(&url("preview"), json!({"patch": {"trade": {"risk": {"max_pair_notional_usd": 1000.0, "max_net_delta_usd": 200.0}}}})).await;
+    let (s, pv) = e.post(&url("preview"), json!({"patch": {"trade": {"risk": {"max_total_notional_usd": 10000.0, "daily_loss_frac": 0.02}}}})).await;
     assert_eq!(s, StatusCode::OK, "{pv}");
     assert_eq!(pv["changes"].as_array().unwrap().len(), 2);
     let (s, bad) = e.post(&url("preview"), json!({"patch": {"strategy": {"u_usd": 300.0}}})).await;
     assert_eq!((s, err_code(&bad)), (StatusCode::UNPROCESSABLE_ENTITY, "invalid_params"));
     assert!(bad["error"]["message"].as_str().unwrap().contains("策略管理"), "{bad}");
     // 跨字段约束
-    let (_, bad) = e.post(&url("preview"), json!({"patch": {"trade": {"risk": {"max_pair_notional_usd": 30000.0}}}})).await;
-    assert!(bad["error"]["details"]["errors"][0].as_str().unwrap().contains("总名义额"), "{bad}");
+    let (_, bad) = e.post(&url("preview"), json!({"patch": {"trade": {"risk": {"margin_warn": 0.8}}}})).await;
+    assert!(bad["error"]["details"]["errors"][0].as_str().unwrap().contains("保证金线"), "{bad}");
 
     // 应用：版本 +1；过期版本 409；没有变更 422
-    let (s, ap) = e.post(&url("apply"), json!({"patch": {"trade": {"risk": {"max_pair_notional_usd": 1000.0}}}, "expect_version": v0, "note": "收紧"})).await;
+    let (s, ap) = e.post(&url("apply"), json!({"patch": {"trade": {"risk": {"max_total_notional_usd": 10000.0}}}, "expect_version": v0, "note": "收紧"})).await;
     assert_eq!(s, StatusCode::OK, "{ap}");
-    assert_eq!((ap["risk"]["version"].clone(), ap["risk"]["limits"]["max_pair_notional_usd"].clone()), (json!(v0 + 1), json!(1000.0)));
-    let (s, c) = e.post(&url("apply"), json!({"patch": {"trade": {"risk": {"max_pair_notional_usd": 900.0}}}, "expect_version": v0})).await;
+    assert_eq!((ap["risk"]["version"].clone(), ap["risk"]["limits"]["max_total_notional_usd"].clone()), (json!(v0 + 1), json!(10000.0)));
+    let (s, c) = e.post(&url("apply"), json!({"patch": {"trade": {"risk": {"max_total_notional_usd": 9000.0}}}, "expect_version": v0})).await;
     assert_eq!((s, err_code(&c), c["error"]["details"]["current_version"].clone()), (StatusCode::CONFLICT, "version_conflict", json!(v0 + 1)));
-    assert_eq!(err_code(&e.post(&url("apply"), json!({"patch": {"trade": {"risk": {"max_pair_notional_usd": 1000.0}}}, "expect_version": v0 + 1})).await.1), "no_changes");
-    // 回滚：限额回到 5000，作为新版本
+    assert_eq!(err_code(&e.post(&url("apply"), json!({"patch": {"trade": {"risk": {"max_total_notional_usd": 10000.0}}}, "expect_version": v0 + 1})).await.1), "no_changes");
+    // 回滚：限额回到 20000，作为新版本
     let (s, rb) = e.post(&url("rollback"), json!({"expect_version": v0 + 1})).await;
     assert_eq!(s, StatusCode::OK, "{rb}");
-    assert_eq!((rb["risk"]["version"].clone(), rb["risk"]["limits"]["max_pair_notional_usd"].clone()), (json!(v0 + 2), json!(5000.0)));
+    assert_eq!((rb["risk"]["version"].clone(), rb["risk"]["limits"]["max_total_notional_usd"].clone()), (json!(v0 + 2), json!(20000.0)));
     // 历史
     let (_, h) = e.get(&url("history")).await;
     assert_eq!(h[0]["version"], json!(v0 + 2));
     assert!(h[0]["note"].as_str().unwrap().contains("回滚"), "{h}");
-    assert_eq!(h[1]["changes"][0]["path"], json!("trade.risk.max_pair_notional_usd"));
+    assert_eq!(h[1]["changes"][0]["path"], json!("trade.risk.max_total_notional_usd"));
 
     // kill：没有确认步骤，立刻生效并落库；等级非法 400；解除
     assert_eq!(err_code(&e.post(&url("kill"), json!({"level": 7})).await.1), "invalid_level");
@@ -470,4 +470,45 @@ async fn bot_pair_overrides_roundtrip_and_validate_via_api() {
     })).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(err_code(&err), "invalid_overrides");
+}
+
+#[tokio::test]
+async fn directional_bot_creates_with_single_market_starts_resumes_and_stops() {
+    let e = env_with(true).await;
+    // 在目录里放一个单市场（Hyperliquid BTC）
+    let market_id = {
+        let mut s = e.store.lock();
+        let (src, _) = s.upsert_source(&NewSource { exchange: "hyperliquid".into(), network: "mainnet".into(), rest_url: "http://127.0.0.1:9".into(), dex: "".into(), label: "HL".into(), origin: "manual".into() }, 1).unwrap();
+        s.replace_markets(src, &[NewMarket { ext_id: "0".into(), symbol: "BTC".into(), base: "BTC".into(), status: "active".into(), size_decimals: 3, price_decimals: Some(2), min_base: Some(0.001), min_quote: Some(10.0), max_leverage: Some(20.0), mark_px: Some(50000.0), index_px: None, funding_bp_h: None, open_interest: None, day_ntl_vlm: None, extra_json: "{}".into() }], 1).unwrap();
+        s.markets_of_sources(&[src]).unwrap()[0].id
+    };
+    let (s, strat) = e.post("/api/strategies", json!({"name": "BTC 方向性", "kind": "directional"})).await;
+    assert_eq!(s, StatusCode::OK, "{strat}");
+    let sid = strat["id"].as_i64().unwrap();
+
+    // 不选 targets 被拒
+    let (s, err) = e.post("/api/bots", json!({"name": "空标的", "strategy_id": sid, "targets": []})).await;
+    assert_eq!((s, err_code(&err)), (StatusCode::BAD_REQUEST, "no_targets"));
+
+    // 创建单市场方向性纸面 Bot
+    let (s, bot) = e.post("/api/bots", json!({"name": "BTC 均值回归 Bot", "strategy_id": sid, "targets": [{"market_id": market_id}]})).await;
+    assert_eq!(s, StatusCode::OK, "{bot}");
+    assert_eq!(bot["strategy_kind"], json!("directional"));
+    assert_eq!(bot["targets"].as_array().unwrap().len(), 1);
+    assert_eq!(bot["targets"][0]["symbol"], json!("BTC"));
+    let bid = bot["id"].as_i64().unwrap();
+
+    // 启动（默认暂停）→ 恢复 → 查快照 → 停止
+    let (s, _) = e.post(&format!("/api/bots/{bid}/start"), json!({})).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, snap) = e.get(&format!("/api/bots/{bid}/snapshot")).await;
+    assert_eq!(s, StatusCode::OK, "{snap}");
+    assert_eq!(snap["strategy_kind"], json!("directional"));
+    assert_eq!(snap["paused"], json!(true));
+
+    let (s, _) = e.post(&format!("/api/bots/{bid}/resume"), json!({})).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, stop) = e.post(&format!("/api/bots/{bid}/stop"), json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{stop}");
+    assert_eq!(stop["outcome"]["flat"], json!(true));
 }

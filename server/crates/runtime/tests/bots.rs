@@ -167,7 +167,6 @@ async fn the_total_notional_limit_counts_every_running_bot() {
     };
     // 全局总名义额上限 700：一个 500 美元的 lot 就占了大半，第二个 Bot 再开 500 会超
     let mut limits = rt.risk_state().limits;
-    limits.max_pair_notional_usd = 700.0;
     limits.max_total_notional_usd = 700.0;
     rt.on_risk_applied(limits, 2);
     rt.start_bot(a).await.unwrap();
@@ -212,9 +211,8 @@ async fn template_params_hot_apply_to_running_bots() {
     let s = bot_when(&rt, bid, "新参数生效", 10, |s| s.version == 2).await;
     assert_eq!(s.pending_restart, vec!["strategy.hl_a_s".to_string()]);
     bot_when(&rt, bid, "单层名义额变大", 10, |s| s.pairs[0].view.notional_usd > n0 * 1.5).await;
-    // 全局风控限额推给 Bot：快照里的交易核心用上新限额（这里用单品种上限间接验证：压到很小）
+    // 全局风控限额推给 Bot：快照里的交易核心用上新限额（压到很小）
     let mut l = rt.risk_state().limits;
-    l.max_pair_notional_usd = 1.0;
     l.max_total_notional_usd = 1.0;
     rt.on_risk_applied(l, 3);
     assert_eq!(rt.risk_state().version, 3);

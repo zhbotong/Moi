@@ -37,7 +37,7 @@ export interface VenueCapabilities {
 export interface AccountParamField {
   key: string;
   label: string;
-  kind: 'address' | 'string' | 'integer' | 'scope';
+  kind: 'address' | 'string' | 'integer' | 'number' | 'scope';
   required: boolean;
   placeholder: string;
   help: string;
@@ -157,6 +157,30 @@ function fallbackVenueMeta(id: string, name?: string, networks?: NetworkPreset[]
             placeholder: '0x…',
             help: '用子账户交易时填',
           },
+          {
+            key: 'taker_fee_bp',
+            label: '吃单手续费 (bp，可选)',
+            kind: 'number',
+            required: false,
+            placeholder: '4.5',
+            help: '标准合约 Taker 费率（bp，1 bp = 0.01%），留空使用默认值 4.5 bp',
+          },
+          {
+            key: 'growth_taker_fee_bp',
+            label: 'Growth 吃单手续费 (bp，可选)',
+            kind: 'number',
+            required: false,
+            placeholder: '0.9',
+            help: 'HIP-3 Growth 品种 Taker 费率（bp），留空使用默认值 0.9 bp',
+          },
+          {
+            key: 'maker_fee_bp',
+            label: '挂单手续费 (bp，可选)',
+            kind: 'number',
+            required: false,
+            placeholder: '1.5',
+            help: 'Maker 费率（bp，负值代表返佣），留空使用默认值 1.5 bp',
+          },
         ],
         readonly_params: [{ key: 'agent_address', label: 'agent 地址' }],
         secrets: {
@@ -231,6 +255,22 @@ function fallbackVenueMeta(id: string, name?: string, networks?: NetworkPreset[]
             required: false,
             placeholder: '466324',
             help: '自定义网络签名用',
+          },
+          {
+            key: 'taker_fee_bp',
+            label: '吃单手续费 (bp，可选)',
+            kind: 'number',
+            required: false,
+            placeholder: '2.0',
+            help: 'Lighter Taker 费率（bp，1 bp = 0.01%），Standard 账户填 0，留空使用默认值 2.0 bp',
+          },
+          {
+            key: 'maker_fee_bp',
+            label: '挂单手续费 (bp，可选)',
+            kind: 'number',
+            required: false,
+            placeholder: '0',
+            help: 'Lighter Maker 费率（bp，负值代表返佣），留空使用默认值 0 bp',
           },
         ],
         readonly_params: [],

@@ -404,6 +404,7 @@ pub async fn live_attach(base: &str, intent_base: u64) -> (moi_runtime::LiveAtta
         health: health.clone(),
         clamps: vec![],
         restored_lots: None,
+        fees: None,
     };
     (a, health)
 }

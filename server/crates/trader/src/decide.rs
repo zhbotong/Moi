@@ -1,11 +1,11 @@
 //! 决策：开仓（C.3 + 2.5）、lot 平仓（C.4）、第一腿选择。
 
-use crate::params::TradeParams;
+use crate::params::{SpreadExitParams, TradeParams};
 use moi_accounts::{FirstLeg, LaneCfg};
 use moi_core::trade::{Dir, LaneId, Side};
 use moi_core::{bp_ln, Qty, Venue};
 use moi_portfolio::Lot;
-use moi_risk::{Reject, RiskLimits};
+use moi_risk::Reject;
 use moi_strategy::{Engine, SessionInfo};
 
 #[derive(Clone, Debug)]
@@ -150,28 +150,27 @@ pub fn pick_first(lane: &LaneCfg, eng: &Engine, pair: u16, dir: Dir, is_close: b
 }
 
 /// 计算一个 lot 当前的即时净盈亏（bp）与止损线（bp），供平仓决策和止损防插针确认共用。
-pub fn lot_pnl_and_stop(l: &Lot, eng: &Engine, limits: &RiskLimits) -> Option<(f64, f64)> {
+pub fn lot_pnl_and_stop(l: &Lot, eng: &Engine, exit: &SpreadExitParams) -> Option<(f64, f64)> {
     let i = l.pair as usize;
     let eps = eng.close_cost_bp(i, l.dir, l.qty)?;
     let (fa, fb) = eng.pair_fees(i);
     let est_close_fee_bp = fa.taker_bp + fb.taker_bp;
     let fees_open_bp = l.fees_usd / l.notional_open_usd.max(1e-9) * 1e4;
     let pnl = l.entry_edge_bp - eps + l.funding_bp - fees_open_bp - est_close_fee_bp;
-    let stop = limits.s_stop(eng.sigma_x(i));
+    let stop = exit.s_stop(eng.sigma_x(i));
     Some((pnl, stop))
 }
 
 /// lot 的平仓决策：止损 > 时间止损（有利资金费可适度延展）> 止盈（结合 x−μ 均值回归程度、时间衰减与同向库存偏斜，资金费有利时在整点前推迟）。
 #[allow(dead_code)]
-pub fn decide_close(p: &TradeParams, limits: &RiskLimits, l: &Lot, eng: &Engine, now_ms: i64, info: SessionInfo) -> Option<&'static str> {
-    decide_close_with_inventory(p, limits, l, eng, now_ms, info, 1)
+pub fn decide_close(p: &TradeParams, l: &Lot, eng: &Engine, now_ms: i64, info: SessionInfo) -> Option<&'static str> {
+    decide_close_with_inventory(p, l, eng, now_ms, info, 1)
 }
 
 /// 带同向持仓数 `same_dir_lots` 的平仓决策：当同方向开仓笔数 `> 1` 时，按 `(same_dir_lots - 1) * inventory_skew_bp`
 /// 降低衰减止盈目标（下限仍锁定在 `p.p_floor_bp`），加快重仓品种的库存周转。
 pub fn decide_close_with_inventory(
     p: &TradeParams,
-    limits: &RiskLimits,
     l: &Lot,
     eng: &Engine,
     now_ms: i64,
@@ -179,7 +178,7 @@ pub fn decide_close_with_inventory(
     same_dir_lots: usize,
 ) -> Option<&'static str> {
     let i = l.pair as usize;
-    let (pnl, stop) = lot_pnl_and_stop(l, eng, limits)?;
+    let (pnl, stop) = lot_pnl_and_stop(l, eng, &p.stop_edge)?;
     let age_ms = now_ms - l.open_ts;
     if pnl <= -stop {
         return Some("stop");

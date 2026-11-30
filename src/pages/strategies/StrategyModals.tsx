@@ -6,12 +6,27 @@ import { Modal } from '../../ui/Modal';
 import { Select } from '../../ui/Select';
 import { toast } from '../../ui/Toast';
 import { Input } from '../../ui/controls';
-import type { Strategy } from './types';
+import type { Strategy, StrategyKindDesc } from './types';
 
-/** 新建模板：从起步默认值，或复制一个已有模板的参数 */
-export function CreateModal({ open, copyFrom, strategies, onClose, onCreated }: { open: boolean; copyFrom: number | null; strategies: Strategy[]; onClose: () => void; onCreated: (id: number) => Promise<void> | void }) {
+/** 新建模板：选择策略类型并从起步默认值创建，或复制已有模板的参数 */
+export function CreateModal({
+  open,
+  copyFrom,
+  strategies,
+  kinds,
+  onClose,
+  onCreated,
+}: {
+  open: boolean;
+  copyFrom: number | null;
+  strategies: Strategy[];
+  kinds: StrategyKindDesc[];
+  onClose: () => void;
+  onCreated: (id: number) => Promise<void> | void;
+}) {
   const [name, setName] = useState('');
   const [note, setNote] = useState('');
+  const [kind, setKind] = useState('spread_arb');
   const [from, setFrom] = useState('0');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -25,6 +40,7 @@ export function CreateModal({ open, copyFrom, strategies, onClose, onCreated }: 
     setNote('');
     setFrom(String(copyFrom ?? 0));
     const src = latest.current.find((s) => s.id === copyFrom);
+    setKind(src?.kind ?? 'spread_arb');
     setName(src ? `${src.name} 副本` : '');
   }, [open, copyFrom]);
 
@@ -32,7 +48,12 @@ export function CreateModal({ open, copyFrom, strategies, onClose, onCreated }: 
     setBusy(true);
     setErr(null);
     try {
-      const r = await api.post<Strategy>('/api/strategies', { name, note, copy_from: from === '0' ? null : Number(from) });
+      const r = await api.post<Strategy>('/api/strategies', {
+        name,
+        note,
+        kind: from === '0' ? kind : undefined,
+        copy_from: from === '0' ? null : Number(from),
+      });
       toast.success(`已创建「${r.name}」`);
       await onCreated(r.id);
       onClose();
@@ -43,13 +64,22 @@ export function CreateModal({ open, copyFrom, strategies, onClose, onCreated }: 
     }
   };
 
+  const kindOptions =
+    kinds.length > 0
+      ? kinds.map((k) => ({
+          value: k.kind,
+          label: k.implemented ? k.name : `${k.name}（即将支持）`,
+          disabled: !k.implemented,
+        }))
+      : [{ value: 'spread_arb', label: '跨所价差套利' }];
+
   return (
     <Modal
       open={open}
       onClose={() => !busy && onClose()}
       width={460}
       title="新建策略模板"
-      description="模板就是一整套参数：信号、成本、平仓、执行、守护。可以复制、热更新、回滚。"
+      description="按策略类型生成对应参数模板（含策略专属风控与退出参数），支持复制、热更新与回滚。"
       footer={
         <>
           <Button variant="ghost" onClick={onClose} disabled={busy}>
@@ -63,13 +93,22 @@ export function CreateModal({ open, copyFrom, strategies, onClose, onCreated }: 
     >
       <div className="form-stack">
         <Field label="名称" required>
-          <Input aria-label="名称" value={name} onChange={setName} placeholder="例如：美股基础" autoFocus />
+          <Input aria-label="名称" value={name} onChange={setName} placeholder="例如：美股基础 / BTC 均值回归" autoFocus />
         </Field>
+        {from === '0' && (
+          <Field label="策略类型" hint={kinds.find((k) => k.kind === kind)?.description}>
+            <Select<string> aria-label="策略类型" value={kind} onChange={setKind} options={kindOptions} />
+          </Field>
+        )}
         <Field label="参数来源" hint="复制会带上那个模板当前的全部参数，之后两边各改各的">
           <Select<string>
             aria-label="参数来源"
             value={from}
-            onChange={setFrom}
+            onChange={(v) => {
+              setFrom(v);
+              const src = strategies.find((s) => String(s.id) === v);
+              if (src?.kind) setKind(src.kind);
+            }}
             options={[{ value: '0', label: '起步默认值（出厂参数）' }, ...strategies.filter((s) => !s.archived).map((s) => ({ value: String(s.id), label: `复制「${s.name}」（v${s.version}）` }))]}
           />
         </Field>

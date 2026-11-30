@@ -76,6 +76,7 @@ fn attach(script: &Script, mut positions: Vec<PositionUpdate>) -> (LiveAttach, A
         health: health.clone(),
         clamps: vec![],
         restored_lots: None,
+        fees: None,
     };
     (a, health)
 }

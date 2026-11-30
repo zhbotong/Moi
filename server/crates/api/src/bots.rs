@@ -18,7 +18,7 @@ use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use moi_runtime::{default_session_kind, BotCmd, BotError, BotSnapshot, PaperCfg, Runtime};
-use moi_store::{BotPairInput, BotPairRow, BotPatch, BotRow, NewBot, PairView};
+use moi_store::{BotPairInput, BotPairRow, BotPatch, BotRow, BotTargetInput, BotTargetRow, MarketView, NewBot, PairView};
 use moi_strategy::SessionKind;
 use moi_trader::hotparams::{self, Change, ParamSet, Scope};
 use moi_trader::TradeParams;
@@ -100,14 +100,29 @@ pub struct BotSummary {
 }
 
 #[derive(Serialize)]
+pub struct BotTargetOut {
+    target_type: String,
+    target_id: i64,
+    session_kind: String,
+    enabled: bool,
+    position: i64,
+    symbol: String,
+    exchange: String,
+    network: String,
+    dex: String,
+}
+
+#[derive(Serialize)]
 pub struct BotOut {
     #[serde(flatten)]
     row: BotRow,
     paper: Value,
     sizing: Option<moi_trader::BotSizing>,
     strategy_name: String,
+    strategy_kind: String,
     strategy_version: i64,
     pairs: Vec<BotPairOut>,
+    targets: Vec<BotTargetOut>,
     /// `stopped` / `running` / `error`
     state: &'static str,
     /// 正在停止（先平仓再停）：这时 `state` 仍是 `running`，界面显示“停止中”，不要再点停止 / 启动
@@ -160,10 +175,10 @@ fn summary_of(s: &BotSnapshot) -> BotSummary {
         paused: s.paused,
         kill: s.kill.clone(),
         notional_usd: s.notional_usd,
-        lots: t.map_or(0, |t| t.lots.len()),
-        realized_today_usd: t.map_or(0.0, |t| t.realized_today_usd),
-        realized_total_usd: t.map_or(0.0, |t| t.realized_total_usd),
-        unrealized_usd: t.map_or(0.0, |t| t.unrealized_usd),
+        lots: t.map_or_else(|| s.core_snapshot.as_ref().map_or(0, |c| c.open_positions), |t| t.lots.len()),
+        realized_today_usd: t.map_or_else(|| s.core_snapshot.as_ref().map_or(0.0, |c| c.realized_today_usd), |t| t.realized_today_usd),
+        realized_total_usd: t.map_or_else(|| s.core_snapshot.as_ref().map_or(0.0, |c| c.realized_total_usd), |t| t.realized_total_usd),
+        unrealized_usd: t.map_or_else(|| s.core_snapshot.as_ref().map_or(0.0, |c| c.unrealized_usd), |t| t.unrealized_usd),
         version: s.version,
         pending_restart: s.pending_restart.clone(),
         tick_lag_ms: s.tick_lag_ms,
@@ -175,7 +190,9 @@ fn summary_of(s: &BotSnapshot) -> BotSummary {
 struct Loaded {
     bots: Vec<BotRow>,
     bot_pairs: Vec<BotPairRow>,
+    bot_targets: Vec<BotTargetRow>,
     pairs: Vec<PairView>,
+    markets: Vec<MarketView>,
     strategies: Vec<moi_store::StrategyRow>,
     lives: Vec<moi_store::BotLiveRow>,
     live_legs: Vec<moi_store::BotLiveLegRow>,
@@ -184,10 +201,15 @@ struct Loaded {
 
 async fn load_all(st: &ApiState) -> ApiResult<Loaded> {
     db(st, |s| {
+        let sources = s.list_sources()?;
+        let source_ids: Vec<i64> = sources.iter().map(|x| x.id).collect();
+        let markets = if source_ids.is_empty() { vec![] } else { s.markets_of_sources(&source_ids)? };
         Ok(Loaded {
             bots: s.list_bots()?,
             bot_pairs: s.all_bot_pairs()?,
+            bot_targets: s.all_bot_targets()?,
             pairs: s.list_pairs()?,
+            markets,
             strategies: s.list_strategies(true)?,
             lives: s.list_bot_lives()?,
             live_legs: s.list_bot_live_legs()?,
@@ -240,13 +262,34 @@ fn bot_out(st: &ApiState, l: &Loaded, row: BotRow) -> BotOut {
         Some("error") => "error",
         _ => "stopped",
     };
+    let targets: Vec<BotTargetOut> = l
+        .bot_targets
+        .iter()
+        .filter(|t| t.bot_id == row.id && t.target_type == "market")
+        .filter_map(|t| {
+            let m = l.markets.iter().find(|m| m.id == t.target_id)?;
+            Some(BotTargetOut {
+                target_type: t.target_type.clone(),
+                target_id: t.target_id,
+                session_kind: t.session_kind.clone(),
+                enabled: t.enabled,
+                position: t.position,
+                symbol: m.symbol.clone(),
+                exchange: m.exchange.clone(),
+                network: m.network.clone(),
+                dex: m.dex.clone(),
+            })
+        })
+        .collect();
     let strat = l.strategies.iter().find(|s| s.id == row.strategy_id);
     BotOut {
         sizing: serde_json::from_str(&row.sizing_json).ok(),
         paper: serde_json::from_str(&row.paper_cfg_json).unwrap_or(Value::Null),
         strategy_name: strat.map_or_else(|| "（已删除）".into(), |s| s.name.clone()),
+        strategy_kind: strat.map_or_else(|| "spread_arb".into(), |s| s.kind.clone()),
         strategy_version: strat.map_or(0, |s| s.version),
         pairs,
+        targets,
         state,
         stopping: st.runtime.as_ref().is_some_and(|rt| rt.bot_stopping(row.id)),
         summary: snap.as_deref().filter(|s| s.state != "stopped").map(summary_of),
@@ -297,6 +340,15 @@ fn yes() -> bool {
 }
 
 #[derive(Deserialize)]
+pub struct TargetReq {
+    market_id: i64,
+    #[serde(default)]
+    session_kind: Option<String>,
+    #[serde(default = "yes")]
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
 pub struct CreateReq {
     name: String,
     #[serde(default)]
@@ -308,7 +360,10 @@ pub struct CreateReq {
     algo: String,
     #[serde(default = "hl")]
     first_leg: String,
+    #[serde(default)]
     pairs: Vec<PairReq>,
+    #[serde(default)]
+    targets: Vec<TargetReq>,
     #[serde(default)]
     paper: Option<PaperCfg>,
     #[serde(default)]
@@ -404,6 +459,38 @@ fn check_paper(p: &PaperCfg) -> ApiResult<String> {
     serde_json::to_string(p).map_err(|_| ApiError::internal("序列化纸面参数失败"))
 }
 
+fn check_targets(reqs: &[TargetReq], all_markets: &[MarketView]) -> ApiResult<Vec<BotTargetInput>> {
+    if reqs.is_empty() {
+        return Err(ApiError::bad_request("no_targets", "至少选一个市场标的"));
+    }
+    if reqs.len() > MAX_PAIRS {
+        return Err(ApiError::bad_request("too_many_targets", format!("一个 Bot 最多 {MAX_PAIRS} 个市场标的")));
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(reqs.len());
+    for r in reqs {
+        if !seen.insert(r.market_id) {
+            return Err(ApiError::bad_request("duplicate_target", format!("市场 {} 重复了", r.market_id)));
+        }
+        let m = all_markets
+            .iter()
+            .find(|m| m.id == r.market_id)
+            .ok_or_else(|| ApiError::unprocessable("unknown_market", format!("市场 {} 不存在，请先在「市场目录」里同步", r.market_id)))?;
+        let kind = match &r.session_kind {
+            Some(k) => SessionKind::parse(k).ok_or_else(|| ApiError::bad_request("invalid_session_kind", "时段类型只能是 nyse 或 24x7"))?,
+            None => if !m.dex.is_empty() || m.symbol.contains(':') { SessionKind::Nyse } else { SessionKind::Continuous },
+        };
+        out.push(BotTargetInput {
+            target_type: "market".into(),
+            target_id: r.market_id,
+            session_kind: kind.as_str().to_string(),
+            enabled: r.enabled,
+            overrides_json: "{}".into(),
+        });
+    }
+    Ok(out)
+}
+
 pub async fn create(State(st): State<ApiState>, ConnectInfo(remote): Remote, ApiJson(req): ApiJson<CreateReq>) -> ApiResult<Json<BotOut>> {
     let sizing = req.sizing.clone().unwrap_or_default();
     sizing.validate().map_err(|e| ApiError::unprocessable("invalid_sizing", e))?;
@@ -418,12 +505,32 @@ pub async fn create(State(st): State<ApiState>, ConnectInfo(remote): Remote, Api
     if strategy.archived {
         return Err(ApiError::unprocessable("strategy_archived", format!("策略模板「{}」已归档，先取消归档", strategy.name)));
     }
-    let all = db(&st, |s| s.list_pairs()).await?;
-    let pairs = check_pairs(&req.pairs, &all)?;
+    let is_single_market = moi_trader::default_strategy_registry()
+        .get(&strategy.kind)
+        .is_some_and(|d| d.target_kind == moi_core::TargetKind::SingleMarket);
+    let (pairs, targets) = if is_single_market {
+        let markets = db(&st, |s| {
+            let srcs = s.list_sources()?;
+            let ids: Vec<i64> = srcs.iter().map(|x| x.id).collect();
+            if ids.is_empty() { Ok(vec![]) } else { s.markets_of_sources(&ids) }
+        })
+        .await?;
+        (vec![], check_targets(&req.targets, &markets)?)
+    } else {
+        let all = db(&st, |s| s.list_pairs()).await?;
+        (check_pairs(&req.pairs, &all)?, vec![])
+    };
     let sizing_json = serde_json::to_string(&sizing).map_err(|_| ApiError::internal("仓位配置序列化失败"))?;
     let nb = NewBot { name: name.clone(), note, strategy_id: sid, mode: req.mode, algo: req.algo, first_leg: req.first_leg, paper_cfg_json: paper_json, sizing_json };
-    let row = db(&st, move |s| s.create_bot(&nb, &pairs, now())).await?;
-    audit(&st, remote, "bot.create", &name, &format!("id={} {}", row.id, if row.mode == "live" { "实盘" } else { "纸面" })).await;
+    let row = db(&st, move |s| {
+        let r = s.create_bot(&nb, &pairs, now())?;
+        if !targets.is_empty() {
+            s.set_bot_targets(r.id, &targets)?;
+        }
+        Ok(r)
+    })
+    .await?;
+    audit(&st, remote, "bot.create", &name, &format!("id={} kind={} {}", row.id, strategy.kind, if row.mode == "live" { "实盘" } else { "纸面" })).await;
     Ok(Json(load_one(&st, row.id).await?))
 }
 
@@ -439,6 +546,7 @@ pub struct PatchReq {
     paper: Option<PaperCfg>,
     sizing: Option<moi_trader::BotSizing>,
     pairs: Option<Vec<PairReq>>,
+    targets: Option<Vec<TargetReq>>,
 }
 
 pub async fn patch(State(st): State<ApiState>, ConnectInfo(remote): Remote, Path(id): Path<i64>, ApiJson(req): ApiJson<PatchReq>) -> ApiResult<Json<BotOut>> {
@@ -501,11 +609,27 @@ pub async fn patch(State(st): State<ApiState>, ConnectInfo(remote): Remote, Path
         }
         None => None,
     };
+    let targets = match &req.targets {
+        Some(reqs) => {
+            let markets = db(&st, |s| {
+                let srcs = s.list_sources()?;
+                let ids: Vec<i64> = srcs.iter().map(|x| x.id).collect();
+                if ids.is_empty() { Ok(vec![]) } else { s.markets_of_sources(&ids) }
+            })
+            .await?;
+            changed.push("targets");
+            Some(check_targets(reqs, &markets)?)
+        }
+        None => None,
+    };
     let mode_for_db = new_mode.clone();
     db(&st, move |s| {
         s.update_bot(id, &patch, now())?;
         if let Some(p) = &pairs {
             s.set_bot_pairs(id, p)?;
+        }
+        if let Some(t) = &targets {
+            s.set_bot_targets(id, t)?;
         }
         if let Some(m) = &mode_for_db {
             s.set_bot_mode(id, m, now())?;

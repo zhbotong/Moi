@@ -3,6 +3,7 @@ import { AuthProvider, useAuth } from './lib/auth';
 import { ErrorBoundary } from './ui/ErrorBoundary';
 import AdminLayout from './layout/AdminLayout';
 import Accounts from './pages/Accounts';
+import Agent from './pages/Agent';
 import Bots from './pages/Bots';
 import Dashboard from './pages/Dashboard';
 import Login, { AuthWaiting } from './pages/Login';
@@ -41,6 +42,7 @@ function Routing() {
           <Route path="/strategies" element={<Strategies />} />
           <Route path="/bots" element={<Bots />} />
           <Route path="/risk" element={<Risk />} />
+          <Route path="/agent" element={<Agent />} />
           <Route path="*" element={<NotFound />} />
         </Route>
       </Routes>

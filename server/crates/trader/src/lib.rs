@@ -3,23 +3,31 @@
 //! 实盘网关、模拟交易所、回放都在它之外——同一份代码，三种环境。
 
 mod adapters;
+pub mod agent_signal_core;
 mod decide;
+pub mod directional_core;
+pub mod edge;
 mod execution_policy;
 pub mod hotparams;
 mod params;
+pub mod spread_core;
 #[cfg(test)]
 mod incident_tests;
 
-pub use params::{BotSizing, TradeParams};
+pub use agent_signal_core::{AgentSignalCfg, AgentSignalCore, AgentSignalParams, InjectedSignal};
+pub use directional_core::{DirectionalCore, DirectionalExitParams, DirectionalParams, DirectionalSignalParams, DirectionalTarget};
+pub use params::{BotSizing, SpreadExitParams, TradeParams};
+pub use spread_core::{default_strategy_registry, SpreadArbCore};
 
 use adapters::{EngQuotes, GView};
+use edge::EdgeTracker;
 use moi_accounts::{rank_lanes, Algo, Bucket, LaneCfg, LaneStats};
 use moi_core::trade::{AlertLevel, Class, Command, Dir, LaneId, MarginView, OrderEvent, PositionUpdate, Side};
 use moi_core::{Qty, Venue};
 use moi_execution::exec::{first_leg_close_limit, first_leg_limit, GuardOrder, IntentKind, IntentSpec};
 use moi_execution::{Exec, ExecMode, ExecOut, Guard, GuardAction, IntentState, Plan, Quotes};
 use moi_portfolio::{ClosedLot, Lot, OpenFill, Portfolio};
-use moi_risk::{Kill, OpenCtx, Risk, RiskEvent};
+use moi_risk::{DeltaNeutralCtx, Kill, OrderCheckCtx, Risk, RiskEvent};
 use moi_strategy::Engine;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -115,6 +123,7 @@ pub struct Trader {
     pub guard: Guard,
     pub port: Portfolio,
     pub risk: Risk,
+    pub edge: EdgeTracker,
     last_intent: HashMap<(LaneId, u16), i64>,
     no_fill_retry: HashMap<(LaneId, u16, u8), execution_policy::NoFillRetry>,
     close_budget_notice: HashMap<(LaneId, u16), i64>,
@@ -166,6 +175,7 @@ impl Trader {
             guard: Guard::new(p.guard.clone()),
             port: Portfolio::new(),
             risk: Risk::new(p.risk.clone()),
+            edge: EdgeTracker::new(),
             p,
             lanes,
             rt,
@@ -467,6 +477,7 @@ impl Trader {
             }
             Control::EnablePair(p) => {
                 self.risk.enable_pair(*p);
+                self.edge.clear_pair(*p);
                 format!("启用品种 {p}")
             }
             Control::Unfreeze { lane, pair } => {
@@ -653,10 +664,14 @@ impl Trader {
                 }
                 if let Some(c) = closed {
                     self.stats.lots_closed += 1;
-                    let ev = self.risk.on_closed(&c, eng.sigma_x(pair as usize));
+                    self.risk.on_realized_pnl(c.net_usd);
+                    let (disable, ev) = self.edge.on_closed(&c, eng.sigma_x(pair as usize), &self.p.stop_edge, self.risk.pair_disabled(pair));
+                    if disable {
+                        self.risk.disable_pair(pair);
+                    }
                     self.push_risk_events(ev);
                     if c.reason.starts_with("stop") {
-                        self.port.set_cooldown(pair, c.dir, now_ms + self.p.risk.stop_cooldown_ms);
+                        self.port.set_cooldown(pair, c.dir, now_ms + self.p.stop_edge.stop_cooldown_ms);
                     }
                     self.events.push(TradeEvent::LotClosed { closed: c });
                 }
@@ -839,7 +854,7 @@ impl Trader {
                 true
             } else if let Some(l) = self.port.lot(lot_id) {
                 let same_dir = self.port.lots().filter(|x| x.lane == l.lane && x.pair == l.pair && x.dir == l.dir).count();
-                let r = decide::decide_close_with_inventory(&self.p, &self.risk.limits, l, eng, now_ms, eng.session_info_of(l.pair as usize, now_ms), same_dir);
+                let r = decide::decide_close_with_inventory(&self.p, l, eng, now_ms, eng.session_info_of(l.pair as usize, now_ms), same_dir);
                 let resting_ok = self.exec.intent(intent_id).is_some_and(|it| {
                     execution_policy::maker_resting_net_ok(&self.p, l, eng, it.spec.first_limit, it.spec.qty)
                 });
@@ -866,7 +881,7 @@ impl Trader {
                 Some("kill-flatten")
             } else {
                 let same_dir = self.port.lots().filter(|x| x.lane == l.lane && x.pair == l.pair && x.dir == l.dir).count();
-                decide::decide_close_with_inventory(&self.p, &self.risk.limits, &l, eng, now_ms, eng.session_info_of(l.pair as usize, now_ms), same_dir)
+                decide::decide_close_with_inventory(&self.p, &l, eng, now_ms, eng.session_info_of(l.pair as usize, now_ms), same_dir)
             };
             let confirmed = match reason {
                 Some("take-profit") => {
@@ -882,21 +897,21 @@ impl Trader {
                         let first = decide::pick_first(lane, eng, l.pair, l.dir, true, &self.p);
                         let reserve = execution_policy::taker_close_reserve_bp(&self.p, eng, l.pair, other(first));
                         let p_floor = eng.pair_meta(l.pair as usize).overrides.p_floor_bp.unwrap_or(self.p.p_floor_bp);
-                        let pnl_ok = decide::lot_pnl_and_stop(&l, eng, &self.risk.limits)
+                        let pnl_ok = decide::lot_pnl_and_stop(&l, eng, &self.p.stop_edge)
                             .is_some_and(|(pnl, _)| pnl + 1e-6 >= p_floor + reserve);
                         if pnl_ok { Some("take-profit") } else { None }
                     } else {
                         Some("take-profit")
                     }
                 }
-                Some("stop") if self.risk.limits.stop_confirm_ms > 0 => {
-                    let severe = decide::lot_pnl_and_stop(&l, eng, &self.risk.limits)
+                Some("stop") if self.p.stop_edge.stop_confirm_ms > 0 => {
+                    let severe = decide::lot_pnl_and_stop(&l, eng, &self.p.stop_edge)
                         .is_some_and(|(pnl, stop)| pnl <= -2.0 * stop);
                     if severe {
                         Some("stop")
                     } else {
                         let since = *self.stop_breach_since.entry(id).or_insert(now_ms);
-                        if now_ms - since >= self.risk.limits.stop_confirm_ms {
+                        if now_ms - since >= self.p.stop_edge.stop_confirm_ms {
                             Some("stop")
                         } else {
                             None
@@ -1037,7 +1052,7 @@ impl Trader {
                     if self.close_budget_notice.get(&key).map_or(true, |last| now_ms - last >= 30_000) {
                         self.close_budget_notice.insert(key, now_ms);
                         let reserve_bp = execution_policy::taker_close_reserve_bp(&self.p, eng, l.pair, second);
-                        let raw_pnl_bp = decide::lot_pnl_and_stop(&l, eng, &self.risk.limits).map(|(p, _)| p);
+                        let raw_pnl_bp = decide::lot_pnl_and_stop(&l, eng, &self.p.stop_edge).map(|(p, _)| p);
                         let p_floor = eng.pair_meta(l.pair as usize).overrides.p_floor_bp.unwrap_or(self.p.p_floor_bp);
                         self.events.push(TradeEvent::Execution(serde_json::json!({"stage":"close_budget_blocked", "stage_ms":now_ms,
                             "lane":l.lane.0, "pair":l.pair, "lot":lot_id, "qty":qty.to_f64(),
@@ -1089,7 +1104,7 @@ impl Trader {
                     frozen: r.frozen || self.guard.exposed(l.id, pair),
                     margin_headroom: (1.0 - util).clamp(0.0, 1.0),
                     token_ratio: ba.min(bb),
-                    concentration: (self.port.notional_usd(Some(l.id), Some(pair)) / self.p.risk.max_pair_notional_usd.max(1.0)).clamp(0.0, 1.0),
+                    concentration: (self.port.notional_usd(Some(l.id), Some(pair)) / self.p.delta_neutral.max_pair_notional_usd.max(1.0)).clamp(0.0, 1.0),
                     recent_fail: r.recent_fail,
                     margin_ok: r.margin_a.equity_usd > 0.0 && r.margin_b.equity_usd > 0.0 && util < self.p.risk.margin_no_open,
                 },
@@ -1186,29 +1201,34 @@ impl Trader {
                     let pair_now = self.port.notional_usd(Some(lane.id), Some(pair)) + self.inflight_open_notional_usd(eng, Some(lane.id), Some(pair));
                     let total_now = self.port.notional_usd(None, None) + self.inflight_open_notional_usd(eng, None, None);
                     let lane_now = self.port.notional_usd(Some(lane.id), None) + self.inflight_open_notional_usd(eng, Some(lane.id), None);
-                    let margin_leverage = self.p.sizing.as_ref().map(|s| s.leverage as f64);
-                    let ctx_base = |add: f64| OpenCtx {
-                        lane: lane.id,
-                        pair,
-                        dir,
-                        add_notional_usd: add,
-                        pair_notional_usd: pair_now,
-                        total_notional_usd: total_now,
-                        net_delta_after_usd: self.global_net_delta_usd(eng),
-                        lane_notional_after_usd: lane_now + add,
-                        margin_a: rt.margin_a.clone(),
-                        margin_b: rt.margin_b.clone(),
-                        margin_leverage,
-                    };
+                    let eff_lev = self.p.sizing.as_ref().map(|s| s.leverage as f64).unwrap_or(self.p.delta_neutral.max_leg_leverage).min(self.p.delta_neutral.max_leg_leverage);
+                    let margins = [rt.margin_a.clone(), rt.margin_b.clone()];
+                    let net_delta = self.global_net_delta_usd(eng);
                     let risk = &self.risk;
-                    let edge_mult = risk.threshold_mult(pair);
+                    let dn = &self.p.delta_neutral;
+                    let edge_mult = self.edge.threshold_mult(pair, &self.p.stop_edge);
                     let found = decide::best_open(&sizing_params, eng, pair, dir, layer, size_mult, edge_mult, now_ms, |add| {
                         if let Some(cap) = pair_ov.max_position_usd {
                             if pair_pos_used + add > cap + 1e-6 {
                                 return Err(moi_risk::Reject::PairNotional { now: pair_pos_used, add, limit: cap });
                             }
                         }
-                        risk.can_open(&ctx_base(add))
+                        risk.can_open(&OrderCheckCtx {
+                            target: pair,
+                            add_notional_usd: add,
+                            total_notional_usd: total_now,
+                            margins: &margins,
+                            margin_leverage: eff_lev,
+                        })?;
+                        dn.check(&DeltaNeutralCtx {
+                            add_notional_usd: add,
+                            pair_notional_usd: pair_now,
+                            total_notional_usd: total_now,
+                            net_delta_after_usd: net_delta,
+                            lane_notional_after_usd: lane_now + add,
+                            equity_a_usd: margins[0].equity_usd,
+                            equity_b_usd: margins[1].equity_usd,
+                        })
                     });
                     if let Some(choice) = found {
                         cand.push((dir, choice.with_lane(lane.id)));
@@ -1245,29 +1265,34 @@ impl Trader {
                 let pair_now = self.port.notional_usd(Some(lane_id), Some(pair)) + self.inflight_open_notional_usd(eng, Some(lane_id), Some(pair));
                 let total_now = self.port.notional_usd(None, None) + self.inflight_open_notional_usd(eng, None, None);
                 let lane_now = self.port.notional_usd(Some(lane_id), None) + self.inflight_open_notional_usd(eng, Some(lane_id), None);
-                let margin_leverage = self.p.sizing.as_ref().map(|s| s.leverage as f64);
-                let ctx_base = |add: f64| OpenCtx {
-                    lane: lane_id,
-                    pair,
-                    dir,
-                    add_notional_usd: add,
-                    pair_notional_usd: pair_now,
-                    total_notional_usd: total_now,
-                    net_delta_after_usd: self.global_net_delta_usd(eng),
-                    lane_notional_after_usd: lane_now + add,
-                    margin_a: rt.margin_a.clone(),
-                    margin_b: rt.margin_b.clone(),
-                    margin_leverage,
-                };
+                let eff_lev = self.p.sizing.as_ref().map(|s| s.leverage as f64).unwrap_or(self.p.delta_neutral.max_leg_leverage).min(self.p.delta_neutral.max_leg_leverage);
+                let margins = [rt.margin_a.clone(), rt.margin_b.clone()];
+                let net_delta = self.global_net_delta_usd(eng);
                 let risk = &self.risk;
-                let edge_mult = risk.threshold_mult(pair);
+                let dn = &self.p.delta_neutral;
+                let edge_mult = self.edge.threshold_mult(pair, &self.p.stop_edge);
                 let Some(rechecked) = decide::best_open(&sizing_params, eng, pair, dir, ch.layer, size_mult, edge_mult, now_ms, |add| {
                     if let Some(cap) = pair_ov.max_position_usd {
                         if pair_pos_used + add > cap + 1e-6 {
                             return Err(moi_risk::Reject::PairNotional { now: pair_pos_used, add, limit: cap });
                         }
                     }
-                    risk.can_open(&ctx_base(add))
+                    risk.can_open(&OrderCheckCtx {
+                        target: pair,
+                        add_notional_usd: add,
+                        total_notional_usd: total_now,
+                        margins: &margins,
+                        margin_leverage: eff_lev,
+                    })?;
+                    dn.check(&DeltaNeutralCtx {
+                        add_notional_usd: add,
+                        pair_notional_usd: pair_now,
+                        total_notional_usd: total_now,
+                        net_delta_after_usd: net_delta,
+                        lane_notional_after_usd: lane_now + add,
+                        equity_a_usd: margins[0].equity_usd,
+                        equity_b_usd: margins[1].equity_usd,
+                    })
                 }) else {
                     continue;
                 };
@@ -1354,7 +1379,7 @@ impl Trader {
                 LotView {
                     id: l.id, lane: l.lane.0, pair: l.pair, symbol: eng.symbol(l.pair as usize).to_string(), dir: l.dir.as_str(), layer: l.layer,
                     qty: l.qty.to_f64(), age_s: (now_ms - l.open_ts) / 1000, entry_edge_bp: l.entry_edge_bp, pnl_bp, funding_bp: l.funding_bp,
-                    stop_bp: -self.p.risk.s_stop(eng.sigma_x(l.pair as usize)), closing: l.closing,
+                    stop_bp: -self.p.stop_edge.s_stop(eng.sigma_x(l.pair as usize)), closing: l.closing,
                 }
             })
             .collect();

@@ -100,13 +100,13 @@ pub const PARAMS: &[ParamMeta] = &[
     m("strategy.eta_pos", "资金费折扣（净收入为正）", "", "signal", 0.0, 2.0, true),
     m("strategy.eta_neg", "资金费折扣（净收入为负）", "", "signal", 0.0, 3.0, true),
     m("strategy.h_hold", "预期持有时长", "小时", "signal", 0.0, 48.0, true),
-    // ── 吃单手续费（bp，每笔每边）。要按自己账户的真实费率填；改了要重启 Bot（实盘网关启动时按它记账）
-    m("strategy.fees.hl_growth_taker_bp", "Hyperliquid HIP-3 growth · taker", "bp", "fees", 0.0, 100.0, false),
-    m("strategy.fees.hl_hip3_taker_bp", "Hyperliquid HIP-3 非 growth · taker", "bp", "fees", 0.0, 100.0, false),
-    m("strategy.fees.hl_main_taker_bp", "Hyperliquid 主 dex · taker", "bp", "fees", 0.0, 100.0, false),
-    m("strategy.fees.lt_standard_taker_bp", "Lighter Standard · taker", "bp", "fees", 0.0, 100.0, false),
-    m("strategy.fees.lt_plus_taker_bp", "Lighter Plus · taker", "bp", "fees", 0.0, 100.0, false),
-    m("strategy.fees.lt_premium_taker_bp", "Lighter Premium · taker", "bp", "fees", 0.0, 100.0, false),
+    // ── 手续费已迁至「账户管理」（随账户配置并在启动 Bot 时注入）；这里保留隐藏定义以兼容旧模板与回测快照
+    ParamMeta { hidden: true, ..m("strategy.fees.hl_growth_taker_bp", "Hyperliquid HIP-3 growth · taker", "bp", "fees", 0.0, 100.0, false) },
+    ParamMeta { hidden: true, ..m("strategy.fees.hl_hip3_taker_bp", "Hyperliquid HIP-3 非 growth · taker", "bp", "fees", 0.0, 100.0, false) },
+    ParamMeta { hidden: true, ..m("strategy.fees.hl_main_taker_bp", "Hyperliquid 主 dex · taker", "bp", "fees", 0.0, 100.0, false) },
+    ParamMeta { hidden: true, ..m("strategy.fees.lt_standard_taker_bp", "Lighter Standard · taker", "bp", "fees", 0.0, 100.0, false) },
+    ParamMeta { hidden: true, ..m("strategy.fees.lt_plus_taker_bp", "Lighter Plus · taker", "bp", "fees", 0.0, 100.0, false) },
+    ParamMeta { hidden: true, ..m("strategy.fees.lt_premium_taker_bp", "Lighter Premium · taker", "bp", "fees", 0.0, 100.0, false) },
     // ── 估计器（改了要重建状态，需重启）
     m("strategy.hl_a_s", "偏移 â 的半衰期", "秒", "estimator", 1.0, 600.0, false),
     m("strategy.hl_pi_fast_s", "快基差 π 的半衰期", "秒", "estimator", 600.0, 86_400.0, false),
@@ -173,26 +173,28 @@ pub const PARAMS: &[ParamMeta] = &[
     m("trade.guard.slip_step_bp", "守护单每次加宽滑点", "bp", "guard", 0.0, 50.0, true),
     m("trade.guard.slip_cap_bp", "守护单滑点上限", "bp", "guard", 20.0, 200.0, true),
     m("trade.guard.min_attempt_gap_ms", "两次守护下单的最小间隔", "毫秒", "guard", 0.0, 5000.0, true),
-    // ── 风控限额（全局，只在「全局风控」里改）
-    m("trade.risk.max_pair_notional_usd", "单个品种名义额上限", "美元", "risk", 0.0, 50_000.0, true),
+    // ── L2 策略类风控画像（Delta 中性 / 双腿套利，归属策略模板）
+    m("trade.delta_neutral.max_pair_notional_usd", "单个品种名义额上限", "美元", "policy", 0.0, 50_000.0, true),
+    m("trade.delta_neutral.max_net_delta_usd", "净 Delta 上限", "美元", "policy", 0.0, 5000.0, true),
+    m("trade.delta_neutral.max_net_delta_frac", "净 Delta 占总名义额上限", "比例", "policy", 0.0, 0.2, true),
+    m("trade.delta_neutral.max_leg_leverage", "单腿最大杠杆", "倍", "policy", 0.5, 20.0, true),
+    // ── L3 价差套利止损与边际衰减（归属策略模板）
+    m("trade.stop_edge.stop_floor_bp", "止损线下限", "bp", "exit", 5.0, 200.0, true),
+    m("trade.stop_edge.stop_sigma_mult", "止损线 σ 倍数", "倍", "exit", 1.0, 20.0, true),
+    m("trade.stop_edge.stop_cooldown_ms", "止损后该方向的冷却时间", "毫秒", "exit", 0.0, 3_600_000.0, true),
+    m("trade.stop_edge.stop_confirm_ms", "止损防插针持续确认时间（0=立即）", "毫秒", "exit", 0.0, 30_000.0, true),
+    m("trade.stop_edge.trade_loss_mult", "单笔亏损超过止损线的倍数即停用该品种", "倍", "exit", 0.5, 10.0, true),
+    m("trade.stop_edge.edge_ewma_window", "edge 衰减统计窗口", "笔", "exit", 5.0, 500.0, true),
+    m("trade.stop_edge.edge_degrade_below", "edge 实现率低于此值：阈值上调", "比例", "exit", 0.0, 1.5, true),
+    m("trade.stop_edge.edge_disable_below", "edge 实现率低于此值：停用品种", "比例", "exit", 0.0, 1.5, true),
+    m("trade.stop_edge.edge_degrade_mult", "edge 衰减时的阈值倍数", "倍", "exit", 1.0, 3.0, true),
+    m("trade.stop_edge.edge_min_samples", "edge 衰减判断的最少样本", "笔", "exit", 1.0, 200.0, true),
+    // ── L1 全局硬风控（策略无关，只在「全局风控」里改）
     m("trade.risk.max_total_notional_usd", "总名义额上限", "美元", "risk", 0.0, 200_000.0, true),
-    m("trade.risk.max_net_delta_usd", "净 Delta 上限", "美元", "risk", 0.0, 5000.0, true),
-    m("trade.risk.max_net_delta_frac", "净 Delta 占总名义额上限", "比例", "risk", 0.0, 0.2, true),
-    m("trade.risk.max_leg_leverage", "单腿最大杠杆", "倍", "risk", 0.5, 20.0, true),
     m("trade.risk.margin_warn", "保证金使用率：告警线", "比例", "risk", 0.1, 0.9, true),
     m("trade.risk.margin_no_open", "保证金使用率：禁止开仓线", "比例", "risk", 0.1, 0.9, true),
     m("trade.risk.margin_reduce", "保证金使用率：强制减仓线", "比例", "risk", 0.2, 0.95, true),
     m("trade.risk.daily_loss_frac", "单日亏损占权益上限", "比例", "risk", 0.001, 0.05, true),
-    m("trade.risk.trade_loss_mult", "单笔亏损超过止损线的倍数即停用该品种", "倍", "risk", 0.5, 10.0, true),
-    m("trade.risk.edge_ewma_window", "edge 衰减统计窗口", "笔", "risk", 5.0, 500.0, true),
-    m("trade.risk.edge_degrade_below", "edge 实现率低于此值：阈值上调", "比例", "risk", 0.0, 1.5, true),
-    m("trade.risk.edge_disable_below", "edge 实现率低于此值：停用品种", "比例", "risk", 0.0, 1.5, true),
-    m("trade.risk.edge_degrade_mult", "edge 衰减时的阈值倍数", "倍", "risk", 1.0, 3.0, true),
-    m("trade.risk.edge_min_samples", "edge 衰减判断的最少样本", "笔", "risk", 1.0, 200.0, true),
-    m("trade.risk.stop_floor_bp", "止损线下限", "bp", "risk", 5.0, 200.0, true),
-    m("trade.risk.stop_sigma_mult", "止损线 σ 倍数", "倍", "risk", 1.0, 20.0, true),
-    m("trade.risk.stop_cooldown_ms", "止损后该方向的冷却时间", "毫秒", "risk", 0.0, 3_600_000.0, true),
-    m("trade.risk.stop_confirm_ms", "止损防插针持续确认时间（0=立即）", "毫秒", "risk", 0.0, 30_000.0, true),
 ];
 
 pub fn meta_of(path: &str) -> Option<&'static ParamMeta> {
@@ -432,16 +434,13 @@ pub fn preview(current: &ParamSet, patch: &Value, scope: Scope) -> Result<Previe
         if t.guard.slip_start_bp > t.guard.slip_cap_bp {
             errors.push("守护单起始滑点不能大于滑点上限".into());
         }
+        if t.stop_edge.edge_disable_below > t.stop_edge.edge_degrade_below {
+            errors.push("edge 停用线不能高于 edge 阈值上调线".into());
+        }
     } else {
         let r = &t.risk;
         if !(r.margin_warn < r.margin_no_open && r.margin_no_open < r.margin_reduce) {
             errors.push("保证金线必须满足：告警线 < 禁止开仓线 < 强制减仓线".into());
-        }
-        if r.edge_disable_below > r.edge_degrade_below {
-            errors.push("edge 停用线不能高于 edge 阈值上调线".into());
-        }
-        if r.max_pair_notional_usd > r.max_total_notional_usd {
-            errors.push("单个品种名义额上限不能大于总名义额上限".into());
         }
     }
     if errors.is_empty() {
@@ -495,7 +494,7 @@ mod tests {
     fn schema_marks_integer_params_from_their_defaults() {
         let s = schema();
         let f = |p: &str| s.iter().find(|x| x.meta.path == p).unwrap();
-        assert!(f("strategy.layers").int && f("strategy.stale_a_ms").int && f("trade.guard.complete_attempts").int && f("trade.risk.edge_min_samples").int);
+        assert!(f("strategy.layers").int && f("strategy.stale_a_ms").int && f("trade.guard.complete_attempts").int && f("trade.stop_edge.edge_min_samples").int);
         assert!(!f("strategy.u_usd").int && !f("trade.p0_bp").int);
         assert_eq!(f("strategy.min_book_levels").default, json!(3), "模板里盘口最少档数是 3");
         assert_eq!(f("strategy.stale_a_ms").default, json!(12_000), "模板里 HL 行情新鲜度上限默认 12 秒");
@@ -602,18 +601,19 @@ mod tests {
     #[test]
     fn scopes_keep_template_and_risk_edits_apart() {
         let cur = set();
-        let e = preview(&cur, &json!({"trade": {"risk": {"max_pair_notional_usd": 100.0}}}), Scope::Template).unwrap_err();
+        let e = preview(&cur, &json!({"trade": {"risk": {"max_total_notional_usd": 1000.0}}}), Scope::Template).unwrap_err();
         assert!(e[0].contains("全局风控"), "{e:?}");
         let e = preview(&cur, &json!({"strategy": {"u_usd": 300.0}}), Scope::Risk).unwrap_err();
         assert!(e[0].contains("策略管理"), "{e:?}");
-        // 风控范围：只改限额，限额自己的跨字段约束
-        let p = preview(&cur, &json!({"trade": {"risk": {"max_pair_notional_usd": 1000.0, "max_net_delta_usd": 200.0}}}), Scope::Risk).unwrap();
-        assert_eq!(p.merged.trade.risk.max_pair_notional_usd, 1000.0);
+        // 风控范围：只改全局硬风控限额及其跨字段约束
+        let p = preview(&cur, &json!({"trade": {"risk": {"max_total_notional_usd": 10000.0, "daily_loss_frac": 0.02}}}), Scope::Risk).unwrap();
+        assert_eq!(p.merged.trade.risk.max_total_notional_usd, 10000.0);
         let e = preview(&cur, &json!({"trade": {"risk": {"margin_warn": 0.8}}}), Scope::Risk).unwrap_err();
         assert!(e.iter().any(|m| m.contains("保证金线")), "{e:?}");
-        let e = preview(&cur, &json!({"trade": {"risk": {"max_pair_notional_usd": 30000.0}}}), Scope::Risk).unwrap_err();
-        assert!(e.iter().any(|m| m.contains("总名义额")), "{e:?}");
-        let e = preview(&cur, &json!({"trade": {"risk": {"edge_disable_below": 0.9}}}), Scope::Risk).unwrap_err();
+        // 策略模板范围：Delta 中性画像与止损/边际衰减可在模板内独立调整
+        let tp = preview(&cur, &json!({"trade": {"delta_neutral": {"max_pair_notional_usd": 1000.0, "max_net_delta_usd": 200.0}}}), Scope::Template).unwrap();
+        assert_eq!(tp.merged.trade.delta_neutral.max_pair_notional_usd, 1000.0);
+        let e = preview(&cur, &json!({"trade": {"stop_edge": {"edge_disable_below": 0.9}}}), Scope::Template).unwrap_err();
         assert!(e.iter().any(|m| m.contains("停用线")), "{e:?}");
     }
 
