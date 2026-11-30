@@ -28,12 +28,13 @@ export function SignalsPanel() {
     try {
       const [sigRes, botsRes] = await Promise.all([
         api.get<{ signals: AgentSignal[] }>('/api/agent/signals?limit=100'),
-        api.get<{ bots: BotLite[] }>('/api/bots'),
+        api.get<BotLite[]>('/api/bots'),
       ]);
-      setSignals(sigRes.signals);
-      setBots(botsRes.bots);
-      if (!botId && botsRes.bots.length > 0) {
-        setBotId(String(botsRes.bots[0].id));
+      const list = Array.isArray(botsRes) ? botsRes : [];
+      setSignals(Array.isArray(sigRes?.signals) ? sigRes.signals : []);
+      setBots(list);
+      if (!botId && list.length > 0) {
+        setBotId(String(list[0].id));
       }
     } catch (e) {
       toast.error({ title: '加载策略信号流失败', description: errorMessage(e) });
